@@ -104,7 +104,7 @@ cargo run -- --simulate tests/fixtures/*.wav   # plays recorded commands instead
 cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session
 scripts/bundle-macos.sh        # builds dist/Voice Browser.app (universal) on a Mac
 target/debug/voice-browser --rune --snap out.png --scene side-panel   # draws the window headless (debug builds; scenes in src/ui.rs)
-scripts/make-icon.py           # redraws the app icon
+scripts/render-icon.sh         # renders packaging/icon.svg to the PNG the app bundle uses
 ```
 
 macOS only. The toolchain is pinned in `rust-toolchain.toml` to the version Rune needs. `VOICE_BROWSER_BACKGROUND=1` opens the window without taking focus from the app you're in; a `--simulate` run always does.
@@ -123,4 +123,4 @@ Releases are signed with a self-signed certificate, "Voice Browser Release", so 
 
 ## The icon
 
-A sailboat on the voice's wave. A browser is a navigator (in Portuguese, *navegador*), and the assistant is your captain. `scripts/make-icon.py` draws it.
+"Rumo" (Portuguese for *course*, *heading*): a sailboat inside a lit world, which is the web, sailing on the voice's wave. A browser is a navigator (in Portuguese, *navegador*), and the assistant is your captain. The source is `packaging/icon.svg`.
