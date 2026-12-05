@@ -669,6 +669,48 @@ fn main() {
                 }
             });
         }
+        // PROBE-27 (temporary, removed before review): `VB_PROBE=panic` panics in a UI update;
+        // `VB_PROBE=cookie:<case>` hands one cookie shape to WebKit, then quits.
+        #[cfg(debug_assertions)]
+        if let Ok(probe) = std::env::var("VB_PROBE") {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(6));
+                shared.ui(move |ui, tx| {
+                    eprintln!("[probe] {probe}");
+                    if probe == "panic" {
+                        panic!("probe-27 panic in a UI update");
+                    }
+                    let case = probe.strip_prefix("cookie:").unwrap_or("");
+                    let mut c = chrome::CookieRecord { host: ".example.com".into(), name: "a".into(), value: "1".into(), path: "/".into(), expires_unix: Some(4_000_000_000), secure: true, http_only: true, same_site: Some(cookie::SameSite::Lax) };
+                    match case {
+                        "ok" => {}
+                        "empty-name" => c.name.clear(),
+                        "empty-value" => c.value.clear(),
+                        "empty-path" => c.path.clear(),
+                        "empty-host" => c.host.clear(),
+                        "host-no-dot" => c.host = "example.com".into(),
+                        "ip-host" => c.host = "127.0.0.1".into(),
+                        "localhost" => c.host = "localhost".into(),
+                        "session" => c.expires_unix = None,
+                        "far-future" => c.expires_unix = Some(253_402_300_799),
+                        "past" => c.expires_unix = Some(1),
+                        "value-semicolon" => c.value = "a;b".into(),
+                        "value-quote" => c.value = "\"q\"".into(),
+                        "value-unicode" => c.value = "çãõ✓".into(),
+                        "value-newline" => c.value = "a\nb".into(),
+                        "name-space" => c.name = "a b".into(),
+                        "name-equals" => c.name = "a=b".into(),
+                        "samesite-none" => c.same_site = Some(cookie::SameSite::None),
+                        "partitioned-host" => c.host = "__Host-x".into(),
+                        other => eprintln!("[probe] unknown case {other}"),
+                    }
+                    let n = web::set_cookies(&[c.to_cookie()]);
+                    eprintln!("[probe] {case} set {n}");
+                    ui.quit(tx);
+                });
+            });
+        }
         if !simulating {
             // Check now and then every few hours, unless turned off in Settings.
             let shared = shared.clone();
