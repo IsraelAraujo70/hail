@@ -179,6 +179,8 @@ function hands() {
   document.documentElement.appendChild(host);
   const fresh = { host, glow: root.querySelector('.glow'), ring: root.querySelector('.ring'), cursor: root.querySelector('.cursor'), x: null, y: null, active: false, tookOver: false };
   window.__vbHands = fresh;
+  // So the end of a request can let go of every tab without loading these helpers into each one.
+  window.__vbRelease = release;
   if (!window.__vbTakeOver) {
     // You take over: your own click or key press in the page (a pointer, the keyboard, or VoiceOver,
     // whose press is a click with no pointerdown; never the page's script or the assistant's

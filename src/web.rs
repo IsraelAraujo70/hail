@@ -167,13 +167,14 @@ pub fn eval(id: u64, js: &str, reply: Sender<String>) {
     with(id, |view| view.evaluate_script_with_callback(js, move |r| drop(reply.send(r))));
 }
 
-/// Takes the assistant's cursor and glow off every page: the request ended or you stopped it.
+/// Takes the assistant's cursor and glow off every page: the request ended or you stopped it. Only
+/// pages it put its hands on have `__vbRelease` (page.js); the others run nothing.
 pub fn release_all() {
-    let js = agent::wrap("release()");
+    let js = "window.__vbRelease && window.__vbRelease()";
     WEB.with(|w| {
         let Ok(w) = w.try_borrow() else { return };
         for (_, view) in &w.views {
-            let _ = view.evaluate_script(&js);
+            let _ = view.evaluate_script(js);
         }
     });
 }
