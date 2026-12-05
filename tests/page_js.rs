@@ -136,7 +136,10 @@ mod webkit {
         let hit = |sel: &str| page.eval(&format!("(() => {{ const b = document.querySelector('{sel}'); const r = b.getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b; }})()"));
         check("a click under the cursor lands on the page's button", hit("#signin") == true);
         check("a click inside the ring lands on the page's button", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0 && hit("#go") == true);
-        for (x, y) in [("1", "1"), ("innerWidth - 2", "innerHeight / 2"), ("innerWidth / 2", "innerHeight - 2")] {
+        // clientWidth/Height, not innerWidth/Height: with a mouse plugged in (CI) macOS shows a fixed
+        // scroll bar, and a point on it hits no element at all.
+        let (w, h) = ("document.documentElement.clientWidth", "document.documentElement.clientHeight");
+        for (x, y) in [("1".to_owned(), "1".to_owned()), (format!("{w} - 2"), format!("{h} / 2")), (format!("{w} / 2"), format!("{h} - 2"))] {
             check(&format!("a click on the glowing edge ({x}, {y}) reaches the page"), page.eval(&format!("document.elementFromPoint({x}, {y}).tagName !== 'VB-ASSISTANT'")) == true);
         }
         check("the page's stylesheet can't make the overlay clickable", page.eval("getComputedStyle(document.querySelector('vb-assistant')).pointerEvents") == "none");
