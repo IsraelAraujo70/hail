@@ -9,9 +9,11 @@ use crate::chrome::Login;
 const DEFAULT_SERVICE: &str = "dev.voicebrowser.app.logins";
 const ACCOUNT: &str = "logins";
 
-/// Tests point this at a throwaway item.
+/// Tests point this at a throwaway item: an unsigned test binary reading the real one would make
+/// macOS ask for the login password (opening Settings, for one, refreshes the saved logins).
 fn service() -> String {
-    std::env::var("VOICE_BROWSER_VAULT_SERVICE").unwrap_or_else(|_| DEFAULT_SERVICE.into())
+    let default = if cfg!(test) { "dev.voicebrowser.app.logins.test" } else { DEFAULT_SERVICE };
+    std::env::var("VOICE_BROWSER_VAULT_SERVICE").unwrap_or_else(|_| default.into())
 }
 
 #[cfg(target_os = "macos")]

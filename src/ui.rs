@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, AppHandle, Color, ConfiguredOverlay, Cx, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
-    Pixels, ScreenEdge, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
+    Align, AppHandle, Color, ConfiguredOverlay, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement,
+    OverlaySpec, Phase, Pixels, ScreenEdge, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
 };
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
 use crate::i18n::{tr, tr_with};
 use crate::mascot::{self, Mood};
 use crate::settings::{self, Pane, SettingsUi};
@@ -28,7 +28,6 @@ use crate::{START, Shared, agent, library, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
-const SIDE_W: f32 = 252.0;
 const RAIL_W: f32 = 60.0;
 const PANEL_W: f32 = 320.0;
 const GAP: f32 = 8.0;
@@ -1001,6 +1000,35 @@ impl Ui {
         });
     }
 
+    // ── Sidebar width ─────────────────────────────────────
+
+    /// The width of the sidebar's sheet now; the rail's when it's folded.
+    fn sidebar_extent(&self) -> f32 {
+        if self.prefs.layout == "side" && !self.prefs.sidebar { RAIL_W - GAP } else { self.prefs.sidebar_width }
+    }
+
+    /// Follows a drag of the sidebar's edge to `w` without saving. In the side layout it folds into
+    /// the rail once `w` is nearer the rail's width than the minimum (like an NSSplitView collapsing),
+    /// keeping the width it had for when it opens again; past that point it opens, at least at the
+    /// minimum. Tabs on top have no rail, so their sidebar stops at the minimum.
+    fn resize_sidebar(&mut self, w: f32) {
+        if self.prefs.layout == "side" {
+            self.prefs.sidebar = w >= (RAIL_W - GAP + SIDEBAR_MIN) / 2.0;
+        }
+        self.prefs.sidebar_width = if self.prefs.sidebar { w.clamp(SIDEBAR_MIN, SIDEBAR_MAX).round() } else { self.shared.config().sidebar_width };
+    }
+
+    /// Saves what a drag of the sidebar's edge left: once, on release, not on every move.
+    fn save_sidebar(&mut self, tx: &mut Tx) {
+        let (open, width, saved) = (self.prefs.sidebar, self.prefs.sidebar_width, self.shared.config());
+        if saved.sidebar_width != width {
+            self.set_pref("sidebar_width", json!(width), tx);
+        }
+        if saved.sidebar != open {
+            self.set_pref("sidebar", json!(open), tx);
+        }
+    }
+
     // ── Settings window ───────────────────────────────────
 
     pub fn open_settings(&mut self, pane: Option<Pane>, tx: &mut Tx) {
@@ -1253,18 +1281,25 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
     middle = middle.child(if ui.framed() {
-        col().key("content-frame").grow(1.0).min_h(0.0).w_full().pl(GAP).pr(if panel { 0.0 } else { GAP }).pb(GAP).child(content)
+        // Beside the sidebar, its edge is the gap on the left.
+        let left = if sidebar_open { 0.0 } else { GAP };
+        col().key("content-frame").grow(1.0).min_h(0.0).w_full().pl(left).pr(if panel { 0.0 } else { GAP }).pb(GAP).child(content)
     } else {
         content
     });
 
     let mut pages = row().key("pages").grow(1.0).min_h(0.0).w_full();
     if sidebar_open {
-        pages = pages.child(sidebar(ui, &t, rail));
+        pages = pages.child(sidebar(ui, &t, rail)).child(sidebar_edge());
     }
     pages = pages.child(middle);
-    // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it.
-    let main = if rail { col().key("main").grow(1.0).min_w(0.0).h_full().child(toolbar(ui, &t, false, panel)).child(pages) } else { pages.h_full() };
+    // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it. The
+    // tree keeps one shape either way, so a drag of the sidebar's edge goes on across a fold.
+    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full();
+    if rail {
+        main = main.child(toolbar(ui, &t, false, panel));
+    }
+    let main = main.child(pages);
     // The assistant panel runs the window's full height, beside everything else.
     let mut root = row()
         .key("root")
@@ -1324,7 +1359,12 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
         );
     }
     bar.child(capsule(t, "actions").child(mic_button(ui, t, "mic", 30.0)).child(divider(t)).child(assist_button(ui, t)))
-        .child(capsule(t, "ntgroup").child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx))))
+        .child(
+            capsule(t, "ntgroup")
+                .child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx)))
+                .child(divider(t))
+                .child(tool_button(t, "settings", &icons::GEAR, tr("toolbar.settings_help"), |ui, tx| ui.open_settings(None, tx))),
+        )
 }
 
 fn mic_help(ui: &Ui) -> String {
@@ -1716,8 +1756,36 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     if rail {
         s = s.child(col().key("sb-foot").w_full().py(6.0).center().child(tool_button(t, "rail-new", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx))));
     }
-    let (w, pt) = if rail { (RAIL_W, 0.0) } else { (SIDE_W + GAP, GAP) };
+    let (w, pt) = if rail { (RAIL_W, 0.0) } else { (ui.prefs.sidebar_width + GAP, GAP) };
     col().key("sidebar").w(w).h_full().pt(pt).pb(GAP).pl(GAP).child(s)
+}
+
+/// The gap between the sidebar and the page, as Finder's and Safari's sidebars have it: drag to
+/// resize (and fold into the rail and out), double-click for the default width. It stays in the gap
+/// because the page's WebKit view takes every event over the page.
+fn sidebar_edge() -> El {
+    el().key("sb-edge")
+        .w(GAP)
+        .h_full()
+        .role("separator")
+        .label(tr("sidebar.width"))
+        .help(tr("sidebar.resize_help"))
+        .cursor(Cursor::ResizeColumn)
+        .no_window_drag()
+        .on_drag(|ui: &mut Ui, d: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match d.phase {
+                Phase::Down => d.data = ui.sidebar_extent(),
+                Phase::Move => ui.resize_sidebar(d.data + d.dx),
+                Phase::Up if d.cancelled() => ui.prefs = ui.shared.config(),
+                Phase::Up => ui.save_sidebar(tx),
+            }
+        })
+        .on_double_press_tx(|ui: &mut Ui, tx: &mut Tx| {
+            tx.instant();
+            (ui.prefs.sidebar, ui.prefs.sidebar_width) = (true, SIDEBAR_WIDTH);
+            ui.save_sidebar(tx);
+        })
 }
 
 fn section_title(t: &Theme, id: &str, title: &str) -> El {
@@ -2027,6 +2095,21 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.sidebar = false;
         ui.prefs.panel = true;
         demo_log(ui);
+    }),
+    ("sidebar", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+    }),
+    ("sidebar-resized", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        ui.prefs.sidebar_width = 380.0;
+    }),
+    ("top-sidebar", |ui| {
+        demo_tabs(ui);
+        ui.prefs.sidebar = true;
     }),
     ("hud-listening", |ui| {
         demo_tabs(ui);
@@ -2377,7 +2460,8 @@ mod tests {
     #[test]
     fn the_window_changes_language_the_moment_the_setting_does() {
         crate::i18n::apply("en");
-        let mut r = panel_with(|_| {});
+        // Saving a setting reloads `prefs` from the saved config, so the panel is open there too.
+        let mut r = panel_with(|ui| ui.shared.config.lock().unwrap().panel = true);
         assert_eq!((label_of(&r, "send").as_str(), label_of(&r, "assist").as_str(), label_of(&r, "pmic").as_str()), ("Send", "Assistant", "Microphone"));
         r.update(|ui, tx| ui.set_pref("language", json!("pt"), tx));
         r.frame(0.1);
@@ -2411,6 +2495,134 @@ mod tests {
         assert_eq!(ui.log.last().map(|e| e.text.as_str()), Some("Parado."));
         assert_eq!(tr_with("status.opening", &[("url", &"example.com")]), "Abrindo example.com");
         crate::i18n::apply("en");
+    }
+
+    /// A window whose saved settings `set` changed, as the app would have loaded them.
+    fn with_config(set: impl FnOnce(&mut Config)) -> rune::Runtime<Ui> {
+        let mut ui = Ui::headless();
+        set(&mut ui.shared.config.lock().unwrap());
+        ui.prefs = ui.shared.config();
+        demo_tabs(&mut ui);
+        rt(ui)
+    }
+
+    fn side(c: &mut Config) {
+        (c.layout, c.sidebar) = ("side".into(), true);
+    }
+
+    #[test]
+    fn the_gear_opens_settings_in_every_layout() {
+        let layouts: [(&str, fn(&mut Config)); 6] = [
+            ("tabs on top", |_| {}),
+            ("tabs on top with the sidebar", |c| c.sidebar = true),
+            ("sidebar", side),
+            ("rail", |c| c.layout = "side".into()),
+            ("sidebar and assistant", |c| (c.layout, c.sidebar, c.panel) = ("side".into(), true, true)),
+            ("rail and assistant", |c| (c.layout, c.panel) = ("side".into(), true)),
+        ];
+        for (name, set) in layouts {
+            let mut r = with_config(set);
+            let els = r.elements();
+            let gear = els.iter().find(|e| e.key.as_deref() == Some("settings")).unwrap_or_else(|| panic!("{name}: no gear"));
+            assert_eq!((gear.role, gear.label.as_deref()), ("button", Some("Settings (⌘,)")), "{name}");
+            assert_eq!(gear.rect[2..], rect(&r, "newtab")[2..], "{name}: the gear matches the toolbar's buttons");
+            assert!(!r.state.settings.open);
+            r.click("settings");
+            r.frame(0.1);
+            assert!(r.state.settings.open, "{name}: the gear opens Settings");
+        }
+    }
+
+    /// Drags the sidebar's edge by each of `steps` (points from where it was pressed), then lets go.
+    fn drag_edge(r: &mut rune::Runtime<Ui>, steps: &[f32], mut check: impl FnMut(&rune::Runtime<Ui>, f32)) {
+        let (x, y) = r.find("sb-edge").expect("an edge to drag");
+        r.pointer_down(x, y);
+        for &dx in steps {
+            r.pointer_move(x + dx, y);
+            r.frame(1.0 / 60.0);
+            check(r, dx);
+        }
+        r.pointer_up(x + steps.last().copied().unwrap_or(0.0), y);
+        r.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn dragging_the_edge_resizes_the_sidebar_within_limits_and_saves_on_release() {
+        let mut r = with_config(side);
+        let page_x = rect(&r, "content")[0];
+        assert_eq!(rect(&r, "sheet")[2], SIDEBAR_WIDTH);
+        drag_edge(&mut r, &[60.0, 1000.0, -100.0, 30.0], |r, dx| {
+            let w = (SIDEBAR_WIDTH + dx).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+            assert_eq!(rect(r, "sheet")[2], w, "the sheet follows the pointer, clamped, at {dx:+}");
+            assert_eq!(rect(r, "content")[0], page_x + w - SIDEBAR_WIDTH, "the page follows the edge");
+            assert_eq!(r.state.shared.config().sidebar_width, SIDEBAR_WIDTH, "nothing is saved mid-drag");
+        });
+        assert_eq!((r.state.prefs.sidebar_width, r.state.shared.config().sidebar_width), (SIDEBAR_WIDTH + 30.0, SIDEBAR_WIDTH + 30.0), "the release saves it");
+        let saved: Config = serde_json::from_value(serde_json::to_value(r.state.shared.config()).unwrap()).unwrap();
+        assert_eq!(saved.sidebar_width, SIDEBAR_WIDTH + 30.0, "and it survives a reload of config.json");
+
+        // Tabs on top have no rail: their sidebar stops at the minimum.
+        let mut r = with_config(|c| c.sidebar = true);
+        drag_edge(&mut r, &[-400.0], |_, _| {});
+        assert_eq!((r.state.prefs.sidebar, rect(&r, "sheet")[2]), (true, SIDEBAR_MIN));
+    }
+
+    #[test]
+    fn dragging_below_the_minimum_folds_into_the_rail_and_out_again() {
+        let mut r = with_config(|c| {
+            side(c);
+            c.sidebar_width = 300.0;
+        });
+        // Halfway between the rail (52) and the minimum (180) is 116 pt: 300 − 190 = 110 folds it.
+        drag_edge(&mut r, &[-150.0, -190.0, -60.0], |r, dx| {
+            let folded = dx == -190.0;
+            assert_eq!(r.find("sb-head").is_none(), folded, "folded at {dx:+}");
+            assert_eq!(r.find("vtab1").is_some(), true);
+        });
+        assert_eq!((r.state.prefs.sidebar, r.state.prefs.sidebar_width), (true, 240.0), "back out in the same drag");
+
+        drag_edge(&mut r, &[-200.0], |_, _| {});
+        assert!(!r.state.prefs.sidebar && !r.state.shared.config().sidebar, "a fold is saved");
+        assert_eq!(r.state.shared.config().sidebar_width, 240.0, "the rail keeps the width for when it opens");
+        assert!(r.find("sb-head").is_none() && r.find("sb-edge").is_some(), "the rail has the edge too");
+
+        // Out of the rail: a short pull opens it at the minimum, a long one at the pointer.
+        drag_edge(&mut r, &[50.0, 70.0], |r, dx| assert_eq!(r.find("sb-head").is_some(), dx == 70.0, "open at {dx:+}"));
+        assert_eq!((r.state.prefs.sidebar, rect(&r, "sheet")[2]), (true, SIDEBAR_MIN));
+        drag_edge(&mut r, &[-200.0], |_, _| {});
+        drag_edge(&mut r, &[300.0], |_, _| {});
+        assert_eq!((r.state.shared.config().sidebar, r.state.shared.config().sidebar_width), (true, RAIL_W - GAP + 300.0));
+    }
+
+    #[test]
+    fn double_clicking_the_edge_restores_the_default_width() {
+        for start in [true, false] {
+            let mut r = with_config(|c| {
+                (c.layout, c.sidebar, c.sidebar_width) = ("side".into(), start, 400.0);
+            });
+            let (x, y) = r.find("sb-edge").unwrap();
+            for _ in 0..2 {
+                r.pointer_down(x, y);
+                r.pointer_up(x, y);
+            }
+            r.frame(0.1);
+            let c = r.state.shared.config();
+            assert_eq!((c.sidebar, c.sidebar_width, rect(&r, "sheet")[2]), (true, SIDEBAR_WIDTH, SIDEBAR_WIDTH), "from {}", if start { "the sidebar" } else { "the rail" });
+        }
+    }
+
+    #[test]
+    fn the_edge_is_a_resize_cursor_and_names_itself() {
+        let mut r = with_config(side);
+        let (x, y) = r.find("sb-edge").unwrap();
+        r.pointer_move(x, y);
+        r.frame(0.1);
+        assert_eq!(r.cursor(), Cursor::ResizeColumn);
+        let edge = r.elements().into_iter().find(|e| e.key.as_deref() == Some("sb-edge")).unwrap();
+        assert_eq!((edge.rect[2], edge.label.as_deref()), (GAP, Some("Sidebar width")));
+        let sheet = rect(&r, "sheet");
+        assert_eq!(edge.rect[0], sheet[0] + sheet[2], "it fills the gap beside the sheet");
+        assert_eq!(rect(&r, "content")[0], edge.rect[0] + GAP, "and the page starts after it");
     }
 
     #[test]
