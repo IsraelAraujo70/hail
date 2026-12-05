@@ -13,7 +13,7 @@ mod audio;
 mod chrome;
 mod config;
 mod library;
-mod openrouter;
+mod providers;
 mod updater;
 mod vault;
 
@@ -34,7 +34,6 @@ use agent::{Agent, Browser, Outcome};
 use audio::AudioEvent;
 use config::Config;
 use library::Library;
-use openrouter::Client;
 
 const START: &str = "vb://start/";
 /// Sites serve their full experience to Safari; WebKit's default user agent gets basic pages.
@@ -283,15 +282,20 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>, commands: S
                 shared.ui(json!({"mic": mic}));
             }
             AudioEvent::Utterance(samples) => {
-                let key = shared.config.lock().unwrap().key.clone();
-                if key.is_empty() {
-                    shared.ui(json!({"status": "Add your OpenRouter key in Settings to start.", "kind": "error"}));
-                    let _ = shared.proxy.send_event(UserEvent::Menu("settings-assistant".into()));
-                    continue;
-                }
+                let config = shared.config.lock().unwrap().clone();
+                let speech = match providers::speech_provider(&config) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        shared.ui(json!({"status": e, "kind": "error"}));
+                        // Credentials live in the Voice pane unless the assistant's provider is the same one.
+                        let pane = if config.voice_provider == config.agent_provider { "settings-assistant" } else { "settings-voice" };
+                        let _ = shared.proxy.send_event(UserEvent::Menu(pane.into()));
+                        continue;
+                    }
+                };
                 shared.ui(json!({"status": "Transcribing…", "kind": "busy"}));
                 let t0 = Instant::now();
-                let text = match Client::new(key).transcribe(&audio::wav(&samples)) {
+                let text = match speech.transcribe(&audio::wav(&samples)) {
                     Ok(t) => t,
                     Err(e) => {
                         shared.ui(json!({"status": e, "kind": "error"}));
@@ -312,15 +316,25 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>, commands: S
 
 fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()>) {
     let page = PageHandle(shared.clone());
-    let mut agent: Option<Agent> = None;
+    // The provider id goes with the agent: switching provider starts fresh, like switching model.
+    let mut agent: Option<(String, Agent)> = None;
     for command in commands {
         let config = shared.config.lock().unwrap().clone();
+        let client = match providers::chat_provider(&config) {
+            Ok(c) => c,
+            Err(e) => {
+                page.status(&e, "error");
+                shared.log("error", &e);
+                let _ = idle.send(());
+                continue;
+            }
+        };
         let agent = match &mut agent {
-            Some(a) if a.model == config.model => {
-                a.client = Client::new(config.key.clone());
+            Some((provider, a)) if *provider == config.agent_provider && a.model == config.model => {
+                a.client = client;
                 a
             }
-            slot => slot.insert(Agent::new(Client::new(config.key.clone()), config.model.clone())),
+            slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
         };
         agent.instructions = config.instructions.clone();
         shared.cancel.store(false, Ordering::Relaxed);
@@ -1039,7 +1053,7 @@ impl App {
                 let err = self.register_hotkey().err();
                 self.settings_ui(json!({"hotkeyError": err}));
             }
-            "key" => self.shared.ui(json!({"status": "Key saved. Just talk.", "kind": ""})),
+            "provider_setting" => self.shared.ui(json!({"status": "Saved. Just talk.", "kind": ""})),
             _ => {}
         }
         self.push_prefs();
@@ -1178,7 +1192,7 @@ impl App {
                     state["kind"] = json!("error");
                 }
                 self.shared.ui(state);
-                if self.config().key.is_empty() {
+                if providers::chat_provider(&self.config()).is_err() {
                     self.open_settings(target, Some("assistant"));
                 }
             }
@@ -1269,6 +1283,7 @@ impl App {
             "favorite" => self.toggle_favorite(),
             "settings" => self.open_settings(target, None),
             "settings-assistant" => self.open_settings(target, Some("assistant")),
+            "settings-voice" => self.open_settings(target, Some("voice")),
             "check-update" => {
                 self.open_settings(target, Some("updates"));
                 self.check_updates(true);

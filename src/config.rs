@@ -1,10 +1,11 @@
 //! Settings saved between launches, in `~/Library/Application Support/voice-browser/config.json`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::openrouter;
+use crate::providers;
 
 pub fn dir() -> PathBuf {
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("voice-browser")
@@ -13,8 +14,18 @@ pub fn dir() -> PathBuf {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
-    pub key: String,
+    /// Provider (id from the registry) of the model that drives the browser.
+    pub agent_provider: String,
+    /// That provider's model.
     pub model: String,
+    /// Provider of speech to text, chosen independently of the assistant's.
+    pub voice_provider: String,
+    pub voice_model: String,
+    /// What each provider needs, by provider id then setting name: `{"openrouter": {"key": "…"}}`.
+    pub providers: BTreeMap<String, BTreeMap<String, String>>,
+    /// The OpenRouter key from before `providers` existed; read once, moved by `normalize`, never written.
+    #[serde(rename = "key", skip_serializing)]
+    legacy_key: String,
     /// Notes for the assistant about the user's sites, e.g. what "next" means on their form.
     pub instructions: String,
     /// "side" (vertical tabs in a sidebar, like Chrome) or "top" (Safari's tab row).
@@ -39,8 +50,12 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            key: String::new(),
-            model: openrouter::DEFAULT_MODEL.into(),
+            agent_provider: providers::DEFAULT_PROVIDER.into(),
+            model: providers::default_chat_model(providers::DEFAULT_PROVIDER).into(),
+            voice_provider: providers::DEFAULT_PROVIDER.into(),
+            voice_model: providers::default_speech_model(providers::DEFAULT_PROVIDER).into(),
+            providers: BTreeMap::new(),
+            legacy_key: String::new(),
             instructions: String::new(),
             layout: "top".into(),
             sidebar: false,
@@ -61,14 +76,50 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut c: Config = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        if let Ok(k) = std::env::var("OPENROUTER_API_KEY") {
-            c.key = k;
+        let mut c: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let migrating = !c.legacy_key.is_empty();
+        Self::normalize(&mut c);
+        if migrating {
+            // Rewrite the file now so the old top-level key doesn't linger next to the new place.
+            let _ = c.save();
         }
-        if c.model.is_empty() {
-            c.model = openrouter::DEFAULT_MODEL.into();
+        // The environment wins over what's saved.
+        for p in providers::REGISTRY {
+            for s in p.settings {
+                if let Some(v) = s.env.and_then(|e| std::env::var(e).ok()).filter(|v| !v.is_empty()) {
+                    c.providers.entry(p.id.into()).or_default().insert(s.name.into(), v);
+                }
+            }
         }
         c
+    }
+
+    /// Moves the old top-level key into `providers` and replaces unknown providers and empty models
+    /// with the defaults.
+    fn normalize(&mut self) {
+        let legacy = std::mem::take(&mut self.legacy_key);
+        if !legacy.is_empty() {
+            self.providers.entry("openrouter".into()).or_default().entry("key".into()).or_insert(legacy);
+        }
+        if providers::get(&self.agent_provider).is_none_or(|p| p.chat.is_none()) {
+            self.agent_provider = providers::DEFAULT_PROVIDER.into();
+            self.model.clear();
+        }
+        if providers::get(&self.voice_provider).is_none_or(|p| p.speech.is_none()) {
+            self.voice_provider = providers::DEFAULT_PROVIDER.into();
+            self.voice_model.clear();
+        }
+        if self.model.is_empty() {
+            self.model = providers::default_chat_model(&self.agent_provider).into();
+        }
+        if self.voice_model.is_empty() {
+            self.voice_model = providers::default_speech_model(&self.voice_provider).into();
+        }
+    }
+
+    /// One provider setting ("" while unset).
+    pub fn setting(&self, provider: &str, name: &str) -> &str {
+        self.providers.get(provider).and_then(|p| p.get(name)).map_or("", String::as_str)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -83,11 +134,15 @@ impl Config {
         Ok(())
     }
 
-    /// What the window and settings pages may see: everything but the key itself.
+    /// What the window and settings pages may see: no secret, only whether each setting is filled in.
     pub fn public(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
-        v["key"] = serde_json::Value::Null;
-        v["hasKey"] = (!self.key.is_empty()).into();
+        let filled: serde_json::Map<String, serde_json::Value> = providers::REGISTRY
+            .iter()
+            .map(|p| (p.id.to_owned(), p.settings.iter().map(|s| (s.name.to_owned(), serde_json::Value::from(!self.setting(p.id, s.name).is_empty()))).collect::<serde_json::Map<_, _>>().into()))
+            .collect();
+        v["providers"] = filled.into();
+        v["registry"] = providers::registry_json();
         v
     }
 
@@ -96,14 +151,38 @@ impl Config {
         let s = || value.as_str().map(str::to_owned);
         let b = value.as_bool();
         match name {
-            "key" => {
-                if let Some(k) = s().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()) {
-                    self.key = k;
+            "agent_provider" => {
+                if let Some(id) = s().filter(|id| providers::get(id).is_some_and(|p| p.chat.is_some())) {
+                    if id != self.agent_provider {
+                        self.model = providers::default_chat_model(&id).into();
+                    }
+                    self.agent_provider = id;
                 }
             }
             "model" => {
                 if let Some(m) = s().map(|m| m.trim().to_owned()) {
-                    self.model = if m.is_empty() { openrouter::DEFAULT_MODEL.into() } else { m };
+                    self.model = if m.is_empty() { providers::default_chat_model(&self.agent_provider).into() } else { m };
+                }
+            }
+            "voice_provider" => {
+                if let Some(id) = s().filter(|id| providers::get(id).is_some_and(|p| p.speech.is_some())) {
+                    if id != self.voice_provider {
+                        self.voice_model = providers::default_speech_model(&id).into();
+                    }
+                    self.voice_provider = id;
+                }
+            }
+            "voice_model" => {
+                if let Some(m) = s().map(|m| m.trim().to_owned()) {
+                    self.voice_model = if m.is_empty() { providers::default_speech_model(&self.voice_provider).into() } else { m };
+                }
+            }
+            // {"provider": "openrouter", "name": "key", "value": "…"}: an empty value changes nothing.
+            "provider_setting" => {
+                let field = |k: &str| value[k].as_str().map(str::trim).unwrap_or_default();
+                let known = providers::get(field("provider")).is_some_and(|p| p.settings.iter().any(|s| s.name == field("name")));
+                if known && !field("value").is_empty() {
+                    self.providers.entry(field("provider").into()).or_default().insert(field("name").into(), field("value").into());
                 }
             }
             "instructions" => self.instructions = s().unwrap_or_default().trim().to_owned(),
@@ -126,19 +205,54 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn old_config_files_keep_their_key_and_get_defaults() {
-        let c: Config = serde_json::from_str(r#"{"key":"sk-or-x","model":"","instructions":"n"}"#).unwrap();
-        assert_eq!((c.key.as_str(), c.layout.as_str(), c.mic_mode.as_str()), ("sk-or-x", "top", "always"));
+    fn parse(json: &str) -> Config {
+        let mut c: Config = serde_json::from_str(json).unwrap();
+        c.normalize();
+        c
     }
 
     #[test]
-    fn pages_never_see_the_key_and_cannot_set_nonsense() {
-        let mut c = Config { key: "sk-or-secret".into(), ..Config::default() };
-        assert!(!c.public().to_string().contains("secret"));
+    fn old_config_files_move_their_key_and_get_defaults() {
+        let c = parse(r#"{"key":"sk-or-x","model":"","instructions":"n"}"#);
+        assert_eq!(c.setting("openrouter", "key"), "sk-or-x");
+        assert_eq!((c.agent_provider.as_str(), c.voice_provider.as_str(), c.layout.as_str()), ("openrouter", "openrouter", "top"));
+        assert_eq!((c.model.as_str(), c.voice_model.as_str()), ("deepseek/deepseek-v4.1-flash", "moondream/parakeet-ultra"));
+        // Saved again, the key lives only under providers.
+        let saved = serde_json::to_value(&c).unwrap();
+        assert_eq!(saved["providers"]["openrouter"]["key"], "sk-or-x");
+        assert!(saved.get("key").is_none());
+    }
+
+    #[test]
+    fn the_new_key_wins_over_a_leftover_old_one() {
+        let c = parse(r#"{"key":"old","providers":{"openrouter":{"key":"new"}}}"#);
+        assert_eq!(c.setting("openrouter", "key"), "new");
+    }
+
+    #[test]
+    fn pages_never_see_a_provider_secret_and_cannot_set_nonsense() {
+        let mut c = parse(r#"{"key":"sk-or-secret"}"#);
+        let public = c.public();
+        assert!(!public.to_string().contains("secret"));
+        assert_eq!(public["providers"]["openrouter"]["key"], true);
         c.set("layout", &json!("diagonal"));
-        c.set("key", &json!("  "));
+        c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": "  "}));
         c.set("mic_mode", &json!("push"));
-        assert_eq!((c.layout.as_str(), c.key.as_str(), c.mic_mode.as_str()), ("top", "sk-or-secret", "push"));
+        assert_eq!((c.layout.as_str(), c.setting("openrouter", "key"), c.mic_mode.as_str()), ("top", "sk-or-secret", "push"));
+        c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": " sk-or-new "}));
+        assert_eq!(c.setting("openrouter", "key"), "sk-or-new");
+    }
+
+    #[test]
+    fn unknown_providers_and_settings_are_ignored() {
+        let mut c = Config::default();
+        c.set("agent_provider", &json!("nope"));
+        c.set("voice_provider", &json!(7));
+        c.set("provider_setting", &json!({"provider": "nope", "name": "key", "value": "x"}));
+        c.set("provider_setting", &json!({"provider": "openrouter", "name": "nope", "value": "x"}));
+        assert_eq!((c.agent_provider.as_str(), c.voice_provider.as_str()), ("openrouter", "openrouter"));
+        assert!(c.providers.is_empty());
+        let c = parse(r#"{"agent_provider":"gone","model":"x/y","voice_provider":"gone","voice_model":"z"}"#);
+        assert_eq!((c.agent_provider.as_str(), c.model.as_str(), c.voice_model.as_str()), ("openrouter", "deepseek/deepseek-v4.1-flash", "moondream/parakeet-ultra"));
     }
 }

@@ -71,7 +71,13 @@ mic ─► voice detection ─► speech to text ─► model picks actions ─�
 - Each request reads the page (the visible buttons, links and fields plus the visible text) and sends it with what you said. The model answers with tool calls (`navigate`, `click`, `type_text`, `scroll`, `say`…); most requests finish in a single call.
 - The model request asks OpenRouter for the fastest provider right now (`provider.sort = throughput`). Measured: ~0.6–1 s to transcribe, ~0.5 s for the model to act.
 - The window is one transparent webview drawing the toolbar, tabs, sidebar and assistant panel over native vibrancy, with each tab's webview placed in the space it leaves for the page.
-- Settings live in `~/Library/Application Support/voice-browser/config.json` (readable only by you), history and favorites in `library.json` next to it, saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` in the environment overrides the saved key.
+- Settings live in `~/Library/Application Support/voice-browser/config.json` (readable only by you), history and favorites in `library.json` next to it, saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` in the environment overrides the saved OpenRouter key.
+
+## Providers
+
+The model that drives the browser (Settings → Assistant) and the speech-to-text engine (Settings → Voice) are each picked from a list of providers, independently. Today that list is OpenRouter, the default for both. Provider keys sit in `config.json` under `providers.<id>` (an old top-level `key` is moved to `providers.openrouter.key` on first launch).
+
+To add one, write `src/providers/<name>.rs` with a `PROVIDER` (id, name, the settings it needs, and a chat and/or speech side with default model, model list and a constructor) implementing `ChatProvider` (OpenAI chat-completions shape in and out; translate inside the file) and/or `SpeechProvider` (WAV in, text out), then add it to `REGISTRY` in `src/providers/mod.rs`. The agent loop and the Settings pages need no changes. Providers with an OpenAI-compatible endpoint (Vertex AI has one) can reuse `OpenAiCompat` from `openrouter.rs`.
 
 ## Develop
 
