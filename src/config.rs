@@ -48,6 +48,8 @@ pub struct Config {
     pub panel: bool,
     /// Speak answers out loud.
     pub speak: bool,
+    /// Listening is paused in "always" mode (the mic is off); kept so a relaunch stays muted.
+    pub mic_paused: bool,
     /// The assistant's cursor glides to each element before it clicks or types (about a quarter
     /// second each); off, it acts at once and only the page's glow shows it has the page.
     pub show_cursor: bool,
@@ -74,6 +76,7 @@ impl Default for Config {
             hotkey: "alt+Space".into(),
             panel: false,
             speak: true,
+            mic_paused: false,
             show_cursor: true,
             auto_update: true,
             language: "auto".into(),
@@ -205,6 +208,7 @@ impl Config {
             "sidebar" if b.is_some() => self.sidebar = b.unwrap(),
             "panel" if b.is_some() => self.panel = b.unwrap(),
             "speak" if b.is_some() => self.speak = b.unwrap(),
+            "mic_paused" if b.is_some() => self.mic_paused = b.unwrap(),
             "show_cursor" if b.is_some() => self.show_cursor = b.unwrap(),
             "auto_update" if b.is_some() => self.auto_update = b.unwrap(),
             "language" if value.as_str().is_some_and(|l| crate::i18n::SETTINGS.contains(&l)) => self.language = s().unwrap(),

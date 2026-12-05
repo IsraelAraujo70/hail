@@ -65,7 +65,7 @@ pub const TABLE: super::Table = &[
     ("settings.language.pt", "Português (Brasil)"),
     // ── Status lines and notes in the conversation (src/main.rs)
     ("status.listening_again", "Listening again."),
-    ("status.paused", "Paused. Say “start listening” to resume."),
+    ("status.paused", "Paused: the mic is off. Click the mic or press {key} to listen again."),
     ("note.paused", "Paused listening."),
     ("status.cancelled", "Cancelled."),
     ("note.not_a_request", "That didn’t sound like a request, so I let it pass."),

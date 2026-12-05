@@ -65,7 +65,7 @@ pub const TABLE: super::Table = &[
     ("settings.language.pt", "Português (Brasil)"),
     // ── Status lines and notes in the conversation (src/main.rs)
     ("status.listening_again", "Voltei a ouvir."),
-    ("status.paused", "Pausado. Diga “voltar a ouvir” para retomar."),
+    ("status.paused", "Pausado: o microfone está desligado. Clique no microfone ou pressione {key} para voltar a ouvir."),
     ("note.paused", "Parei de ouvir."),
     ("status.cancelled", "Cancelado."),
     ("note.not_a_request", "Isso não pareceu um pedido, então deixei passar."),
