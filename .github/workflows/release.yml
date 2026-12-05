@@ -67,7 +67,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos
-          path: dist/Voice-Browser-macOS.zip
+          path: |
+            dist/Hail-macOS.zip
+            dist/Voice-Browser-macOS.zip
       - name: Remove release signing keychain
         if: always()
         run: |
@@ -92,4 +94,5 @@ jobs:
         run: |
           args=()
           if [[ "$VERSION" == *-rc.* ]]; then args+=(--prerelease); fi
-          gh release create "v$VERSION" dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Voice Browser $VERSION" --generate-notes "${args[@]}"
+          # Voice-Browser-macOS.zip is what installs from before the rename update from; keep publishing it.
+          gh release create "v$VERSION" dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Hail $VERSION" --generate-notes "${args[@]}"

@@ -8,9 +8,11 @@
 //! 2. Now and then (e.g. hourly) and on "Check for updates": `check(env!("CARGO_PKG_VERSION"), test_tag)`
 //!    with `test_tag = std::env::var("VOICE_BROWSER_UPDATE_TAG").ok().as_deref()`. `Ok(Some(release))` means
 //!    a newer stable release (or the named test prerelease) exists; both calls block, run them off the UI thread.
-//! 3. On "Restart to update": `target = install_target(&current_exe)?`, `stage = prepare(&release, &target)?`,
+//! 3. On "Restart to update": `target = current_target()?`, `stage = prepare(&release, &target)?`,
 //!    `install(&stage, &target, &release.tag_name, &notice_path())?`, then quit the app. The helper waits
 //!    for this process to exit, swaps the .app, relaunches it, and keeps the old one until it confirms.
+//! 4. A few seconds after startup, before any update starts: `adopt_name()` renames a bundle still called
+//!    "Voice Browser.app" (where installs from before the rename update into) to "Hail.app".
 //!
 //! The repository is private, so requests carry a token (see [`token`]); it is only sent to
 //! api.github.com and never logged or written. Only builds signed by the same identity as the running
@@ -26,8 +28,14 @@ use std::{
 use serde::Deserialize;
 
 const API: &str = "https://api.github.com/repos/IsraelAraujo70/voice-controled-browser";
-const ASSET: &str = "Voice-Browser-macOS.zip";
-const APP: &str = "Voice Browser.app";
+const ASSET: &str = "Hail-macOS.zip";
+const APP: &str = "Hail.app";
+/// The app's name before it was Hail. Installs from then (0.1.x) download `Voice-Browser-macOS.zip`
+/// and swap the `Voice Browser.app` inside it into their own bundle path, so every release still
+/// publishes that asset, and the app renames such a bundle once ([`adopt_name`]).
+const LEGACY_APP: &str = "Voice Browser.app";
+/// Shared with the helper of an older version that installed this one: this version confirms its
+/// start there, so the name stays.
 const STAGE: &str = ".voice-browser-update";
 const INSTALL_SCRIPT: &str = include_str!("updater-install.sh");
 
@@ -72,7 +80,7 @@ pub fn token() -> Option<String> {
 }
 
 fn get(url: &str, token: Option<&str>) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-    let request = agent().get(url).header("User-Agent", "Voice-Browser-updater");
+    let request = agent().get(url).header("User-Agent", "Hail-updater");
     match token {
         Some(token) => request.header("Authorization", &format!("Bearer {token}")),
         None => request,
@@ -128,8 +136,47 @@ pub fn install_target(executable: &Path) -> Result<PathBuf, String> {
     let bundle = executable.parent().and_then(Path::parent).and_then(Path::parent);
     match bundle {
         Some(bundle) if bundle.extension().is_some_and(|v| v == "app") => Ok(bundle.to_owned()),
-        _ => Err("Run Voice Browser from an installed .app".into()),
+        _ => Err("Run Hail from an installed .app".into()),
     }
+}
+
+/// Where this process's bundle lives now: the path [`adopt_name`] renamed it to, else the enclosing
+/// .app of the executable. macOS keeps reporting the launch path after a rename.
+pub fn current_target() -> Result<PathBuf, String> {
+    match RENAMED.get() {
+        Some(bundle) => Ok(bundle.clone()),
+        None => install_target(&std::env::current_exe().map_err(|e| e.to_string())?),
+    }
+}
+
+static RENAMED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where a bundle should move to become `Hail.app`, if it should. Only a bundle still called
+/// `Voice Browser.app` moves, never a name the user picked, and never onto an existing `Hail.app`.
+/// Never while the stage exists: from the swap until the helper deletes the stage, the helper may
+/// still move the bundle at `target` back out to restore the previous version, so the bundle must
+/// stay where the helper put it. Once the stage is gone the helper has finished.
+fn adopted_name(bundle: &Path, stage_exists: bool, hail_exists: bool) -> Option<PathBuf> {
+    let dir = bundle.parent()?;
+    (bundle.file_name()? == LEGACY_APP && !stage_exists && !hail_exists).then(|| dir.join(APP))
+}
+
+/// Renames this process's bundle from `Voice Browser.app` to `Hail.app` (see [`adopted_name`]).
+/// The UI calls it once, a few seconds after startup, after [`confirm_start`] and while no update
+/// of its own is running. A folder this user can't write to keeps the old name: the rename fails
+/// and nothing changes.
+pub fn adopt_name() {
+    let Ok(bundle) = current_target() else { return };
+    if let Some(renamed) = adopt_in(&bundle) {
+        eprintln!("[update] renamed {} to {}", bundle.display(), renamed.display());
+        let _ = RENAMED.set(renamed);
+    }
+}
+
+fn adopt_in(bundle: &Path) -> Option<PathBuf> {
+    let stage = stage_dir(bundle).ok()?;
+    let renamed = adopted_name(bundle, stage.exists(), bundle.with_file_name(APP).exists())?;
+    fs::rename(bundle, &renamed).ok().map(|()| renamed)
 }
 
 fn stage_dir(target: &Path) -> Result<PathBuf, String> {
@@ -320,8 +367,7 @@ pub fn cli(install_now: bool) -> ! {
         if !install_now {
             return Ok(format!("update available {}", release.tag_name));
         }
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let target = install_target(&exe)?;
+        let target = current_target()?;
         let stage = prepare(&release, &target)?;
         install(&stage, &target, &release.tag_name, &notice_path())?;
         Ok(format!("installing {}", release.tag_name))
@@ -410,6 +456,7 @@ mod verify_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn release(tag: &str, prerelease: bool) -> Release {
         Release { tag_name: tag.into(), draft: false, prerelease, assets: vec![] }
@@ -501,6 +548,57 @@ mod tests {
         fs::write(stage.join("helper"), "99999999\n").unwrap();
         assert!(!confirm_in(&stage).unwrap());
         assert!(!stage.exists(), "the next update can stage again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_legacy_bundle_with_no_update_in_flight_takes_the_new_name() {
+        let old = Path::new("/Applications/Voice Browser.app");
+        let hail = Path::new("/Applications/Hail.app");
+        assert_eq!(adopted_name(old, false, false).as_deref(), Some(hail));
+        // The helper may still put the previous version back at this path.
+        assert_eq!(adopted_name(old, true, false), None);
+        // Never over another copy.
+        assert_eq!(adopted_name(old, false, true), None);
+        // Already renamed, or a name the user chose.
+        assert_eq!(adopted_name(hail, false, false), None);
+        assert_eq!(adopted_name(Path::new("/Applications/Voice Browser 2.app"), false, false), None);
+    }
+
+    fn legacy_install(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vb-adopt-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bundle = dir.join(LEGACY_APP);
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        (dir, bundle)
+    }
+
+    #[test]
+    fn a_legacy_bundle_is_renamed_once_the_helper_is_done() {
+        let (dir, bundle) = legacy_install("done");
+        assert_eq!(adopt_in(&bundle), Some(dir.join(APP)));
+        assert!(!bundle.exists() && dir.join(APP).join("Contents/MacOS").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_rollback_window_keeps_the_bundle_where_the_helper_put_it() {
+        // Mid-install the stage holds the previous version; the helper's rollback moves `target`.
+        let (dir, bundle) = legacy_install("rollback");
+        fs::create_dir_all(dir.join(STAGE).join("previous")).unwrap();
+        assert_eq!(adopt_in(&bundle), None);
+        assert!(bundle.exists() && !dir.join(APP).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_the_user_cant_write_keeps_the_old_name() {
+        let (dir, bundle) = legacy_install("readonly");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = adopt_in(&bundle);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result, None);
+        assert!(bundle.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

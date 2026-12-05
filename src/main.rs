@@ -1,4 +1,4 @@
-//! Voice Browser: a web browser you drive with your voice.
+//! Hail: a voice browser for the Mac, a web browser you drive with your voice.
 //!
 //! Threads: the UI thread runs Rune (every window the app draws) and owns every page's WKWebView
 //! (`web`); the audio worker cuts the microphone into utterances; the voice thread transcribes
@@ -461,7 +461,7 @@ fn menu() -> Vec<MenuItem<Ui>> {
         }
     };
     let mut items = vec![
-        MenuItem::about("About Voice Browser", |ui: &mut Ui, tx| ui.open_settings(Some(settings::Pane::Updates), tx)).id("about"),
+        MenuItem::about("About Hail", |ui: &mut Ui, tx| ui.open_settings(Some(settings::Pane::Updates), tx)).id("about"),
         MenuItem::new("Settings…", |ui: &mut Ui, tx| ui.open_settings(None, tx)).id("settings").key_equivalent(key("cmd+comma")),
         MenuItem::new("Check for Updates…", |ui: &mut Ui, tx| {
             ui.open_settings(Some(settings::Pane::Updates), tx);
@@ -578,7 +578,7 @@ fn main() {
         poll: Some(ui::poll),
         on_key: Some(ui::on_key),
         scenes: ui::SCENES,
-        ..AppSpec::new("Voice Browser", (1320.0, 860.0), Ui::headless, ui::view)
+        ..AppSpec::new("Hail", (1320.0, 860.0), Ui::headless, ui::view)
     };
     let mut app = menu()
         .into_iter()
@@ -648,6 +648,13 @@ fn main() {
             let shared = shared.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(8));
+                // By now a helper that installed this version has seen it confirm and left, so the
+                // bundle may take the new name. Not during an update the user already started.
+                shared.ui(|ui, _| {
+                    if ui.update_state != ui::UpdateState::Working {
+                        updater::adopt_name();
+                    }
+                });
                 loop {
                     shared.ui(|ui, _| {
                         if ui.prefs.auto_update {
