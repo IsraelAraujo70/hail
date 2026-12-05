@@ -34,6 +34,19 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
 security-framework = "3.7"
 
+# tests/page_js.rs drives page.js in a real WKWebView (the versions wry already links).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKWebView", "WKWebViewConfiguration"] }
+
+# A plain main on the main thread, where WebKit has to run.
+[[test]]
+name = "page_js"
+harness = false
+
 # Rune patches these crates; Cargo doesn't inherit a dependency's patches, so they're repeated here
 # at the same rev (Rune's crates/rune/README.md, "Depending on Rune").
 [patch.crates-io]

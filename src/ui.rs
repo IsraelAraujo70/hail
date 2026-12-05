@@ -20,6 +20,7 @@ use rune::{
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::mascot::{self, Mood};
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
 use crate::{START, Shared, agent, library, updater, vault, web};
@@ -178,6 +179,10 @@ pub struct Ui {
     pub log: Vec<Entry>,
     next_entry: u64,
     pub busy: bool,
+    /// The agent is acting on the page rather than thinking about its next step.
+    pub acting: bool,
+    /// How the last request ended, on Skipper's face until the time on the frame clock.
+    pub flash: Option<(Mood, f64)>,
     pub composer: TextEdit,
     composer_focus: bool,
     // Page and app.
@@ -222,6 +227,8 @@ impl Ui {
             log: Vec::new(),
             next_entry: 1,
             busy: false,
+            acting: false,
+            flash: None,
             composer: TextEdit::new(""),
             composer_focus: false,
             icons: HashMap::new(),
@@ -714,6 +721,14 @@ impl Ui {
 
     pub fn set_status(&mut self, text: String, kind: Kind, tx: &mut Tx) {
         self.busy = kind == Kind::Busy && !text.is_empty();
+        if !self.busy {
+            self.acting = false;
+        }
+        match kind {
+            Kind::Busy => self.flash = None,
+            Kind::Error => self.flash(Mood::Error, tx),
+            _ => {}
+        }
         if self.prefs.panel {
             return;
         }
@@ -742,6 +757,27 @@ impl Ui {
         self.hud = Hud::Answer { kind, text, until };
     }
 
+    /// What Skipper looks like now: hearing you beats working, working beats how the last request
+    /// ended.
+    pub fn mood(&self) -> Mood {
+        if self.mic_look() == MicLook::Speaking {
+            Mood::Listening
+        } else if self.busy {
+            if self.acting { Mood::Acting } else { Mood::Thinking }
+        } else if let Some((m, _)) = self.flash {
+            m
+        } else {
+            Mood::Idle
+        }
+    }
+
+    /// Skipper shows for a moment how a request ended: a hop when it lands, a wince when it fails.
+    pub fn flash(&mut self, mood: Mood, tx: &mut Tx) {
+        let until = tx.clock() + if mood == Mood::Error { 3.0 } else { 1.8 };
+        tx.wake_at(until);
+        self.flash = Some((mood, until));
+    }
+
     fn hide_hud(&mut self) {
         self.hud = Hud::Hidden;
         self.heard.clear();
@@ -749,6 +785,7 @@ impl Ui {
 
     fn cancel(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
+        web::release_all();
         self.add_log(Role::Note, "Stopped.".into(), false);
         self.hide_hud();
     }
@@ -1013,6 +1050,12 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
         && tx.clock() >= u
     {
         ui.hide_hud();
+        changed = true;
+    }
+    if let Some((_, u)) = ui.flash
+        && tx.clock() >= u
+    {
+        ui.flash = None;
         changed = true;
     }
     // The page can also take the keys itself (the assistant focusing a link); a Rune field that
@@ -1464,6 +1507,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         .on_press(|ui: &mut Ui| ui.cancel())
         .child(glyph(&icons::CLOSE, 13.0, t.text2));
     let mut cap = row().key("hud").grow(1.0).min_w(0.0).h_full().center_y().gap(9.0).pl(14.0).pr(8.0);
+    let skipper = mascot::skipper("hud", ui.mood(), ui.level, 24.0);
     match &ui.hud {
         Hud::Listening => {
             let l = (ui.level * 30.0).min(1.0);
@@ -1473,23 +1517,12 @@ fn hud(ui: &Ui, t: &Theme) -> El {
                 let h = 3.0 + (14.0 * l * s).round();
                 wave = wave.child(el().key(format!("bar{i}")).w(3.0).h(h).radius(1.5).fill(t.accent).motion(Spring::new(0.12, 0.0)));
             }
-            cap = cap.child(spacer()).child(wave).child(text("Listening…").font(font(13.0, 500.0)).color(t.text)).child(spacer()).child(close);
+            cap = cap.child(spacer()).child(skipper).child(wave).child(text("Listening…").font(font(13.0, 500.0)).color(t.text)).child(spacer()).child(close);
         }
         Hud::Working(line) => {
-            cap = cap
-                .child(spacer())
-                .child(el().key("spin").size(14.0, 14.0).child(glyph(&icons::RELOAD, 14.0, t.accent).looping(LoopSpec::rotation(0.9))))
-                .child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate())
-                .child(spacer())
-                .child(close);
+            cap = cap.child(spacer()).child(skipper).child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate()).child(spacer()).child(close);
         }
         Hud::Answer { kind, text: line, .. } => {
-            let (ic, c): (&'static Icon, Color) = match kind {
-                Kind::Error => (&icons::WARN, t.red),
-                Kind::Ask => (&icons::ASK, t.orange),
-                Kind::Said => (&icons::SPARKLES, t.accent),
-                _ => (&icons::CHECK, t.green),
-            };
             cap = cap
                 .role("button")
                 .label("Show the conversation")
@@ -1501,7 +1534,14 @@ fn hud(ui: &Ui, t: &Theme) -> El {
                     ui.hide_hud();
                 })
                 .child(spacer())
-                .child(glyph(ic, 16.0, c))
+                .child(skipper);
+            // A question or a failure also gets its sign; Skipper's face carries the rest.
+            match kind {
+                Kind::Error => cap = cap.child(glyph(&icons::WARN, 15.0, t.red)),
+                Kind::Ask => cap = cap.child(glyph(&icons::ASK, 15.0, t.orange)),
+                _ => {}
+            }
+            cap = cap
                 .child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate())
                 // The expand cue: the rest of the answer is in the assistant panel.
                 .child(glyph(&icons::EXPAND, 13.0, t.text2))
@@ -1700,14 +1740,6 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
 
 // ── Assistant panel ──────────────────────────────────────────────────────────
 
-pub fn orb(t: &Theme, d: f32) -> El {
-    el().size(d, d)
-        .radius(d * 0.32)
-        .center()
-        .linear_gradient(135.0, [(0.0, t.accent.mix(Color::WHITE, 0.2)), (0.55, t.accent), (1.0, t.accent.mix(Color::BLACK, 0.3))])
-        .child(glyph(&icons::SPARKLES, d * 0.54, Color::WHITE))
-}
-
 fn assistant(ui: &Ui, t: &Theme) -> El {
     let tab = ui.active_tab().cloned().unwrap_or_default();
     let looking = if is_start(&tab.url) { "On the Start Page".to_owned() } else { format!("Looking at {}", host_of(&tab.url)) };
@@ -1721,14 +1753,14 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], t.sep)
         .window_drag()
-        .child(orb(t, 28.0))
+        .child(mascot::skipper("head", ui.mood(), ui.level, 32.0))
         .child(col().grow(1.0).min_w(0.0).child(text("Assistant").font(font(13.0, 600.0)).color(t.text)).child(label(looking, size::CAPTION, t.text2).truncate()))
         .child(tool_button(t, "clear", &icons::COMPOSE, "New conversation", |ui, _| ui.log.clear()))
         .child(tool_button(t, "pclose", &icons::CLOSE, "Close", |ui, tx| ui.toggle_panel(tx)));
 
     let mut log = col().key("log").w_full().gap(14.0).px(14.0).pt(14.0).pb(6.0);
     if ui.log.is_empty() {
-        log = log.child(empty_state(t));
+        log = log.child(empty_state(ui, t));
     }
     for e in &ui.log {
         log = log.child(entry(t, e));
@@ -1803,7 +1835,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
     col().key("panel").w(PANEL_W + GAP).h_full().padding(GAP).child(s)
 }
 
-fn empty_state(t: &Theme) -> El {
+fn empty_state(ui: &Ui, t: &Theme) -> El {
     let chip = |s: &'static str| {
         el().key(format!("chip-{s}"))
             .role("button")
@@ -1821,10 +1853,10 @@ fn empty_state(t: &Theme) -> El {
     col()
         .key("empty")
         .w_full()
-        .pt(80.0)
+        .pt(64.0)
         .gap(10.0)
         .items_center()
-        .child(orb(t, 44.0))
+        .child(mascot::skipper("hero", ui.mood(), ui.level, 72.0))
         .child(text("What should we do?").font(font(size::TITLE, 600.0)).color(t.text))
         .child(label("Talk, or type here. I can browse, click, fill forms and answer questions about the page.", size::SMALL, t.text2).align(Align::Center).max_w(250.0).wrap())
         .child(col().key("chips").gap(6.0).items_center().child(row().gap(6.0).child(chip("Summarize this page")).child(chip("Scroll down"))).child(chip("Open Hacker News")))
@@ -1978,6 +2010,36 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.hud = Hud::Answer { kind: Kind::Said, text: "This is the Wikipedia article about Lisbon, the capital and largest city of Portugal.".into(), until: None };
     }),
     ("panel-empty", |ui| ui.prefs.panel = true),
+    ("hud-working", |ui| {
+        demo_tabs(ui);
+        ui.hud = Hud::Working("open the second story".into());
+        ui.busy = true;
+        ui.acting = true;
+    }),
+    // Skipper in each mood, big in the empty assistant panel and small in its header.
+    ("skipper-idle", |ui| ui.prefs.panel = true),
+    ("skipper-listening", |ui| {
+        ui.prefs.panel = true;
+        ui.vad_speaking = true;
+        ui.level = 0.025;
+    }),
+    ("skipper-thinking", |ui| {
+        ui.prefs.panel = true;
+        ui.busy = true;
+    }),
+    ("skipper-acting", |ui| {
+        ui.prefs.panel = true;
+        ui.busy = true;
+        ui.acting = true;
+    }),
+    ("skipper-done", |ui| {
+        ui.prefs.panel = true;
+        ui.flash = Some((Mood::Done, f64::MAX));
+    }),
+    ("skipper-error", |ui| {
+        ui.prefs.panel = true;
+        ui.flash = Some((Mood::Error, f64::MAX));
+    }),
 ];
 
 fn demo_tabs(ui: &mut Ui) {
@@ -2154,10 +2216,110 @@ mod tests {
         assert!(!r.state.shared.mic.holding.load(Ordering::Relaxed) && r.state.shared.mic.flush.load(Ordering::Relaxed));
     }
 
+    fn panel_with(set: impl FnOnce(&mut Ui)) -> rune::Runtime<Ui> {
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        set(&mut ui);
+        rt(ui)
+    }
+
+    fn rect(r: &rune::Runtime<Ui>, key: &str) -> [f32; 4] {
+        r.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).rect
+    }
+
+    #[test]
+    fn skipper_has_a_pose_for_every_mood() {
+        let cases: [(Mood, fn(&mut Ui), &[&str], &[&str]); 6] = [
+            (Mood::Idle, |_| {}, &["head-eye-l", "hero-eye-r"], &["head-helm", "head-eyes-happy", "head-eyes-oops", "head-spray"]),
+            (Mood::Listening, |ui| ui.vad_speaking = true, &["head-eye-l"], &["head-helm"]),
+            (Mood::Thinking, |ui| ui.busy = true, &["head-eye-l"], &["head-helm", "head-brows"]),
+            (Mood::Acting, |ui| (ui.busy, ui.acting) = (true, true), &["head-helm", "head-brows", "head-eye-l"], &["head-eyes-happy"]),
+            (Mood::Done, |ui| ui.flash = Some((Mood::Done, 9.0)), &["head-eyes-happy"], &["head-eye-l", "head-helm"]),
+            (Mood::Error, |ui| ui.flash = Some((Mood::Error, 9.0)), &["head-eyes-oops", "head-spray"], &["head-eye-l"]),
+        ];
+        for (mood, set, shown, hidden) in cases {
+            let r = panel_with(set);
+            assert_eq!(r.state.mood(), mood);
+            let els = r.elements();
+            assert!(els.iter().any(|e| e.key.as_deref() == Some("head-skipper") && e.label.as_deref() == Some(mood.label())), "{mood:?} names Skipper's mood");
+            for k in shown {
+                assert!(r.find(k).is_some(), "{mood:?} shows {k}");
+            }
+            for k in hidden {
+                assert!(r.find(k).is_none(), "{mood:?} hides {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn skipper_swells_with_your_voice() {
+        let scale = |level: f32| {
+            let mut r = panel_with(|ui| (ui.vad_speaking, ui.level) = (true, level));
+            r.frame(1.0);
+            r.elements().into_iter().find(|e| e.key.as_deref() == Some("hero-figure")).unwrap().scale
+        };
+        assert!(scale(0.03) > scale(0.0) * 1.05, "a loud voice makes Skipper bigger");
+    }
+
+    #[test]
+    fn skipper_blinks_and_bobs_but_holds_still_under_reduce_motion() {
+        for reduced in [false, true] {
+            let mut r = panel_with(|_| {});
+            r.set_system_reduced_motion(reduced);
+            let (mut eye, mut body) = (Vec::new(), Vec::new());
+            for _ in 0..200 {
+                r.frame(1.0 / 30.0);
+                eye.push(rect(&r, "hero-eye-l")[1]);
+                body.push(rect(&r, "hero-figure")[1]);
+            }
+            let spread = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
+            if reduced {
+                assert_eq!((spread(&eye), spread(&body)), (0.0, 0.0), "Reduce Motion keeps Skipper still");
+            } else {
+                assert!(spread(&eye) > 3.0, "it blinks: {}", spread(&eye));
+                assert!(spread(&body) > 1.0, "it bobs: {}", spread(&body));
+            }
+        }
+    }
+
+    #[test]
+    fn how_a_request_ended_shows_for_a_moment() {
+        // `frame(dt)` moves the headless clock on by `dt`.
+        let mut r = panel_with(|_| {});
+        r.update(|ui, tx| ui.flash(Mood::Done, tx));
+        r.frame(1.0);
+        assert_eq!(r.state.mood(), Mood::Done);
+        r.frame(1.0);
+        assert_eq!(r.state.mood(), Mood::Idle, "the hop lasts 1.8 s");
+        r.update(|ui, tx| ui.set_status("The model didn't answer".into(), Kind::Error, tx));
+        r.frame(2.5);
+        assert_eq!(r.state.mood(), Mood::Error);
+        r.frame(1.0);
+        assert_eq!(r.state.mood(), Mood::Idle, "the wince lasts 3 s");
+        r.update(|ui, tx| ui.set_status("The model didn't answer".into(), Kind::Error, tx));
+        r.update(|ui, tx| ui.set_status("Thinking…".into(), Kind::Busy, tx));
+        r.frame(0.1);
+        assert_eq!(r.state.mood(), Mood::Thinking, "a new request clears the last one's face");
+        r.update(|ui, tx| {
+            ui.acting = true;
+            ui.set_status("Done.".into(), Kind::Done, tx);
+            ui.set_status("Transcribing…".into(), Kind::Busy, tx);
+        });
+        assert_eq!(r.state.mood(), Mood::Thinking, "the next request doesn't start out acting");
+    }
+
+    #[test]
+    fn skipper_rides_in_the_voice_hud() {
+        for hud in [Hud::Listening, Hud::Working("open it".into()), Hud::Answer { kind: Kind::Done, text: "Done.".into(), until: None }] {
+            let mut ui = Ui::headless();
+            ui.hud = hud.clone();
+            assert!(rt(ui).find("hud-skipper").is_some(), "{hud:?}");
+        }
+    }
+
     #[test]
     fn letter_tiles_get_a_stable_color() {
         assert_eq!(letter_color("github.com"), letter_color("github.com"));
         assert_ne!(letter_color("github.com"), letter_color("news.ycombinator.com"));
     }
 }
-

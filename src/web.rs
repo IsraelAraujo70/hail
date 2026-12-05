@@ -166,6 +166,17 @@ pub fn eval(id: u64, js: &str, reply: Sender<String>) {
     with(id, |view| view.evaluate_script_with_callback(js, move |r| drop(reply.send(r))));
 }
 
+/// Takes the assistant's cursor and glow off every page: the request ended or you stopped it.
+pub fn release_all() {
+    let js = agent::wrap("release()");
+    WEB.with(|w| {
+        let Ok(w) = w.try_borrow() else { return };
+        for (_, view) in &w.views {
+            let _ = view.evaluate_script(&js);
+        }
+    });
+}
+
 /// Gives the page the keyboard (after a navigation from the address field).
 pub fn focus_page(id: u64) {
     with(id, |view| view.focus());

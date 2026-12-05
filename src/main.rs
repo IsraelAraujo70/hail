@@ -14,6 +14,7 @@ mod audio;
 mod chrome;
 mod config;
 mod library;
+mod mascot;
 mod providers;
 mod settings;
 mod theme;
@@ -216,6 +217,14 @@ impl Browser for PageHandle {
         self.0.ui(move |ui, _| ui.fill_login(tx));
         self.ask_ui(rx, Duration::from_secs(30)).unwrap_or_else(|e| format!("error: {e}"))
     }
+
+    fn acting(&self, on: bool) {
+        self.0.ui(move |ui, _| ui.acting = on);
+    }
+
+    fn hands_off(&self) {
+        self.0.ui(|_, _| web::release_all());
+    }
 }
 
 /// Requests handled on the spot, without the model.
@@ -263,6 +272,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
             shared.ui(move |ui, tx| {
+                web::release_all();
                 ui.heard = heard;
                 ui.set_status("Cancelled.".into(), Kind::Done, tx);
             });
@@ -343,6 +353,15 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
         shared.working.store(true, Ordering::Relaxed);
         let outcome = agent.run(&command, &page, &shared.cancel);
         shared.working.store(false, Ordering::Relaxed);
+        // Skipper hops when a request lands and winces when one fails.
+        let mood = match &outcome {
+            Outcome::Done(_) | Outcome::Said(_) => Some(mascot::Mood::Done),
+            Outcome::Failed(_) => Some(mascot::Mood::Error),
+            _ => None,
+        };
+        if let Some(m) = mood {
+            shared.ui(move |ui, tx| ui.flash(m, tx));
+        }
         match outcome {
             Outcome::Done(s) => {
                 shared.status(&s, Kind::Done);
@@ -357,6 +376,10 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             Outcome::Cancelled => {
                 shared.status("Cancelled.", Kind::Done);
                 shared.log(Role::Note, "Cancelled.");
+            }
+            Outcome::TakenOver => {
+                shared.status("You took over.", Kind::Done);
+                shared.log(Role::Note, "You took over the page, so I stopped.");
             }
             Outcome::Failed(e) => {
                 shared.status(&e, Kind::Error);
