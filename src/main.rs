@@ -95,6 +95,7 @@ fn refresh_logins(shared: &Arc<Shared>) {
         *shared.login_origins.lock().unwrap() = logins.iter().map(|l| l.origin.clone()).collect();
         let list: Vec<Value> = logins.iter().map(|l| json!({"origin": l.origin, "username": l.username})).collect();
         let _ = shared.proxy.send_event(UserEvent::Settings(json!({"logins": list})));
+        let _ = shared.proxy.send_event(UserEvent::Menu("refresh-tabs".into()));
     });
 }
 
@@ -692,11 +693,13 @@ impl App {
     }
 
     fn push_tabs(&self) {
+        let origins = self.shared.login_origins.lock().unwrap().clone();
+        let can_fill = |t: &Tab| t.login && vault::origin_of(&t.url).is_some_and(|o| origins.contains(&o));
         let lib = self.shared.library.lock().unwrap();
         let tabs: Vec<Value> = self
             .tabs
             .iter()
-            .map(|t| json!({"id": t.id, "title": t.title, "url": t.url, "loading": t.loading, "icon": t.icon, "favorite": lib.is_favorite(&t.url), "login": t.login}))
+            .map(|t| json!({"id": t.id, "title": t.title, "url": t.url, "loading": t.loading, "icon": t.icon, "favorite": lib.is_favorite(&t.url), "login": can_fill(t)}))
             .collect();
         drop(lib);
         *self.shared.tabs.lock().unwrap() = (self.tabs.iter().map(|t| (t.title.clone(), t.url.clone())).collect(), self.active);
@@ -1300,6 +1303,7 @@ impl App {
             }
             "next-tab" => self.select((self.active + 1) % self.tabs.len()),
             "prev-tab" => self.select((self.active + self.tabs.len() - 1) % self.tabs.len()),
+            "refresh-tabs" => self.push_tabs(),
             "refresh-library" => {
                 self.push_favorites();
                 self.push_logins();
@@ -1678,7 +1682,8 @@ fn main() -> wry::Result<()> {
                 if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
                     app.shared.library.lock().unwrap().set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
                     t.icon = icon;
-                    t.login = login && vault::origin_of(&t.url).is_some_and(|o| app.shared.login_origins.lock().unwrap().contains(&o));
+                    // Whether the page has a login form; push_tabs shows the key when a password is saved for it.
+                    t.login = login;
                 }
                 app.push_tabs();
             }
