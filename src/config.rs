@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::providers;
 
+/// The tab sidebar's width in points: its default, and the range a drag keeps it in.
+pub const SIDEBAR_WIDTH: f32 = 252.0;
+pub const SIDEBAR_MIN: f32 = 180.0;
+pub const SIDEBAR_MAX: f32 = 420.0;
+
 pub fn dir() -> PathBuf {
     // Tests that change a setting save it, so they write to a scratch folder, never the user's.
     if cfg!(test) {
@@ -36,6 +41,8 @@ pub struct Config {
     pub layout: String,
     /// Whether the sidebar is expanded (side layout) or shown (top layout).
     pub sidebar: bool,
+    /// The expanded sidebar's width (dragging its edge sets it), within `SIDEBAR_MIN..=SIDEBAR_MAX`.
+    pub sidebar_width: f32,
     /// "system", "light" or "dark".
     pub theme: String,
     /// One of the macOS accent colors, or "multicolor" to follow the system's.
@@ -68,6 +75,7 @@ impl Default for Config {
             instructions: String::new(),
             layout: "top".into(),
             sidebar: false,
+            sidebar_width: SIDEBAR_WIDTH,
             theme: "system".into(),
             accent: "multicolor".into(),
             mic_mode: "always".into(),
@@ -126,6 +134,7 @@ impl Config {
         if self.voice_model.is_empty() {
             self.voice_model = providers::default_speech_model(&self.voice_provider).into();
         }
+        self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
     }
 
     /// One provider setting ("" while unset).
@@ -203,6 +212,7 @@ impl Config {
             "mic_mode" if matches!(value.as_str(), Some("always" | "toggle" | "push")) => self.mic_mode = s().unwrap(),
             "hotkey" => self.hotkey = s().unwrap_or_else(|| self.hotkey.clone()),
             "sidebar" if b.is_some() => self.sidebar = b.unwrap(),
+            "sidebar_width" if value.is_number() => self.sidebar_width = (value.as_f64().unwrap() as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             "panel" if b.is_some() => self.panel = b.unwrap(),
             "speak" if b.is_some() => self.speak = b.unwrap(),
             "mic_paused" if b.is_some() => self.mic_paused = b.unwrap(),
@@ -251,6 +261,11 @@ mod tests {
         c.set("layout", &json!("diagonal"));
         c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": "  "}));
         c.set("mic_mode", &json!("push"));
+        c.set("sidebar_width", &json!("wide"));
+        assert_eq!(c.sidebar_width, SIDEBAR_WIDTH);
+        c.set("sidebar_width", &json!(9000));
+        assert_eq!(c.sidebar_width, SIDEBAR_MAX);
+        assert_eq!(parse(r#"{"sidebar_width":3}"#).sidebar_width, SIDEBAR_MIN, "a hand-edited width is clamped on load");
         assert_eq!((c.layout.as_str(), c.setting("openrouter", "key"), c.mic_mode.as_str()), ("top", "sk-or-secret", "push"));
         c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": " sk-or-new "}));
         assert_eq!(c.setting("openrouter", "key"), "sk-or-new");
