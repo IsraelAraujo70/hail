@@ -8,6 +8,7 @@ mod agent;
 mod audio;
 mod chrome;
 mod openrouter;
+mod updater;
 mod vault;
 
 use std::path::PathBuf;
@@ -323,6 +324,8 @@ fn main() -> wry::Result<()> {
         match a.as_str() {
             "--url" => home = agent::normalize_url(&it.next().expect("--url needs a URL")),
             "--simulate" => simulated.extend(it.by_ref()),
+            "--check-update" => updater::cli(false),
+            "--self-update" => updater::cli(true),
             other => home = agent::normalize_url(other),
         }
     }
@@ -429,6 +432,7 @@ fn main() -> wry::Result<()> {
         *control_flow = ControlFlow::Wait;
         let _ = &audio_tx;
         match event {
+            Event::NewEvents(tao::event::StartCause::Init) => updater::confirm_current_start(),
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
                 *control_flow = ControlFlow::Exit
             }
