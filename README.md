@@ -1,8 +1,8 @@
 <p align="center"><img src="packaging/icon.svg" width="128" height="128" alt=""></p>
 
-<h1 align="center">Voice Browser</h1>
+<h1 align="center">Hail</h1>
 
-<p align="center">A Mac browser you steer with your voice. You set the course; the assistant takes the helm.</p>
+<p align="center">A voice browser for the Mac. To hail a ship is to call out to it; you call this browser with your voice. You set the course; the assistant takes the helm.</p>
 
 ---
 
@@ -12,8 +12,8 @@ It's a native Mac app, not Electron. It's written in Rust, its window is drawn o
 
 ## Get it
 
-1. Download `Voice-Browser-macOS.zip` from the [latest release](../../releases/latest) and unzip it.
-2. Move **Voice Browser** to Applications. The first time, right-click it → **Open** → **Open**, because it isn't notarized yet. After that it updates itself.
+1. Download `Hail-macOS.zip` from the [latest release](../../releases/latest) and unzip it.
+2. Move **Hail** to Applications. The first time, right-click it → **Open** → **Open**, because it isn't notarized yet. After that it updates itself.
 3. Allow the microphone when macOS asks.
 4. Paste your [OpenRouter key](https://openrouter.ai/keys) in Settings → Assistant. Settings opens by itself the first time.
 5. Optional: Settings → Import brings over your Chrome bookmarks, history, passwords and sign-ins.
@@ -102,7 +102,7 @@ cargo run -- url1 url2         # opens each URL in a tab
 cargo test
 cargo run -- --simulate tests/fixtures/*.wav   # plays recorded commands instead of the mic, then quits
 cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session
-scripts/bundle-macos.sh        # builds dist/Voice Browser.app (universal) on a Mac
+scripts/bundle-macos.sh        # builds dist/Hail.app (universal) and both release zips on a Mac
 target/debug/voice-browser --rune --snap out.png --scene side-panel   # draws the window headless (debug builds; scenes in src/ui.rs)
 scripts/render-icon.sh         # renders packaging/icon.svg to the PNG the app bundle uses
 ```
@@ -111,7 +111,11 @@ macOS only. The toolchain is pinned in `rust-toolchain.toml` to the version Rune
 
 ## Releases and auto-update
 
-Every push to `main` publishes the next patch release (`.github/workflows/release.yml`) with `Voice-Browser-macOS.zip`. The app checks GitHub Releases and downloads the new zip next to the installed `Voice Browser.app`. It verifies GitHub's SHA-256 and that the new app is signed by the **same identity** as the running one, then swaps it in and relaunches. The old app is kept until the new one confirms its window is up; if the new one quits first, the old one is put back.
+Every push to `main` publishes the next patch release (`.github/workflows/release.yml`) with `Hail-macOS.zip`. The app checks GitHub Releases and downloads the new zip next to the installed `Hail.app`. It verifies GitHub's SHA-256 and that the new app is signed by the **same identity** as the running one, then swaps it in and relaunches. The old app is kept until the new one confirms its window is up; if the new one quits first, the old one is put back.
+
+### From Voice Browser to Hail
+
+The app was called Voice Browser until 0.1.x, and those installs look for `Voice-Browser-macOS.zip` with `Voice Browser.app` inside. So every release also publishes that zip, holding the same signed app under the old folder name (the folder's name isn't part of the signature). Such an install updates in place and stays `Voice Browser.app`; a few seconds after it starts, the new version renames its own folder to `Hail.app`, once the update helper is done (it may still need that path to put the previous version back), and only when no `Hail.app` is already beside it and the folder is writable. Everything else keeps the old name on purpose: the bundle identifier `dev.voicebrowser.app` and the signing identity (microphone permission, Keychain, update trust), the executable, the settings folder, the Keychain item and the repository.
 
 The code is in `src/updater.rs`. The hidden flags `--check-update` and `--self-update` drive it from a terminal, and `VOICE_BROWSER_UPDATE_TAG=v0.1.1-rc.N` opts a run into a specific prerelease. Update checks need no token. When `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token` provides one, it is sent only to api.github.com.
 

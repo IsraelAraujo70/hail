@@ -980,7 +980,7 @@ fn updates(ui: &Ui, t: &Theme) -> El {
     if let Some(p) = &ui.settings.icon {
         app = app.child(el().size(56.0, 56.0).pixels(p));
     }
-    app = app.child(col().gap(2.0).child(text("Voice Browser").font(font(size::TITLE, 600.0)).color(t.text)).child(label(format!("Version {}", crate::VERSION), size::SMALL, t.text2)));
+    app = app.child(col().gap(2.0).child(text("Hail").font(font(size::TITLE, 600.0)).color(t.text)).child(label(format!("Version {}", crate::VERSION), size::SMALL, t.text2)));
     let status = if ui.update_text.is_empty() { "Not checked yet.".to_owned() } else { ui.update_text.clone() };
     let color = match ui.update_state {
         UpdateState::Error => t.red,

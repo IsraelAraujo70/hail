@@ -29,7 +29,7 @@ jobs:
         if: env.OPENROUTER_API_KEY != ''
         run: |
           mkdir -p e2e
-          "dist/Voice Browser.app/Contents/MacOS/voice-browser" --simulate tests/fixtures/*.wav > e2e/run.log 2>&1 &
+          "dist/Hail.app/Contents/MacOS/voice-browser" --simulate tests/fixtures/*.wav > e2e/run.log 2>&1 &
           pid=$!
           # A screenshot after each command lands (the simulation paces itself like speech).
           for i in $(seq 1 14); do sleep 4; screencapture -x "e2e/shot-$(printf %02d $i).png" || true; done
@@ -42,13 +42,13 @@ jobs:
         run: |
           mkdir -p e2e
           (for i in $(seq 1 25); do sleep 4; screencapture -x "e2e/stock-$(printf %02d $i).png" || true; done) &
-          scripts/e2e-stock.sh "dist/Voice Browser.app/Contents/MacOS/voice-browser" | tee e2e/stock.log
+          scripts/e2e-stock.sh "dist/Hail.app/Contents/MacOS/voice-browser" | tee e2e/stock.log
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Voice-Browser-macOS
-          path: dist/Voice-Browser-macOS.zip
+          name: Hail-macOS
+          path: dist/Hail-macOS.zip
 
       - uses: actions/upload-artifact@v4
         if: always()

@@ -2,8 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Voice Browser</string>
-  <key>CFBundleDisplayName</key><string>Voice Browser</string>
+  <key>CFBundleName</key><string>Hail</string>
+  <key>CFBundleDisplayName</key><string>Hail</string>
   <key>CFBundleIdentifier</key><string>dev.voicebrowser.app</string>
   <key>CFBundleExecutable</key><string>voice-browser</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -12,7 +12,7 @@
   <key>CFBundleShortVersionString</key><string>__VERSION__</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Voice Browser listens to your voice so you can browse hands-free.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Hail listens to your voice so you can browse hands-free.</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 </dict>

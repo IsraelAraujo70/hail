@@ -1,4 +1,4 @@
-"""Mock stock-entry app for testing Voice Browser against a select2 form.
+"""Mock stock-entry app for testing Hail against a select2 form.
 
     python3 examples/stock-entry/server.py [port]
 

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Voice Browser">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Hail">
   <!-- "Rumo": a sailboat inside a lit world (the web), sailing on the voice's wave. A browser is a navigator; the assistant is the captain. Render with scripts/render-icon.sh. -->
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">

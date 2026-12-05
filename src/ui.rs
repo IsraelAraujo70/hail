@@ -939,7 +939,7 @@ impl Ui {
                 self.update = Some(r);
                 (UpdateState::Ready, text)
             }
-            Ok(None) => (UpdateState::Current, format!("Voice Browser {} is up to date.", crate::VERSION)),
+            Ok(None) => (UpdateState::Current, format!("Hail {} is up to date.", crate::VERSION)),
             // Background checks fail quietly (offline, no token); a click shows why.
             Err(e) if manual => (UpdateState::Error, format!("Couldn't check for updates: {e}")),
             Err(_) => return,
@@ -956,7 +956,7 @@ impl Ui {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let result = (|| {
-                let target = updater::install_target(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+                let target = updater::current_target()?;
                 let stage = updater::prepare(&release, &target)?;
                 updater::install(&stage, &target, &release.tag_name, &updater::notice_path())
             })();

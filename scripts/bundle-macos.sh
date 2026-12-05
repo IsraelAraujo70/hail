@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds a universal (Apple silicon + Intel) "Voice Browser.app" into dist/ and zips it.
+# Builds a universal (Apple silicon + Intel) "Hail.app" into dist/ and zips it twice: Hail-macOS.zip,
+# and Voice-Browser-macOS.zip holding the same signed app as "Voice Browser.app", the asset and folder
+# that installs from before the rename (0.1.x) look for when they update.
 # Signed with the "Voice Browser Release" identity so macOS permissions (microphone, Keychain) and
 # the auto-updater survive updates: VB_SIGNING_KEYCHAIN in CI, else the dedicated local keychain
 # (see README "Release signing"), else ad-hoc with a warning (VB_REQUIRE_SIGNING=1 makes that fatal).
@@ -9,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-APP="dist/Voice Browser.app"
+APP="dist/Hail.app"
 
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --release --locked --target "$target"
@@ -33,5 +35,18 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 scripts/sign.sh "$APP"
 codesign --verify --deep --strict "$APP"
-(cd dist && rm -f Voice-Browser-macOS.zip && ditto -c -k --keepParent "Voice Browser.app" Voice-Browser-macOS.zip)
-echo "built $APP ($(du -sh "$APP" | cut -f1)) and dist/Voice-Browser-macOS.zip"
+# The bundle folder's name isn't part of the signature, so the legacy copy stays valid; each zip is
+# checked as it unpacks, the way the updater does.
+LEGACY="$(mktemp -d)/Voice Browser.app"
+ditto "$APP" "$LEGACY"
+rm -f dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip
+ditto -c -k --keepParent "$APP" dist/Hail-macOS.zip
+ditto -c -k --keepParent "$LEGACY" dist/Voice-Browser-macOS.zip
+rm -rf "$(dirname "$LEGACY")"
+for zip in "Hail-macOS.zip:Hail.app" "Voice-Browser-macOS.zip:Voice Browser.app"; do
+  CHECK=$(mktemp -d)
+  ditto -x -k "dist/${zip%%:*}" "$CHECK"
+  codesign --verify --deep --strict "$CHECK/${zip#*:}"
+  rm -rf "$CHECK"
+done
+echo "built $APP ($(du -sh "$APP" | cut -f1)), dist/Hail-macOS.zip and dist/Voice-Browser-macOS.zip"
