@@ -7,7 +7,6 @@ license = "MIT"
 
 [dependencies]
 wry = "0.58"
-tao = "0.38"
 cpal = "0.18"
 ureq = { version = "3.5", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +19,10 @@ cbc = { version = "0.1", features = ["alloc"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = "0.10"
 sha2 = "0.10"
+# Favicons arrive as ICO, PNG, JPEG, GIF, WebP or BMP; same version and codecs Rune links.
+image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
+# The native UI. Pinned to a dev rev; the [patch.crates-io] block below must match it.
+rune = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39", default-features = false, features = ["accessibility", "metal-backend", "png", "svg"] }
 
 [profile.release]
 lto = true
@@ -27,12 +30,19 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSWindow", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
-global-hotkey = "0.7"
-muda = "0.22"
 security-framework = "3.7"
-window-vibrancy = "0.7"
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"
+# Rune patches these crates; Cargo doesn't inherit a dependency's patches, so they're repeated here
+# at the same rev (Rune's crates/rune/README.md, "Depending on Rune").
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39" }

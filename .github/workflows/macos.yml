@@ -19,11 +19,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Unit tests
+      - name: Unit tests (including the light and dark text contrast gate, theme::tests)
         run: cargo test --locked
-
-      - name: Text contrast of the light and dark themes
-        run: node scripts/check-contrast.mjs
 
       - name: Build the app
         run: scripts/bundle-macos.sh
