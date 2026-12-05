@@ -431,7 +431,9 @@ impl Ui {
 
     /// Downloads and decodes an icon once, off the UI thread.
     fn want_icon(&mut self, url: &str) {
-        if url.is_empty() || !url.starts_with("http") || self.icons.contains_key(url) || self.shared.app.get().is_none() {
+        // ponytail: a fixed ceiling instead of eviction; a session never shows 512 distinct icons.
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web || self.icons.len() >= 512 || self.icons.contains_key(url) || self.shared.app.get().is_none() {
             return;
         }
         self.icons.insert(url.to_owned(), Favicon::Pending);
@@ -618,6 +620,7 @@ impl Ui {
     pub fn push(&mut self, down: bool) {
         if down && !self.holding {
             self.holding = true;
+            self.heard.clear();
             self.shared.listening.store(true, Ordering::Relaxed);
             self.shared.mic.holding.store(true, Ordering::Relaxed);
             self.sync_stream();
@@ -1733,7 +1736,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
     if ui.busy {
         log = log.child(text("Thinking…").key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
     }
-    let scroller = col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(log);
+    let scroller = col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log);
 
     let can_send = !ui.composer.text.trim().is_empty();
     let composer = row()
@@ -2135,11 +2138,13 @@ mod tests {
         let mut ui = Ui::headless();
         ui.prefs.mic_mode = "push".into();
         ui.set_mode();
+        ui.heard = "open YouTube".into();
         let mut r = rt(ui);
         let (x, y) = r.find("mic").unwrap();
         r.pointer_down(x, y);
         r.frame(0.1);
         assert!(r.state.holding && r.state.shared.mic.holding.load(Ordering::Relaxed));
+        assert!(r.state.heard.is_empty(), "the last request's words don't stand in for this one");
         assert_eq!(r.state.mic_look(), MicLook::Speaking);
         assert_eq!(r.state.hud, Hud::Listening);
         r.pointer_up(x, y);

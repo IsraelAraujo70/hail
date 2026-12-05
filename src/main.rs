@@ -471,8 +471,12 @@ fn menu() -> Vec<MenuItem<Ui>> {
         item("File", "New Tab", Some("cmd+t"), |ui, tx| ui.open_tab(None, true, tx)),
         item("File", "Open Location…", Some("cmd+l"), |ui, tx| ui.focus_address(tx)),
         MenuItem::separator().menu("File"),
-        // ⌘W closes Settings when it's the window in front, a tab otherwise.
-        item("File", "Close Tab", Some("cmd+w"), |ui, tx| if tx.window_key() == Some("settings") { tx.close_window() } else { ui.close(ui.active) }),
+        // ⌘W closes Settings when it's the window in front, a tab otherwise. Menu actions run on the
+        // main window's runtime, so Settings tracks its own focus.
+        item("File", "Close Tab", Some("cmd+w"), |ui, _| match (&ui.settings.window, ui.settings.focused) {
+            (Some(w), true) => w.close(),
+            _ => ui.close(ui.active),
+        }),
         item("View", "Toggle Sidebar", Some("cmd+shift+l"), |ui, tx| {
             let v = !ui.prefs.sidebar;
             ui.set_pref("sidebar", json!(v), tx);
@@ -491,12 +495,12 @@ fn menu() -> Vec<MenuItem<Ui>> {
         item("History", "Add to Favorites", Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
         item("Voice", "Start or Stop Listening", Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
         MenuItem::separator().menu("Window"),
-        item("Window", "Show Next Tab", Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len())),
-        item("Window", "Show Previous Tab", Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len() - 1) % ui.tabs.len())),
+        item("Window", "Show Next Tab", Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len().max(1))),
+        item("Window", "Show Previous Tab", Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len().max(1) - 1) % ui.tabs.len().max(1))),
     ];
     let tabs = (1..=9).map(|n| {
         let title = if n == 9 { "Last Tab".to_owned() } else { format!("Tab {n}") };
-        MenuItem::with_action(title.clone(), move |ui: &mut Ui, _| ui.select(if n == 9 { ui.tabs.len() - 1 } else { n - 1 }))
+        MenuItem::with_action(title.clone(), move |ui: &mut Ui, _| ui.select(if n == 9 { ui.tabs.len().saturating_sub(1) } else { n - 1 }))
             .id(title)
             .key_equivalent(key(&format!("cmd+{n}")))
     });
@@ -529,6 +533,10 @@ fn main() {
     }
     let simulating = !simulated.is_empty();
     let headless = !rune_args.is_empty();
+    if simulating {
+        // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
+        unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
+    }
     if urls.is_empty() {
         urls.push(START.into());
     }
@@ -594,8 +602,6 @@ fn main() {
 
     let init_shared = shared.clone();
     if simulating {
-        // SAFETY: set before any other thread starts.
-        unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
         simulate(simulated, audio_tx.clone(), idle_rx, shared.clone());
     } else if !headless {
         refresh_logins(&shared);

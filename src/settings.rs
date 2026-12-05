@@ -92,6 +92,8 @@ const IMPORTS: [(&str, &str); 4] = [
 #[derive(Default)]
 pub struct SettingsUi {
     pub open: bool,
+    /// Settings is the key window (menu actions can't tell which window is in front).
+    pub focused: bool,
     pub window: Option<rune::WindowHandle>,
     pub pane: Pane,
     /// Saved logins (origin, username), once read from the Keychain.
@@ -152,7 +154,15 @@ pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
         .color_scheme(crate::color_scheme(&ui.prefs.theme))
         .fit_content_height()
         .on_key_capture(record_key)
-        .on_close(|ui, _| {
+        .on_focus(|ui, focused, tx| {
+            ui.settings.focused = focused;
+            if !focused {
+                commit_pending(ui, tx);
+            }
+        })
+        .on_close(|ui, tx| {
+            commit_pending(ui, tx);
+            ui.settings.focused = false;
             ui.settings.open = false;
             ui.settings.window = None;
             if ui.settings.recording {
@@ -680,6 +690,24 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
     rows
 }
 
+/// Saves what's typed in Settings but not committed yet: a focused field gets no blur when the
+/// window closes or loses focus.
+fn commit_pending(ui: &mut Ui, tx: &mut Tx) {
+    if ui.settings.notes.text != ui.prefs.instructions {
+        let v = ui.settings.notes.text.clone();
+        ui.set_pref("instructions", json!(v), tx);
+    }
+    for b in [Backend::Chat, Backend::Speech] {
+        if ui.settings.custom[b.index()] {
+            commit_model(ui, b, tx);
+        }
+    }
+    let ids: Vec<String> = ui.settings.creds.keys().cloned().collect();
+    for id in ids {
+        commit_cred(ui, &id, tx);
+    }
+}
+
 fn commit_model(ui: &mut Ui, b: Backend, tx: &mut Tx) {
     let v = ui.settings.model_ids[b.index()].text.trim().to_owned();
     if v != b.current(&ui.prefs).1 {
@@ -985,6 +1013,14 @@ mod tests {
         let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn typed_notes_are_saved_when_settings_loses_focus_without_a_blur() {
+        let mut r = rt(Pane::Assistant);
+        r.state.settings.notes = TextEdit::new("On the stock form, next means Save & next.");
+        r.update(|ui, tx| commit_pending(ui, tx));
+        assert_eq!(r.state.prefs.instructions, "On the stock form, next means Save & next.");
     }
 
     #[test]
