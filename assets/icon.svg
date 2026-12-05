@@ -1,4 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">VC</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b6cff"/><stop offset="1" stop-color="#7b3cff"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g fill="none" stroke="#fff" stroke-width="56" stroke-linecap="round">
+    <rect x="422" y="250" width="180" height="330" rx="90" fill="#fff" stroke="none"/>
+    <path d="M330 480a182 182 0 0 0 364 0"/>
+    <path d="M512 662v112"/>
+    <path d="M412 774h200"/>
+    <path d="M250 400v160M774 400v160" stroke-width="40" opacity=".55"/>
+  </g>
 </svg>

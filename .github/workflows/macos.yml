@@ -1,0 +1,50 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Build the app
+        run: scripts/bundle-macos.sh
+
+      - name: Run the recorded voice commands on this Mac
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          mkdir -p e2e
+          "dist/Voice Browser.app/Contents/MacOS/voice-browser" --simulate tests/fixtures/*.wav > e2e/run.log 2>&1 &
+          pid=$!
+          # A screenshot after each command lands (the simulation paces itself like speech).
+          for i in $(seq 1 14); do sleep 4; screencapture -x "e2e/shot-$(printf %02d $i).png" || true; done
+          wait $pid || true
+          cat e2e/run.log
+          grep -c '^\[agent\] "' e2e/run.log | grep -qx 6
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Voice-Browser-macOS
+          path: dist/Voice-Browser-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-macos
+          path: e2e/

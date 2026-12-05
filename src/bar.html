@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg:#16171b; --panel:#202228; --line:#2e3038; --text:#e8e9ed; --dim:#8b8e99; --accent:#5b9dff; --live:#34d399; --hot:#f87171; }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font: 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; overflow: hidden; user-select: none; -webkit-user-select: none; }
+  .row { display: flex; align-items: center; gap: 8px; padding: 0 10px; }
+  .top { height: 44px; }
+  .bottom { height: 28px; border-top: 1px solid var(--line); background: var(--panel); }
+  button { all: unset; cursor: pointer; width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--dim); }
+  button:hover { background: var(--panel); color: var(--text); }
+  button svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #url { flex: 1; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 0 12px; font: inherit; outline: none; user-select: text; }
+  #url:focus { border-color: var(--accent); }
+  #mic { width: auto; padding: 0 12px 0 10px; gap: 8px; display: flex; height: 30px; border-radius: 15px; background: var(--panel); border: 1px solid var(--line); color: var(--text); font-weight: 600; }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dim); transition: transform .08s linear, background .2s; }
+  body[data-mic=live] #dot { background: var(--live); }
+  body[data-mic=speaking] #dot { background: var(--hot); }
+  body[data-mic=off] #dot { background: var(--dim); }
+  body[data-mic=error] #dot { background: var(--hot); }
+  #heard { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+  #heard b { color: var(--text); font-weight: 500; }
+  #status { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--dim); }
+  #status.busy { color: var(--accent); }
+  #status.said { color: var(--text); }
+  #status.error { color: var(--hot); }
+  #setup { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; gap: 8px; padding: 0 12px; }
+  body.setup #setup { display: flex; }
+  #setup input { flex: 1; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 0 12px; font: inherit; outline: none; user-select: text; }
+  #setup input:focus { border-color: var(--accent); }
+  #setup .save { width: auto; padding: 0 14px; height: 30px; background: var(--accent); color: #fff; font-weight: 600; border-radius: 8px; }
+  #setup small { color: var(--dim); }
+</style>
+</head>
+<body data-mic="off">
+  <div class="row top">
+    <button title="Back" onclick="send({type:'back'})"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+    <button title="Forward" onclick="send({type:'forward'})"><svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg></button>
+    <button title="Reload" onclick="send({type:'reload'})"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></button>
+    <input id="url" spellcheck="false" placeholder="Say something like “open YouTube”">
+    <button id="mic" title="Pause or resume listening" onclick="send({type:'toggleMic'})"><span id="dot"></span><span id="miclabel">Starting…</span></button>
+    <button title="Settings" onclick="openSetup()"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+  </div>
+  <div class="row bottom">
+    <span id="heard"></span>
+    <span id="status">Say “stop listening” to pause, “start listening” to resume.</span>
+  </div>
+  <div id="setup">
+    <input id="key" type="password" spellcheck="false" placeholder="OpenRouter API key (sk-or-…)">
+    <input id="model" spellcheck="false" style="max-width:260px" placeholder="Model">
+    <button class="save" onclick="saveSetup()">Save</button>
+    <button title="Close" onclick="document.body.classList.remove('setup')"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+  $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') { send({ type: 'navigate', url: $('url').value }); $('url').blur(); } });
+  $('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveSetup(); });
+  function openSetup() { document.body.classList.add('setup'); $('key').focus(); }
+  function saveSetup() {
+    send({ type: 'setup', key: $('key').value.trim(), model: $('model').value.trim() });
+    $('key').value = '';
+    document.body.classList.remove('setup');
+  }
+  const labels = { live: 'Listening', speaking: 'Hearing you', off: 'Paused', error: 'No mic' };
+  window.ui = {
+    update(s) {
+      if (s.url !== undefined && document.activeElement !== $('url')) $('url').value = s.url;
+      if (s.mic) { document.body.dataset.mic = s.mic; $('miclabel').textContent = labels[s.mic] || s.mic; }
+      if (s.level !== undefined) $('dot').style.transform = 'scale(' + (1 + Math.min(s.level * 25, 1.2)) + ')';
+      if (s.heard !== undefined) { $('heard').innerHTML = ''; if (s.heard) { const b = document.createElement('b'); b.textContent = '“' + s.heard + '”'; $('heard').append('Heard ', b); } }
+      if (s.status !== undefined) { $('status').textContent = s.status; $('status').className = s.kind || ''; }
+      if (s.model !== undefined) $('model').value = s.model;
+      if (s.needsKey) openSetup();
+    },
+  };
+  send({ type: 'ready' });
+</script>
+</body>
+</html>
