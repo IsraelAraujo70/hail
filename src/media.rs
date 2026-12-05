@@ -76,36 +76,45 @@ pub fn remember(store: &mut Store, site: &str, devices: &[Device], allow: bool) 
     }
 }
 
-/// Answers a page's request: what was decided before, or the user's answer to `prompt` (which gets
-/// the question and returns None when it couldn't be shown), kept for next time. A prompt that
-/// couldn't be shown refuses this once and keeps nothing.
-pub fn answer(store: &mut Store, site: &str, devices: &[Device], prompt: impl FnOnce(&str) -> Option<bool>) -> bool {
-    match decide(store, site, devices) {
-        Decision::Allow => true,
-        Decision::Deny => false,
-        Decision::Ask => match prompt(&question(site, devices)) {
-            Some(allow) => {
-                remember(store, site, devices, allow);
-                allow
-            }
-            None => false,
-        },
+/// Answers a page's request: what was decided before, or the user's answer to `prompt` about the
+/// devices not answered yet (so refusing the camera keeps an allowed microphone), kept for next
+/// time. `prompt` gets the question and returns None when it couldn't be shown: that refuses this
+/// once and keeps nothing. The saved answers are read again after the prompt, since an answer for
+/// another tab may have been saved while it was up.
+pub fn answer(site: &str, devices: &[Device], read: impl Fn() -> Store, prompt: impl FnOnce(&str) -> Option<bool>, write: impl FnOnce(Store)) -> bool {
+    let saved = read();
+    match decide(&saved, site, devices) {
+        Decision::Allow => return true,
+        Decision::Deny => return false,
+        Decision::Ask => {}
     }
+    let known = saved.get(site);
+    let open: Vec<Device> = devices.iter().copied().filter(|d| known.and_then(|k| k.get(d)).is_none()).collect();
+    let Some(allow) = prompt(&question(site, &open)) else { return false };
+    let mut fresh = read();
+    remember(&mut fresh, site, &open, allow);
+    write(fresh);
+    allow
 }
 
 /// "https" + "meet.google.com" + 0 → "https://meet.google.com" (WebKit gives port 0 for the
-/// scheme's default port).
-pub fn origin(protocol: &str, host: &str, port: isize) -> String {
-    match port {
+/// scheme's default port). Only web sites keep an answer: a local file, a sandboxed frame (an
+/// opaque origin, all empty) or any other scheme gets None, and its requests are refused, since
+/// they'd all share one key.
+pub fn origin(protocol: &str, host: &str, port: isize) -> Option<String> {
+    if !matches!(protocol, "https" | "http") || host.is_empty() {
+        return None;
+    }
+    Some(match port {
         0 => format!("{protocol}://{host}"),
         p => format!("{protocol}://{host}:{p}"),
-    }
+    })
 }
 
 /// The key a decision is kept under: the page's own site, or "frame in page" for a frame from
 /// another site, so allowing meet.google.com never lets another page that embeds it in.
 pub fn site(requester: &str, page: &str) -> String {
-    if requester == page || page.is_empty() { requester.to_owned() } else { format!("{requester} in {page}") }
+    if requester == page { requester.to_owned() } else { format!("{requester} in {page}") }
 }
 
 /// The page a site key belongs to: "https://meet.google.com" for itself and for frames on it.
@@ -267,29 +276,51 @@ mod mac {
                 // `origin` is the top page's; the frame says who actually asked.
                 // SAFETY: plain property reads on objects WebKit hands us, on the main thread.
                 let requester = unsafe { origin_of(&frame.securityOrigin()) };
-                let site = super::site(&requester, &origin_of(origin));
                 let devices = super::devices(capture_type.0);
-                let mut store = super::load();
-                let before = store.clone();
-                let allow = super::answer(&mut store, &site, &devices, self.ivars().prompt);
-                eprintln!("[media] {} → {}", super::question(&site, &devices), if allow { "allowed" } else { "refused" });
-                if store != before {
-                    super::save(&store);
-                    (self.ivars().changed)();
-                }
+                let allow = match (requester, origin_of(origin)) {
+                    (Some(requester), Some(page)) => {
+                        let site = super::site(&requester, &page);
+                        let changed = &self.ivars().changed;
+                        let allow = super::answer(&site, &devices, super::load, self.ivars().prompt, |s| {
+                            super::save(&s);
+                            changed();
+                        });
+                        eprintln!("[media] {} → {}", super::question(&site, &devices), if allow { "allowed" } else { "refused" });
+                        allow
+                    }
+                    _ => {
+                        eprintln!("[media] refused a request from a page that isn't a web site");
+                        false
+                    }
+                };
                 decision_handler.call((if allow { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
             }
         }
     );
 
-    fn origin_of(o: &WKSecurityOrigin) -> String {
+    fn origin_of(o: &WKSecurityOrigin) -> Option<String> {
         // SAFETY: as above.
         unsafe { super::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) }
     }
 
-    /// The native question. Return (and Escape) answer "Don't Allow": a page can't get a device
-    /// from a key pressed for something else while the alert appears.
+    thread_local! {
+        static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The native question. Return answers "Don't Allow", so a key pressed for something else as
+    /// the alert appears can't hand a page a device; "Allow" takes a click. One question at a time:
+    /// a request from another tab while one is up is refused (not remembered), and the page can ask
+    /// again.
     pub fn prompt(question: &str) -> Option<bool> {
+        if ASKING.with(|a| a.replace(true)) {
+            return None;
+        }
+        let answer = ask(question);
+        ASKING.with(|a| a.set(false));
+        answer
+    }
+
+    fn ask(question: &str) -> Option<bool> {
         let alert = MessageDialog::info(question)
             .detail("You can change this in Settings → Websites.")
             .button(MessageButton::default_action("Don't Allow"))
@@ -407,28 +438,58 @@ mod tests {
         assert_eq!(devices(7), Vec::<Device>::new(), "a capture kind WebKit adds later asks for nothing");
     }
 
+    /// `answer` over an in-memory store, as the delegate runs it over permissions.json.
+    fn ask(s: &std::cell::RefCell<Store>, site: &str, devices: &[Device], prompt: impl FnOnce(&str) -> Option<bool>) -> bool {
+        answer(site, devices, || s.borrow().clone(), prompt, |fresh| *s.borrow_mut() = fresh)
+    }
+
     #[test]
     fn the_prompt_shows_once_per_site_and_its_answer_sticks() {
-        let mut s = Store::new();
+        let s = std::cell::RefCell::new(Store::new());
         let meet = "https://meet.google.com";
         let mut asked = Vec::new();
-        let both = devices(2);
-        assert!(answer(&mut s, meet, &both, |q| {
+        assert!(ask(&s, meet, &devices(2), |q| {
             asked.push(q.to_owned());
             Some(true)
         }));
         assert_eq!(asked, ["Allow meet.google.com to use your camera and microphone?"]);
-        assert!(answer(&mut s, meet, &devices(1), |_| panic!("already allowed: no prompt")));
+        assert!(ask(&s, meet, &devices(1), |_| panic!("already allowed: no prompt")));
 
-        assert!(!answer(&mut s, "https://b.example", &devices(0), |_| Some(false)), "Don't Allow refuses");
-        assert!(!answer(&mut s, "https://b.example", &devices(0), |_| panic!("already refused: no prompt")));
+        assert!(!ask(&s, "https://b.example", &devices(0), |_| Some(false)), "Don't Allow refuses");
+        assert!(!ask(&s, "https://b.example", &devices(0), |_| panic!("already refused: no prompt")));
+    }
+
+    #[test]
+    fn refusing_the_camera_keeps_an_allowed_microphone() {
+        let s = std::cell::RefCell::new(Store::new());
+        let meet = "https://meet.google.com";
+        assert!(ask(&s, meet, &devices(1), |_| Some(true)));
+        let mut asked = String::new();
+        assert!(!ask(&s, meet, &devices(2), |q| {
+            asked = q.to_owned();
+            Some(false)
+        }));
+        assert_eq!(asked, "Allow meet.google.com to use your camera?", "only what wasn't answered is asked");
+        assert!(ask(&s, meet, &devices(1), |_| panic!("no prompt")), "audio-only calls still work");
+    }
+
+    #[test]
+    fn an_answer_saved_while_the_prompt_was_up_is_kept() {
+        let s = std::cell::RefCell::new(Store::new());
+        assert!(ask(&s, "https://a.example", &[Camera], |_| {
+            // Another tab's prompt finished first.
+            remember(&mut s.borrow_mut(), "https://b.example", &[Microphone], true);
+            Some(true)
+        }));
+        assert_eq!(decide(&s.borrow(), "https://b.example", &[Microphone]), Decision::Allow);
+        assert_eq!(decide(&s.borrow(), "https://a.example", &[Camera]), Decision::Allow);
     }
 
     #[test]
     fn a_prompt_that_cannot_show_refuses_without_remembering() {
-        let mut s = Store::new();
-        assert!(!answer(&mut s, "https://a.example", &[Camera], |_| None), "no prompt, no device");
-        assert!(s.is_empty(), "and nothing kept, so it asks next time");
+        let s = std::cell::RefCell::new(Store::new());
+        assert!(!ask(&s, "https://a.example", &[Camera], |_| None), "no prompt, no device");
+        assert!(s.borrow().is_empty(), "and nothing kept, so it asks next time");
     }
 
     #[test]
@@ -453,8 +514,11 @@ mod tests {
 
     #[test]
     fn origins_read_like_the_address_bar() {
-        assert_eq!(origin("https", "meet.google.com", 0), "https://meet.google.com");
-        assert_eq!(origin("http", "localhost", 8765), "http://localhost:8765");
+        assert_eq!(origin("https", "meet.google.com", 0).as_deref(), Some("https://meet.google.com"));
+        assert_eq!(origin("http", "localhost", 8765).as_deref(), Some("http://localhost:8765"));
+        assert_eq!(origin("file", "", 0), None, "local files would all share one key");
+        assert_eq!(origin("", "", 0), None, "so would sandboxed (opaque) frames");
+        assert_eq!(origin("vb", "start", 0), None);
         assert_eq!(question("http://localhost:8765", &[Microphone]), "Allow localhost:8765 to use your microphone?");
         assert_eq!(summary(&BTreeMap::from([(Camera, true), (Microphone, false)])), "Camera: Allowed · Microphone: Not allowed");
         assert_eq!(Capture { camera: true, microphone: true }.what(), "camera and microphone");

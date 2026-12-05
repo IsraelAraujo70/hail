@@ -623,18 +623,21 @@ impl Ui {
     pub fn set_mode(&mut self) {
         self.holding = false;
         self.shared.mic.holding.store(false, Ordering::Relaxed);
-        let listening = match self.prefs.mic_mode.as_str() {
+        let mut listening = match self.prefs.mic_mode.as_str() {
             "toggle" => self.simulating,
             "always" => self.simulating || !self.prefs.mic_paused,
             _ => true,
         };
+        // A mode picked mid-call follows the call's pause like the old one did.
+        self.paused_for_page = self.page_mic && listening && self.prefs.mic_mode != "push";
+        if self.paused_for_page {
+            listening = false;
+        }
         self.shared.listening.store(listening, Ordering::Relaxed);
         self.sync_stream();
     }
 
     fn toggle_listening(&mut self) {
-        // Your choice now wins over resuming when a page lets go of the microphone.
-        self.paused_for_page = false;
         let on = !self.shared.listening.load(Ordering::Relaxed);
         self.set_listening(on);
     }
@@ -642,6 +645,8 @@ impl Ui {
     /// Pauses or resumes listening (the mic button, the shortcut, the menu, "stop/start listening").
     /// Paused, the mic is off. In "always" mode the choice is saved, so a relaunch stays muted.
     pub fn set_listening(&mut self, on: bool) {
+        // Your choice wins over resuming when a page lets go of the microphone.
+        self.paused_for_page = false;
         self.shared.listening.store(on, Ordering::Relaxed);
         if !on {
             self.shared.cancel.store(true, Ordering::Relaxed);
@@ -2332,6 +2337,48 @@ mod tests {
         r.update(|ui, tx| ui.page_capture(2, meeting(false), tx));
         assert!(r.state.shared.listening.load(Ordering::Relaxed), "the camera alone doesn't keep listening paused");
         assert!(matches!(&r.state.hud, Hud::Answer { text, .. } if text.starts_with("Listening again")));
+    }
+
+    #[test]
+    fn none_of_a_call_reaches_hails_mic() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "always".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        assert!(r.state.stream_should_run());
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        assert!(!r.state.stream_should_run(), "the mic is off, so nothing of the call is transcribed or heard as “start listening”");
+        r.update(|ui, _| ui.toggle_listening());
+        assert!(r.state.stream_should_run(), "turned on by you during the call, it listens");
+        r.update(|ui, _| ui.toggle_listening());
+        assert!(!r.state.stream_should_run());
+        r.update(|ui, tx| ui.page_capture(2, Capture::default(), tx));
+        assert!(!r.state.stream_should_run(), "paused by you, it stays off after the call");
+    }
+
+    #[test]
+    fn a_mode_picked_mid_call_keeps_the_pause() {
+        let mut ui = Ui::headless();
+        ui.simulating = false;
+        ui.prefs.mic_mode = "always".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        r.update(|ui, _| {
+            ui.prefs.mic_mode = "toggle".into();
+            ui.set_mode();
+        });
+        r.update(|ui, tx| ui.page_capture(2, Capture::default(), tx));
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed), "toggle waits for the shortcut, call or not");
+
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        r.update(|ui, _| {
+            ui.prefs.mic_mode = "always".into();
+            ui.set_mode();
+        });
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed) && !r.state.stream_should_run(), "switching to always mid-call doesn't open the mic");
+        r.update(|ui, tx| ui.page_capture(2, Capture::default(), tx));
+        assert!(r.state.shared.listening.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 #[cfg(target_os = "macos")]
 #[path = "../src/media.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod media;
 
 /// media.rs keeps permissions.json in the app's config folder; here, a fresh temporary one.
@@ -36,6 +36,7 @@ mod webkit {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{MainThreadMarker, msg_send, sel};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSRunLoop, NSString, NSURL};
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
@@ -103,6 +104,8 @@ mod webkit {
 
     /// Calls getUserMedia and returns "granted" or the error's name.
     fn request(view: &WKWebView, constraints: &str) -> String {
+        let can = eval(view, "[typeof navigator.mediaDevices, window.isSecureContext, document.hasFocus()]");
+        assert!(can.starts_with("[\"object\",true"), "FAILED: getUserMedia isn't available on the page: [mediaDevices, secure, focus] = {can}");
         eval(view, &format!("(window.__r = null, navigator.mediaDevices.getUserMedia({constraints}).then((s) => {{ window.__s = s; window.__r = 'granted'; }}, (e) => {{ window.__r = e.name; }}), 0)"));
         let mut r = String::from("null");
         wait_for(&format!("getUserMedia({constraints}) to settle"), || {
@@ -113,8 +116,9 @@ mod webkit {
     }
 
     /// A WKWebView with WebKit's mock devices (its private testing switches, WKPreferencesPrivate.h)
-    /// on a page at https://fixture.test/.
-    fn page(mtm: MainThreadMarker) -> Retained<WKWebView> {
+    /// on a page at https://fixture.test/, in an on-screen window like the app's pages (WebKit holds
+    /// capture back for pages that aren't visible).
+    fn page(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<WKWebView>) {
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(800.0, 600.0));
         // SAFETY: plain WebKit calls on the main thread with valid arguments; each private setter is
         // checked to exist and takes one BOOL.
@@ -132,17 +136,23 @@ mod webkit {
                 let _: () = objc2::runtime::MessageReceiver::send_message(&*prefs, setter, (Bool::new(on),));
             }
             let view = WKWebView::initWithFrame_configuration(mtm.alloc(), frame, &config);
+            NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(mtm.alloc(), frame, NSWindowStyleMask::Titled, NSBackingStoreType::Buffered, false);
+            window.setReleasedWhenClosed(false);
+            window.setContentView(Some(&view));
+            window.orderFrontRegardless();
+            window.makeFirstResponder(Some(&view));
             let html = "<!doctype html><title>Call</title><p>A video call.</p>";
             view.loadHTMLString_baseURL(&NSString::from_str(html), NSURL::URLWithString(&NSString::from_str("https://fixture.test/")).as_deref());
             wait_for("the page to load", || !view.isLoading() && eval(&view, "document.readyState") == "\"complete\"");
-            view
+            (window, view)
         }
     }
 
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("runs on the main thread");
         let _ = std::fs::remove_dir_all(crate::config::dir());
-        let view = page(mtm);
+        let (_window, view) = page(mtm);
         let hooks = media::attach(&view, stand_in, |c| HELD.with(|h| h.set(c)), || SAVED.with(|s| s.set(s.get() + 1))).expect("hooks attach on the main thread");
         let site = "https://fixture.test";
 

@@ -82,6 +82,9 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
         .with_back_forward_navigation_gestures(true)
         .with_devtools(true)
         .with_visible(false)
+        // media.rs answers camera and microphone requests in front of wry's delegate; should that
+        // ever be skipped, wry refuses them instead of granting (its default with no handler).
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
         .with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1))
         .with_on_page_load_handler(move |ev, url| {
             let finished = matches!(ev, PageLoadEvent::Finished);
