@@ -253,7 +253,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             shared.listening.store(true, Ordering::Relaxed);
             shared.ui(move |ui, tx| {
                 ui.heard = heard;
-                ui.sync_stream();
+                ui.set_listening(true);
                 ui.set_status("Listening again.".into(), Kind::Done, tx);
             });
             shared.log(Role::Note, "Listening again.");
@@ -263,10 +263,10 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             shared.listening.store(false, Ordering::Relaxed);
             shared.cancel.store(true, Ordering::Relaxed);
             shared.ui(move |ui, tx| {
-                web::release_all();
                 ui.heard = heard;
-                ui.sync_stream();
-                ui.set_status("Paused. Say “start listening” to resume.".into(), Kind::Done, tx);
+                ui.set_listening(false);
+                let key = crate::hotkey_label(&ui.prefs.hotkey);
+                ui.set_status(format!("Paused: the mic is off. Click the mic or press {key} to listen again."), Kind::Done, tx);
             });
             shared.log(Role::Note, "Paused listening.");
         }
