@@ -168,6 +168,8 @@ impl Agent {
             json!({"role": "user", "content": format!("{history}Current page:\n{}\n\nUser said: \"{command}\"", Self::page_state(browser))}),
         ];
         let mut actions: Vec<String> = Vec::new();
+        // Whether its hands have been on the page this request (so you could have taken over).
+        let mut held = false;
         let outcome = 'turns: {
             for _ in 0..MAX_STEPS {
                 if cancel.load(Ordering::Relaxed) {
@@ -198,10 +200,18 @@ impl Agent {
                     let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
                     if !matches!(name, "say" | "ask" | "done" | "ignore") {
                         browser.acting(true);
+                        held = true;
                         let at = matches!(name, "click" | "type_text").then(|| args["index"].as_i64().unwrap_or(-1));
                         if !take_hold(browser, at) {
                             break 'turns Outcome::TakenOver;
                         }
+                        // Stop or Esc during the glide: the action doesn't land.
+                        if cancel.load(Ordering::Relaxed) {
+                            break 'turns Outcome::Cancelled;
+                        }
+                    } else if held && took_over(browser) {
+                        // You took over while it thought: it doesn't answer or ask over you.
+                        break 'turns Outcome::TakenOver;
                     }
                     let result = self.act(name, &args, browser, &mut finish);
                     if args["finish"].as_bool() == Some(true) && !result.starts_with("error") {
@@ -227,7 +237,7 @@ impl Agent {
                     browser.settle();
                 }
                 // You may have clicked or typed in the page meanwhile: then it stops before asking again.
-                if browser.eval("tookOver()").ok().and_then(|v| v.as_bool()) == Some(true) {
+                if took_over(browser) {
                     break 'turns Outcome::TakenOver;
                 }
                 let state = Self::page_state(browser);
@@ -359,11 +369,17 @@ fn take_hold(browser: &dyn Browser, at: Option<i64>) -> bool {
         Some(-1) => false,
         Some(ms) if ms > 0 => {
             std::thread::sleep(std::time::Duration::from_millis(ms.min(400) as u64));
-            true
+            // A click of yours during the glide counts too.
+            !took_over(browser)
         }
         // No page to hold (still loading, or the element is gone): the action reports it.
         _ => true,
     }
+}
+
+/// Whether you clicked or typed in the page since the assistant put its hands on it.
+fn took_over(browser: &dyn Browser) -> bool {
+    browser.eval("tookOver()").ok().and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn capitalize(s: &str) -> String {
@@ -438,10 +454,18 @@ mod tests {
         }
     }
 
+    /// When the user takes over in these runs.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Grab {
+        Never,
+        DuringTheGlide,
+        AfterTheClick,
+    }
+
     /// A page that records what the agent did to it; `aim` and `tookOver` answer as page.js would.
     struct Page {
         aim: i64,
-        took_over: bool,
+        grab: Grab,
         log: RefCell<Vec<String>>,
     }
 
@@ -452,7 +476,10 @@ mod tests {
                 "snapshot()" => json!({"url": "https://example.com/", "title": "Example", "scroll": "0/0", "elements": ["[0] button \"Sign in\""], "notes": [], "text": ""}),
                 e if e.starts_with("aim(") => json!(self.aim),
                 e if e.starts_with("click(") => json!("clicked \"Sign in\""),
-                "tookOver()" => json!(self.took_over),
+                "tookOver()" => {
+                    let clicked = self.log.borrow().iter().any(|e| e.starts_with("click("));
+                    json!(self.grab == Grab::DuringTheGlide || (self.grab == Grab::AfterTheClick && clicked))
+                }
                 _ => Value::Null,
             })
         }
@@ -479,8 +506,8 @@ mod tests {
         }
     }
 
-    fn run(aim: i64, finish: bool, took_over: bool) -> (Outcome, Vec<String>) {
-        let page = Page { aim, took_over, log: RefCell::default() };
+    fn run(aim: i64, finish: bool, grab: Grab) -> (Outcome, Vec<String>) {
+        let page = Page { aim, grab, log: RefCell::default() };
         let outcome = Agent::new(Box::new(ClickFirst { finish }), "m".into()).run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
         (outcome, page.log.into_inner())
     }
@@ -488,15 +515,15 @@ mod tests {
     #[test]
     fn the_cursor_lands_before_the_click_and_lets_go_after() {
         let started = std::time::Instant::now();
-        let (outcome, log) = run(300, true, false);
+        let (outcome, log) = run(300, true, Grab::Never);
         assert!(matches!(outcome, Outcome::Done(ref s) if s == "Clicked \"Sign in\""));
-        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "click(0)", "hands_off"]);
+        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "tookOver()", "click(0)", "hands_off"]);
         assert!(started.elapsed() >= std::time::Duration::from_millis(300), "it waits out the glide before clicking");
     }
 
     #[test]
     fn taking_over_the_page_stops_the_request_before_it_acts() {
-        let (outcome, log) = run(-1, true, false);
+        let (outcome, log) = run(-1, true, Grab::Never);
         assert!(matches!(outcome, Outcome::TakenOver));
         assert!(!log.iter().any(|e| e.starts_with("click(")), "{log:?}");
         assert_eq!(log.last().map(String::as_str), Some("hands_off"));
@@ -504,9 +531,16 @@ mod tests {
 
     #[test]
     fn taking_over_between_steps_stops_before_the_next_one() {
-        let (outcome, log) = run(300, false, true);
+        let (outcome, log) = run(300, false, Grab::AfterTheClick);
         assert!(matches!(outcome, Outcome::TakenOver));
-        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "click(0)", "tookOver()", "hands_off"], "no second look at the page, no second model call");
+        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "tookOver()", "click(0)", "tookOver()", "hands_off"], "no second look at the page, no second model call");
+    }
+
+    #[test]
+    fn taking_over_during_the_glide_stops_the_click() {
+        let (outcome, log) = run(300, true, Grab::DuringTheGlide);
+        assert!(matches!(outcome, Outcome::TakenOver));
+        assert!(!log.iter().any(|e| e.starts_with("click(")), "{log:?}");
     }
 
     #[test]

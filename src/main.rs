@@ -263,6 +263,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             shared.listening.store(false, Ordering::Relaxed);
             shared.cancel.store(true, Ordering::Relaxed);
             shared.ui(move |ui, tx| {
+                web::release_all();
                 ui.heard = heard;
                 ui.sync_stream();
                 ui.set_status("Paused. Say “start listening” to resume.".into(), Kind::Done, tx);

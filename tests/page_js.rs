@@ -159,6 +159,30 @@ mod webkit {
         check("and the next request starts fresh", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0);
         page.eval("release()");
         check("the page still has one overlay", page.eval("document.querySelectorAll('vb-assistant').length") == 1);
+
+        // A framework re-rendering <html> drops the overlay after you took over.
+        page.eval(&format!("aim({go})"));
+        page.eval("(window.__vbHands.tookOver = true, document.querySelector('vb-assistant').remove(), 0)");
+        check("you taking over outlives the page dropping the overlay", page.eval(&format!("aim({go})")) == -1);
+        page.eval("release()");
+
+        // A page that broke the animation APIs still gets its click and its text.
+        page.eval("(Element.prototype.animate = () => { throw new Error('nope'); }, window.matchMedia = undefined, 0)");
+        check("aiming still answers when the page broke animate and matchMedia", page.eval(&format!("aim({go})")).as_i64().unwrap() >= 0);
+        check("the click still lands there", page.eval(&format!("click({go})")) == r#"clicked "Continue""#);
+        let email = page.eval("window.__vbEls.findIndex((e) => e.id === 'email')").as_i64().unwrap();
+        check("and so does typing", page.eval(&format!("typeText({email}, 'a@b.c', false)")) == "Email: a@b.c");
+        page.eval("release()");
+
+        // A strict style CSP (no 'unsafe-inline') blocks <style> elements, the overlay's included.
+        let strict = FIXTURE.replace(r#"<meta charset="utf-8">"#, r#"<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="style-src 'nonce-abc'">"#);
+        let csp = Page::load(mtm, &strict);
+        let first = csp.eval("snapshot().elements.length");
+        check("the CSP page lists its controls", first.as_i64().unwrap() >= 5);
+        csp.eval("aim(0)");
+        check("under a strict CSP the cursor stays cursor-sized", csp.eval("window.__vbHands.cursor.getBoundingClientRect().width <= 30") == true);
+        check("and the edge still glows", csp.eval("getComputedStyle(window.__vbHands.glow).boxShadow !== 'none'") == true);
+        check("and the page's elements are all still there", csp.eval("snapshot().elements.length") == first);
         println!("page.js: all checks passed");
     }
 }

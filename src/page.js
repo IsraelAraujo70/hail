@@ -153,7 +153,9 @@ function click(i) {
 // <html> with a closed shadow root: the pointer goes through it (pointer-events: none, held by an
 // inline !important no page stylesheet outranks), so the user's clicks, elementFromPoint and the
 // snapshot never meet it; it has no text; and after it's added nothing outside the shadow root
-// changes, so pageState's MutationObserver never sees it move. Its state is in window.__vbHands.
+// changes, so pageState's MutationObserver never sees it move. It's built node by node and styled
+// with a constructed sheet, so a strict style CSP or Trusted Types don't stop it; anything a page
+// broke in the drawing never stops the action itself. Its state is in window.__vbHands.
 const HANDS_CSS = `
 * { pointer-events: none !important; box-sizing: border-box; }
 .glow { position: fixed; inset: 0; opacity: 0; transition: opacity .25s ease;
@@ -166,18 +168,44 @@ const HANDS_CSS = `
 .cursor { position: fixed; left: 0; top: 0; width: 26px; height: 26px; opacity: 0; transition: opacity .15s ease;
   filter: drop-shadow(0 2px 3px rgba(27,18,80,.4)); }
 @media (prefers-reduced-motion: reduce) { .glow.on { animation: none; } }`;
-const CURSOR_SVG = '<svg class="cursor" viewBox="0 0 26 26"><path d="M3 2.5V20l4.6-4.2 3.2 7.2 3.2-1.4-3.1-7 6.3-.4z" fill="#5b5cff" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/><path d="M5 6.6v9l2.4-2.2" fill="none" stroke="#9fe8ff" stroke-width="1.2" stroke-linecap="round"/></svg>';
+const CURSOR_PATHS = [
+  { d: 'M3 2.5V20l4.6-4.2 3.2 7.2 3.2-1.4-3.1-7 6.3-.4z', fill: '#5b5cff', stroke: '#fff', 'stroke-width': '1.6', 'stroke-linejoin': 'round' },
+  { d: 'M5 6.6v9l2.4-2.2', fill: 'none', stroke: '#9fe8ff', 'stroke-width': '1.2', 'stroke-linecap': 'round' },
+];
 
 function hands() {
   const h = window.__vbHands;
   if (h && h.host.isConnected) return h;
   const host = document.createElement('vb-assistant');
+  // Nowhere to draw (an SVG or XML document): the caller acts without the show.
+  if (!document.documentElement || !(host instanceof HTMLElement)) throw new Error('no page to draw on');
   host.setAttribute('aria-hidden', 'true');
   host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;contain:strict!important';
   const root = host.attachShadow({ mode: 'closed' });
-  root.innerHTML = '<style>' + HANDS_CSS + '</style><div class="glow"></div><div class="ring"></div>' + CURSOR_SVG;
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(HANDS_CSS);
+    root.adoptedStyleSheets = [sheet];
+  } catch (e) {
+    const style = document.createElement('style');
+    style.textContent = HANDS_CSS;
+    root.append(style);
+  }
+  const div = (cls) => Object.assign(document.createElement('div'), { className: cls });
+  const svgNode = (tag, attrs) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  };
+  // Sized in its attributes too, so even unstyled it stays a cursor.
+  const cursor = svgNode('svg', { class: 'cursor', viewBox: '0 0 26 26', width: '26', height: '26' });
+  for (const p of CURSOR_PATHS) cursor.append(svgNode('path', p));
+  const glow = div('glow');
+  const ring = div('ring');
+  root.append(glow, ring, cursor);
   document.documentElement.appendChild(host);
-  const fresh = { host, glow: root.querySelector('.glow'), ring: root.querySelector('.ring'), cursor: root.querySelector('.cursor'), x: null, y: null, active: false, tookOver: false };
+  // A page that dropped the old node (re-rendering <html>) doesn't undo you taking over.
+  const fresh = { host, glow, ring, cursor, x: null, y: null, active: false, tookOver: !!(h && h.tookOver) };
   window.__vbHands = fresh;
   // So the end of a request can let go of every tab without loading these helpers into each one.
   window.__vbRelease = release;
@@ -204,15 +232,36 @@ function lift(h) {
   h.cursor.style.opacity = '0';
 }
 
+function reducedMotion() {
+  try {
+    return matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (e) {
+    return true;
+  }
+}
+
 // Before each action: the glow, and for element i its cursor gliding there and a ring around it.
 // Returns how long to wait before acting, or -1 when you took over since the assistant began.
 function aim(i) {
-  const h = hands();
-  if (h.tookOver) return -1;
+  if (tookOver()) return -1;
+  let h;
+  try {
+    h = hands();
+  } catch (e) {
+    return 0;
+  }
   h.active = true;
   h.glow.classList.add('on');
   if (i == null) return 0;
   const el = target(i);
+  try {
+    return glide(h, el);
+  } catch (e) {
+    return 0;
+  }
+}
+
+function glide(h, el) {
   el.scrollIntoView({ block: 'center', inline: 'center' });
   const r = el.getBoundingClientRect();
   const x = Math.min(Math.max(r.left + r.width / 2, 4), innerWidth - 4);
@@ -221,19 +270,19 @@ function aim(i) {
   const radius = Math.min(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 6, r.height / 2) + pad;
   Object.assign(h.ring.style, { width: r.width + 2 * pad + 'px', height: r.height + 2 * pad + 'px', borderRadius: radius + 'px',
     transform: 'translate(' + (r.left - pad) + 'px,' + (r.top - pad) + 'px)', transitionDelay: '0s', opacity: '1' });
-  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   // The first time, it drifts in from below and to the right, toward where you are.
   const from = h.x == null ? [x + 60, y + 80] : [h.x, h.y];
   // 200 ms for the next field down a form, up to 320 ms across the page: short, so it stays fast.
-  const glide = Math.round(200 + Math.min(120, Math.hypot(x - from[0], y - from[1]) * 0.3));
+  const ms = Math.round(200 + Math.min(120, Math.hypot(x - from[0], y - from[1]) * 0.3));
   const to = 'translate(' + x + 'px,' + y + 'px)';
   h.cursor.style.transform = to;
   h.cursor.style.opacity = '1';
-  if (!still) h.cursor.animate([{ transform: 'translate(' + from[0] + 'px,' + from[1] + 'px)' }, { transform: to }], { duration: glide, easing: 'cubic-bezier(.3,.7,.2,1)' });
   h.x = x;
   h.y = y;
   // With Reduce Motion it doesn't travel; the ring still fades in before the action.
-  return still ? 120 : glide;
+  if (reducedMotion()) return 120;
+  h.cursor.animate([{ transform: 'translate(' + from[0] + 'px,' + from[1] + 'px)' }, { transform: to }], { duration: ms, easing: 'cubic-bezier(.3,.7,.2,1)' });
+  return ms;
 }
 
 // Whether you clicked or typed in the page since the assistant put its hands on it.
@@ -241,12 +290,16 @@ function tookOver() {
   return !!(window.__vbHands && window.__vbHands.tookOver);
 }
 
-// The click or keystroke landing: the cursor presses and the ring lets go.
+// The click or keystroke landing: the cursor presses and the ring lets go. Only for show.
 function tap() {
   const h = window.__vbHands;
   if (!h || !h.active) return;
-  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) h.cursor.animate([{ scale: '1' }, { scale: '.82' }, { scale: '1' }], { duration: 220, easing: 'ease-out' });
-  Object.assign(h.ring.style, { transitionDelay: '.45s', opacity: '0' });
+  try {
+    Object.assign(h.ring.style, { transitionDelay: '.45s', opacity: '0' });
+    if (!reducedMotion()) h.cursor.animate([{ scale: '1' }, { scale: '.82' }, { scale: '1' }], { duration: 220, easing: 'ease-out' });
+  } catch (e) {
+    // A page that broke animate() just gets no press.
+  }
 }
 
 // The request ended, or you stopped it: everything fades out and the next request starts fresh.
