@@ -958,3 +958,56 @@ fn updates(ui: &Ui, t: &Theme) -> El {
     ];
     col().pt(18.0).child(group(t, "g-updates", rows))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt(pane: Pane) -> rune::Runtime<Ui> {
+        let mut ui = Ui::headless();
+        ui.settings.pane = pane;
+        ui.settings.prepare(&ui.prefs.clone());
+        let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn the_model_menu_picks_a_listed_model_or_takes_any_id() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-pick");
+        r.frame(0.1);
+        assert!(r.popup_menu().is_some(), "the model menu opens");
+        r.resolve_popup(Some("anthropic/claude-haiku-5.5")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.model, "anthropic/claude-haiku-5.5");
+        assert!(r.find("a-model").is_none(), "a listed model needs no ID field");
+
+        r.click("a-pick");
+        r.frame(0.3);
+        r.resolve_popup(Some("")).unwrap();
+        r.frame(0.4);
+        assert!(r.find("a-model").is_some(), "Other… shows the model ID field");
+    }
+
+    #[test]
+    fn both_panes_show_their_provider_and_the_providers_key() {
+        let r = rt(Pane::Assistant);
+        assert!(r.find("a-prov").is_some() && r.find("a-cred-key").is_some());
+        let r = rt(Pane::Voice);
+        assert!(r.find("v-prov").is_some() && r.find("v-pick").is_some() && r.find("v-cred-key").is_some());
+    }
+
+    #[test]
+    fn a_typed_key_is_saved_under_its_provider_and_the_field_empties() {
+        let mut r = rt(Pane::Assistant);
+        r.update(|ui, tx| {
+            ui.settings.creds.insert("openrouter.key".into(), TextEdit::new(" sk-or-test "));
+            commit_cred(ui, "openrouter.key", tx);
+        });
+        r.frame(0.1);
+        assert_eq!(r.state.prefs.setting("openrouter", "key"), "sk-or-test");
+        assert!(r.state.settings.creds.is_empty());
+        assert!(r.find("a-cred-key-change").is_some(), "the saved key shows as Saved with Change…");
+    }
+}

@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::providers;
 
 pub fn dir() -> PathBuf {
+    // Tests that change a setting save it, so they write to a scratch folder, never the user's.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("voice-browser-test-{}", std::process::id()));
+    }
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("voice-browser")
 }
 
