@@ -85,11 +85,14 @@ impl std::fmt::Debug for CookieRecord {
 }
 
 impl CookieRecord {
-    /// For `WebView::set_cookie`. wry drops the leading dot of the domain, so a `.example.com` cookie
-    /// lands as host-only for `example.com`.
+    /// For `WebView::set_cookie`. wry hands WebKit `Cookie::domain()`, which strips one leading dot,
+    /// and a domain without its dot turns a `.example.com` cookie into a host-only one that
+    /// `www.example.com` never sees. Doubling the dot leaves WebKit the dot it needs.
+    /// ponytail: relies on the cookie crate stripping exactly one dot (pinned by a test below).
     pub fn to_cookie(&self) -> Cookie<'static> {
+        let domain = if self.host.starts_with('.') { format!(".{}", self.host) } else { self.host.clone() };
         let mut b = Cookie::build((self.name.clone(), self.value.clone()))
-            .domain(self.host.clone())
+            .domain(domain)
             .path(self.path.clone())
             .secure(self.secure)
             .http_only(self.http_only);
@@ -417,6 +420,13 @@ mod tests {
     use super::*;
     use aes::cipher::{BlockEncryptMut, KeyIvInit};
 
+    #[test]
+    fn domain_cookies_keep_their_leading_dot_for_webkit() {
+        let rec = |host: &str| CookieRecord { host: host.into(), name: "n".into(), value: "v".into(), path: "/".into(), expires_unix: None, secure: true, http_only: true, same_site: None };
+        assert_eq!(rec(".google.com").to_cookie().domain(), Some(".google.com"));
+        assert_eq!(rec("accounts.google.com").to_cookie().domain(), Some("accounts.google.com"));
+    }
+
     fn encrypt(key: &[u8; 16], plain: &[u8]) -> Vec<u8> {
         let ct = cbc::Encryptor::<Aes128>::new(key.into(), (&[b' '; 16]).into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
         [b"v10".as_slice(), &ct].concat()
@@ -553,7 +563,7 @@ mod tests {
         assert_eq!((c[0].host.as_str(), c[0].value.as_str(), c[0].expires_unix, c[0].secure, c[0].http_only, c[0].same_site), (".a.test", "tok-a", Some(4_000_000_000), true, true, Some(SameSite::Lax)));
         assert_eq!((c[1].value.as_str(), c[1].expires_unix, c[1].path.as_str()), ("dark", None, "/x"));
         let k = c[0].to_cookie();
-        assert_eq!((k.name(), k.value(), k.domain(), k.path(), k.secure(), k.http_only()), ("sid", "tok-a", Some("a.test"), Some("/"), Some(true), Some(true)));
+        assert_eq!((k.name(), k.value(), k.domain(), k.path(), k.secure(), k.http_only()), ("sid", "tok-a", Some(".a.test"), Some("/"), Some(true), Some(true)));
     }
 
     #[test]

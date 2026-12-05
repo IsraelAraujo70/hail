@@ -7,12 +7,26 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, sync_channel};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 pub const RATE: u32 = 16_000;
 const FRAME: usize = (RATE as usize) / 50; // 20 ms
+
+/// Switches the UI thread flips to steer the capture worker.
+#[derive(Default)]
+pub struct Control {
+    /// Set while the app speaks, so the microphone doesn't hear it.
+    pub muted: AtomicBool,
+    /// Push-to-talk mode: no voice detection, the held audio is the utterance.
+    pub push: AtomicBool,
+    /// The push-to-talk key is down: keep everything heard.
+    pub holding: AtomicBool,
+    /// The key was released: send what was held.
+    pub flush: AtomicBool,
+}
 
 pub enum AudioEvent {
     Level(f32),
@@ -152,8 +166,8 @@ impl Resampler {
 }
 
 /// Starts listening on the default microphone. The returned stream must be kept alive.
-/// While `muted` is set (the app is talking), audio is dropped so it doesn't hear itself.
-pub fn start(events: Sender<AudioEvent>, muted: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+/// `control` mutes the input while the app talks and switches to push-to-talk.
+pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or("no microphone found")?;
     let config = device.default_input_config().map_err(|e| e.to_string())?;
@@ -165,35 +179,59 @@ pub fn start(events: Sender<AudioEvent>, muted: Arc<AtomicBool>) -> Result<cpal:
         let mut resampler = Resampler::new(rate);
         let mut vad = Vad::default();
         let mut pending: Vec<f32> = Vec::new();
+        let mut held: Vec<f32> = Vec::new();
         let mut level_peak = 0.0f32;
         let mut frames = 0u32;
-        for chunk in rx {
-            if muted.load(Ordering::Relaxed) {
-                pending.clear();
-                continue;
-            }
-            resampler.process(&chunk, &mut pending);
-            let mut start = 0;
-            while pending.len() - start >= FRAME {
-                let frame = &pending[start..start + FRAME];
-                start += FRAME;
-                level_peak = level_peak.max(Vad::rms(frame));
-                frames += 1;
-                if frames % 5 == 0 {
-                    let _ = events.send(AudioEvent::Level(level_peak));
-                    level_peak = 0.0;
+        loop {
+            // A timeout, so a release is flushed even after the stream has been paused.
+            let chunk = match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if let Some(chunk) = chunk {
+                if control.muted.load(Ordering::Relaxed) {
+                    pending.clear();
+                    continue;
                 }
-                match vad.push(frame) {
-                    VadStep::Started => drop(events.send(AudioEvent::Speaking(true))),
-                    VadStep::Discarded => drop(events.send(AudioEvent::Speaking(false))),
-                    VadStep::Ended(u) => {
-                        let _ = events.send(AudioEvent::Speaking(false));
-                        let _ = events.send(AudioEvent::Utterance(u));
+                resampler.process(&chunk, &mut pending);
+                let push = control.push.load(Ordering::Relaxed);
+                let holding = control.holding.load(Ordering::Relaxed);
+                let mut start = 0;
+                while pending.len() - start >= FRAME {
+                    let frame = &pending[start..start + FRAME];
+                    start += FRAME;
+                    level_peak = level_peak.max(Vad::rms(frame));
+                    frames += 1;
+                    if frames % 5 == 0 {
+                        let _ = events.send(AudioEvent::Level(level_peak));
+                        level_peak = 0.0;
                     }
-                    VadStep::Nothing => {}
+                    if push {
+                        if holding {
+                            held.extend_from_slice(frame);
+                        }
+                        continue;
+                    }
+                    match vad.push(frame) {
+                        VadStep::Started => drop(events.send(AudioEvent::Speaking(true))),
+                        VadStep::Discarded => drop(events.send(AudioEvent::Speaking(false))),
+                        VadStep::Ended(u) => {
+                            let _ = events.send(AudioEvent::Speaking(false));
+                            let _ = events.send(AudioEvent::Utterance(u));
+                        }
+                        VadStep::Nothing => {}
+                    }
+                }
+                pending.drain(..start);
+            }
+            if control.flush.swap(false, Ordering::Relaxed) {
+                let utterance = std::mem::take(&mut held);
+                // A tap without words is not a request.
+                if utterance.len() >= RATE as usize * 3 / 10 && Vad::rms(&utterance) > 0.004 {
+                    let _ = events.send(AudioEvent::Utterance(utterance));
                 }
             }
-            pending.drain(..start);
         }
     });
 

@@ -27,8 +27,10 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.7"
 muda = "0.22"
 security-framework = "3.7"
+window-vibrancy = "0.7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

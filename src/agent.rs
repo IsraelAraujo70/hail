@@ -24,7 +24,8 @@ Rules:
 - Questions about the page (\"what does it say\", \"summarize this\", \"read the first headline\"): answer with say, in one or two short spoken sentences, no markdown.
 - If you cannot do it, say so briefly with say.
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
-- Never enter passwords or payment details; ask the user to do that part with say.
+- Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it.
+- Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
 
 Forms (data entry by voice):
 - The user dictates fields, one or several per sentence, usually as field name + value: \"issue number twelve\", \"grade nine point eight, price twenty five\". Match each field by its label and fill it with type_text; several fields in one sentence means several type_text calls in the same response, all with finish=true (unless the sentence also says next/save, below). A whole record in one sentence (\"title code fan two, issue twelve, grade nine point eight, price twenty five, next\") is one request: fill everything it names, then save because it said next. Save ONLY when the user said next/save/submit; a sentence that only dictates fields never saves, the user may still be checking them.
@@ -58,6 +59,10 @@ pub fn tools() -> Value {
         action("go_back", "Browser back.", json!({}), &[]),
         action("go_forward", "Browser forward.", json!({}), &[]),
         action("reload", "Reload the page.", json!({}), &[]),
+        action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
+        action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
+        action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
+        action("fill_login", "Fill the page's login form with the password saved for this site. You never see the password.", json!({}), &[]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
         end("ask", "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
           json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}), &["question"]),
@@ -76,7 +81,17 @@ pub trait Browser {
     /// Like `settle`, but returns at once when no load is in progress.
     fn wait_if_loading(&self);
     fn status(&self, text: &str, kind: &str);
+    /// Adds a line to the assistant conversation (role: step, done, said, ask, error, note).
+    fn log(&self, role: &str, text: &str);
     fn speak(&self, text: &str);
+    /// Title and URL of every tab, and the index of the current one.
+    fn tabs(&self) -> (Vec<(String, String)>, usize);
+    fn new_tab(&self, url: Option<&str>);
+    /// Switches to the tab at this 0-based position.
+    fn switch_tab(&self, index: usize);
+    fn close_tab(&self, index: Option<usize>);
+    /// Fills the current page's login form from the saved passwords; the result never holds the password.
+    fn fill_login(&self) -> String;
 }
 
 pub struct Agent {
@@ -107,10 +122,21 @@ impl Agent {
             Ok(v) => v,
             Err(e) => return format!("(could not read the page: {e})"),
         };
+        let (tabs, current) = browser.tabs();
+        let tabs = if tabs.len() > 1 {
+            let list: Vec<String> = tabs
+                .iter()
+                .enumerate()
+                .map(|(i, (title, url))| format!("{}. {} — {}{}", i + 1, if title.is_empty() { "Untitled" } else { title }, url, if i == current { " (current)" } else { "" }))
+                .collect();
+            format!("Tabs:\n{}\n", list.join("\n"))
+        } else {
+            String::new()
+        };
         let notes = snap["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
         let els = snap["elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         format!(
-            "URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
+            "{tabs}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
             snap["url"].as_str().unwrap_or(""),
             snap["title"].as_str().unwrap_or(""),
             snap["scroll"].as_str().unwrap_or(""),
@@ -170,6 +196,10 @@ impl Agent {
                     if !matches!(name, "say" | "ask" | "done" | "ignore") {
                         acted = true;
                         actions.push(format!("{name}({args})"));
+                        // Steps that finish the request show up once, in the closing line.
+                        if args["finish"].as_bool() != Some(true) || result.starts_with("error") {
+                            browser.log(if result.starts_with("error") { "error" } else { "step" }, &capitalize(&result));
+                        }
                     }
                     messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
                 }
@@ -229,6 +259,30 @@ impl Agent {
             "go_back" => js("(history.back(), 'went back')".into()),
             "go_forward" => js("(history.forward(), 'went forward')".into()),
             "reload" => js("(location.reload(), 'reloading')".into()),
+            "new_tab" => {
+                let url = args["url"].as_str().filter(|u| !u.trim().is_empty()).map(normalize_url);
+                browser.new_tab(url.as_deref());
+                match url {
+                    Some(u) => format!("opened {} in a new tab", u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/')),
+                    None => "opened a new tab".into(),
+                }
+            }
+            "switch_tab" => {
+                let (tabs, _) = browser.tabs();
+                let n = int("number");
+                if n >= 1 && (n as usize) <= tabs.len() {
+                    browser.switch_tab(n as usize - 1);
+                    format!("switched to tab {n}")
+                } else {
+                    format!("error: there is no tab {n}")
+                }
+            }
+            "close_tab" => {
+                let n = args["number"].as_i64().filter(|n| *n >= 1).map(|n| n as usize - 1);
+                browser.close_tab(n);
+                "closed the tab".into()
+            }
+            "fill_login" => browser.fill_login(),
             "say" => {
                 let t = text("text");
                 browser.status(&t, "said");
