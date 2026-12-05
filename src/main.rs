@@ -708,6 +708,7 @@ fn main() {
                         "value-ctrl" => c.value = "a\u{1}b".into(),
                         "value-del" => c.value = "a\u{7f}b".into(),
                         "value-long" => c.value = "x".repeat(8000),
+                        n if n.starts_with("size-") => c.value = "x".repeat(n[5..].parse::<usize>().unwrap() - 1),
                         "name-newline" => c.name = "a\nb".into(),
                         "name-semicolon" => c.name = "a;b".into(),
                         "path-newline" => c.path = "/a\nb".into(),

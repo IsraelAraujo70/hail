@@ -102,8 +102,7 @@ jobs:
             grep -E '^\[probe\]|panicked|fatal runtime|thread local|abort' "probe/$name.log" | head -8
             for r in $new; do cp ~/Library/Logs/DiagnosticReports/$r probe/; done
           }
-          run panic env VB_PROBE=panic $bin
-          for c in ok empty-name empty-value empty-path empty-host host-no-dot ip-host localhost session far-future past value-semicolon value-quote value-unicode value-newline name-space name-equals samesite-none partitioned-host value-cr value-tab value-ctrl value-del value-long name-newline name-semicolon path-newline host-newline; do
+          for c in size-1024 size-2048 size-3000 size-4000 size-4095 size-4096 size-4097 size-4200 size-6000; do
             run "cookie-$c" env VB_PROBE=cookie:$c $bin
           done
           exit 0

@@ -281,11 +281,14 @@ pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
 }
 
 /// Whether WebKit can make an `NSHTTPCookie` of `c`. When it can't, wry panics instead of
-/// returning an error, and Chrome keeps such cookies: nameless ones, and values holding a line
-/// break (issue #27). A control character has no place in a cookie anyway (RFC 6265).
+/// returning an error (issue #27). On macOS 15 it refuses a nameless cookie, a line break in the
+/// name or value, and a name and value over 4096 bytes together, Chrome's own limit. A control
+/// character has no place in a cookie anyway (RFC 6265).
 fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
     let clean = |s: &str| !s.chars().any(char::is_control);
-    !c.name().is_empty() && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
+    !c.name().is_empty()
+        && c.name().len() + c.value().len() <= 4096
+        && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
 }
 
 /// A debug run in the background (`VOICE_BROWSER_BACKGROUND=1`: an agent testing while you work)
@@ -338,12 +341,14 @@ mod tests {
         assert!(!webkit_can_store(&cookie("a", "line\nbreak")), "a line break in the value");
         assert!(!webkit_can_store(&cookie("a", "carriage\rreturn")));
         assert!(!webkit_can_store(&cookie("a\n", "1")));
+        assert!(!webkit_can_store(&cookie("a", &"x".repeat(8000))), "a long value");
+        assert!(!webkit_can_store(&cookie("a", &"x".repeat(4096))), "over Chrome's 4096 bytes");
     }
 
     // Shapes the same WebKit stored, which must still go through.
     #[test]
     fn ordinary_cookies_still_go_through() {
-        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓")] {
+        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓"), ("a", &"x".repeat(4095))] {
             assert!(webkit_can_store(&cookie(name, value)), "{name:?}={value:?}");
         }
     }
