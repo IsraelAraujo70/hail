@@ -153,7 +153,9 @@ mod webkit {
         // A real click (isTrusted) can't be made from script; the live run covers it. Its effect:
         page.eval("(window.__vbHands.tookOver = true, 0)");
         check("after you take over, the next action is refused", page.eval(&format!("aim({go})")) == -1);
+        check("and the agent can see it between steps", page.eval("tookOver()") == true);
         check("release puts the hands down", page.eval("release()") == "released" && page.eval("window.__vbHands.glow.classList.contains('on')") == false);
+        check("and forgets you took over", page.eval("tookOver()") == false);
         check("and the next request starts fresh", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0);
         page.eval("release()");
         check("the page still has one overlay", page.eval("document.querySelectorAll('vb-assistant').length") == 1);

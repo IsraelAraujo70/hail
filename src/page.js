@@ -181,8 +181,9 @@ function hands() {
   const fresh = { host, glow: root.querySelector('.glow'), ring: root.querySelector('.ring'), cursor: root.querySelector('.cursor'), x: null, y: null, active: false, tookOver: false };
   window.__vbHands = fresh;
   if (!window.__vbTakeOver) {
-    // You take over: your own click or key press in the page (never the page's script, never the
-    // assistant's synthetic events) puts its hands down, and the request stops at its next step.
+    // You take over: your own click or key press in the page (a pointer, the keyboard, or VoiceOver,
+    // whose press is a click with no pointerdown; never the page's script or the assistant's
+    // synthetic events) puts its hands down, and the request stops at its next step.
     window.__vbTakeOver = (e) => {
       const now = window.__vbHands;
       if (e.isTrusted && now && now.active) {
@@ -190,8 +191,7 @@ function hands() {
         lift(now);
       }
     };
-    addEventListener('pointerdown', window.__vbTakeOver, true);
-    addEventListener('keydown', window.__vbTakeOver, true);
+    for (const type of ['pointerdown', 'keydown', 'click']) addEventListener(type, window.__vbTakeOver, true);
   }
   return fresh;
 }
@@ -231,6 +231,11 @@ function aim(i) {
   h.y = y;
   // With Reduce Motion it doesn't travel; the ring still fades in before the action.
   return still ? 120 : GLIDE_MS;
+}
+
+// Whether you clicked or typed in the page since the assistant put its hands on it.
+function tookOver() {
+  return !!(window.__vbHands && window.__vbHands.tookOver);
 }
 
 // The click or keystroke landing: the cursor presses and the ring lets go.

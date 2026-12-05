@@ -226,6 +226,10 @@ impl Agent {
                 if acted {
                     browser.settle();
                 }
+                // You may have clicked or typed in the page meanwhile: then it stops before asking again.
+                if browser.eval("tookOver()").ok().and_then(|v| v.as_bool()) == Some(true) {
+                    break 'turns Outcome::TakenOver;
+                }
                 let state = Self::page_state(browser);
                 messages.push(json!({"role": "user", "content": format!("Page now:\n{state}\n\nContinue with: \"{command}\". Call done when it's satisfied.")}));
             }
@@ -422,19 +426,22 @@ mod tests {
     use super::{Agent, Browser, Outcome};
     use crate::providers::ChatProvider;
 
-    /// A model that always clicks the first element and calls that the end of the request.
-    struct ClickFirst;
+    /// A model that always clicks the first element, finishing the request with it or not.
+    struct ClickFirst {
+        finish: bool,
+    }
 
     impl ChatProvider for ClickFirst {
         fn chat(&self, _: &str, _: &[Value], _: &Value) -> Result<Value, String> {
-            Ok(json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
-                "function": {"name": "click", "arguments": "{\"index\": 0, \"finish\": true}"}}]}))
+            let args = json!({"index": 0, "finish": self.finish}).to_string();
+            Ok(json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": args}}]}))
         }
     }
 
-    /// A page that records what the agent did to it; `aim` answers as page.js would.
+    /// A page that records what the agent did to it; `aim` and `tookOver` answer as page.js would.
     struct Page {
         aim: i64,
+        took_over: bool,
         log: RefCell<Vec<String>>,
     }
 
@@ -445,6 +452,7 @@ mod tests {
                 "snapshot()" => json!({"url": "https://example.com/", "title": "Example", "scroll": "0/0", "elements": ["[0] button \"Sign in\""], "notes": [], "text": ""}),
                 e if e.starts_with("aim(") => json!(self.aim),
                 e if e.starts_with("click(") => json!("clicked \"Sign in\""),
+                "tookOver()" => json!(self.took_over),
                 _ => Value::Null,
             })
         }
@@ -471,16 +479,16 @@ mod tests {
         }
     }
 
-    fn run(aim: i64) -> (Outcome, Vec<String>) {
-        let page = Page { aim, log: RefCell::default() };
-        let outcome = Agent::new(Box::new(ClickFirst), "m".into()).run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
+    fn run(aim: i64, finish: bool, took_over: bool) -> (Outcome, Vec<String>) {
+        let page = Page { aim, took_over, log: RefCell::default() };
+        let outcome = Agent::new(Box::new(ClickFirst { finish }), "m".into()).run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
         (outcome, page.log.into_inner())
     }
 
     #[test]
     fn the_cursor_lands_before_the_click_and_lets_go_after() {
         let started = std::time::Instant::now();
-        let (outcome, log) = run(300);
+        let (outcome, log) = run(300, true, false);
         assert!(matches!(outcome, Outcome::Done(ref s) if s == "Clicked \"Sign in\""));
         assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "click(0)", "hands_off"]);
         assert!(started.elapsed() >= std::time::Duration::from_millis(300), "it waits out the glide before clicking");
@@ -488,10 +496,17 @@ mod tests {
 
     #[test]
     fn taking_over_the_page_stops_the_request_before_it_acts() {
-        let (outcome, log) = run(-1);
+        let (outcome, log) = run(-1, true, false);
         assert!(matches!(outcome, Outcome::TakenOver));
         assert!(!log.iter().any(|e| e.starts_with("click(")), "{log:?}");
         assert_eq!(log.last().map(String::as_str), Some("hands_off"));
+    }
+
+    #[test]
+    fn taking_over_between_steps_stops_before_the_next_one() {
+        let (outcome, log) = run(300, false, true);
+        assert!(matches!(outcome, Outcome::TakenOver));
+        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "click(0)", "tookOver()", "hands_off"], "no second look at the page, no second model call");
     }
 
     #[test]

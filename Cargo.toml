@@ -33,10 +33,10 @@ strip = true
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSWindow", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
 security-framework = "3.7"
+objc2 = "0.6"
 
 # tests/page_js.rs drives page.js in a real WKWebView (the versions wry already links).
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = "0.6"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL"] }

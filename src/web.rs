@@ -107,6 +107,7 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
         });
     let view = window.with_raw_handle(|h| builder.build_as_child(&Raw(h)))?.map_err(|e| e.to_string())?;
     round_corners(&view, radius);
+    paint_while_covered(&view);
     WEB.with(|w| w.borrow_mut().views.push((id, view)));
     Ok(())
 }
@@ -230,6 +231,24 @@ pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
         let Some((_, view)) = w.views.first() else { return 0 };
         cookies.iter().filter(|c| view.set_cookie(c).is_ok()).count()
     })
+}
+
+/// A debug run in the background (`VOICE_BROWSER_BACKGROUND=1`: an agent testing while you work)
+/// keeps painting its pages under other windows, so captures of its window aren't stale. Private
+/// WebKit API, so debug builds only.
+fn paint_while_covered(view: &WebView) {
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if std::env::var_os("VOICE_BROWSER_BACKGROUND").is_some() {
+        use objc2::runtime::NSObjectProtocol;
+        use wry::WebViewExtMacOS;
+        let wk = view.webview();
+        if wk.respondsToSelector(objc2::sel!(_setWindowOcclusionDetectionEnabled:)) {
+            // SAFETY: WKWebView answers this selector (checked above); it takes one BOOL.
+            unsafe { objc2::msg_send![&*wk, _setWindowOcclusionDetectionEnabled: false] }
+        }
+    }
+    #[cfg(not(all(target_os = "macos", debug_assertions)))]
+    let _ = view;
 }
 
 /// Rounds a webview's corners (0 for square), like the content area of a Tahoe window between its
