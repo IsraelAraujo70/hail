@@ -1,0 +1,506 @@
+//! Auto-update from GitHub Releases: discovery, a verified download staged beside the installed
+//! app, and a helper that swaps it in and rolls back if the new version never confirms its start.
+//! No UI here. The intended call sequence for the UI:
+//!
+//! 1. At startup: `rolled_back(&notice_path(), env!("CARGO_PKG_VERSION"))` says whether the helper
+//!    took back a release that failed to start (do not offer that one again), and once the window is
+//!    up `confirm_start(&std::env::current_exe()?)` tells a waiting helper this version is healthy.
+//! 2. Now and then (e.g. hourly) and on "Check for updates": `check(env!("CARGO_PKG_VERSION"), test_tag)`
+//!    with `test_tag = std::env::var("VOICE_BROWSER_UPDATE_TAG").ok().as_deref()`. `Ok(Some(release))` means
+//!    a newer stable release (or the named test prerelease) exists; both calls block, run them off the UI thread.
+//! 3. On "Restart to update": `target = install_target(&current_exe)?`, `stage = prepare(&release, &target)?`,
+//!    `install(&stage, &target, &release.tag_name, &notice_path())?`, then quit the app. The helper waits
+//!    for this process to exit, swaps the .app, relaunches it, and keeps the old one until it confirms.
+//!
+//! The repository is private, so requests carry a token (see [`token`]); it is only sent to
+//! api.github.com and never logged or written. Only builds signed by the same identity as the running
+//! app may replace it, so an ad-hoc signed app (no stable identity) refuses to auto-install.
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use serde::Deserialize;
+
+const API: &str = "https://api.github.com/repos/IsraelAraujo70/voice-controled-browser";
+const ASSET: &str = "Voice-Browser-macOS.zip";
+const APP: &str = "Voice Browser.app";
+const STAGE: &str = ".voice-browser-update";
+const INSTALL_SCRIPT: &str = include_str!("updater-install.sh");
+
+#[derive(Clone, Deserialize)]
+pub struct Asset {
+    pub id: u64,
+    pub name: String,
+    pub digest: Option<String>,
+    pub size: u64,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub assets: Vec<Asset>,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(300)))
+        // The asset download redirects to another host, which must never see the token.
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+        .build()
+        .into()
+}
+
+/// `GH_TOKEN` / `GITHUB_TOKEN`, else `gh auth token` (apps started from Finder have a tiny PATH, so
+/// the usual Homebrew locations come first), else `None` (anonymous works once the repo is public).
+pub fn token() -> Option<String> {
+    let clean = |s: &str| Some(s.trim().to_owned()).filter(|t| !t.is_empty() && !t.contains(char::is_whitespace));
+    ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().and_then(|v| clean(&v)))
+        .or_else(|| {
+            ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"].iter().find_map(|gh| {
+                let out = Command::new(gh).args(["auth", "token"]).stdin(std::process::Stdio::null()).output().ok()?;
+                out.status.success().then(|| clean(&String::from_utf8_lossy(&out.stdout))).flatten()
+            })
+        })
+}
+
+fn get(url: &str, token: Option<&str>) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    let request = agent().get(url).header("User-Agent", "Voice-Browser-updater");
+    match token {
+        Some(token) => request.header("Authorization", &format!("Bearer {token}")),
+        None => request,
+    }
+}
+
+/// Only stable semver triples participate in automatic updates.
+fn stable(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.trim_start_matches('v').split('.');
+    let value = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    parts.next().is_none().then_some(value)
+}
+
+/// Whether `release` should be offered to the running `current` version.
+fn offered(release: &Release, current: &str, test_tag: Option<&str>) -> bool {
+    let newer = if test_tag.is_some() {
+        release.tag_name.trim_start_matches('v') != current
+    } else {
+        stable(&release.tag_name)
+            .zip(stable(current.split('-').next().unwrap_or(current)))
+            .is_some_and(|(next, installed)| next > installed || (next == installed && current.contains('-')))
+    };
+    !release.draft && (!release.prerelease || test_tag.is_some()) && newer
+}
+
+/// Finds a newer stable release; a prerelease is only offered when named by `test_tag`.
+pub fn check(current: &str, test_tag: Option<&str>) -> Result<Option<Release>, String> {
+    let url = match test_tag {
+        Some(tag) => {
+            if !(tag.starts_with('v') && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))) {
+                return Err("Invalid test tag".into());
+            }
+            format!("{API}/releases/tags/{tag}")
+        }
+        None => format!("{API}/releases/latest"),
+    };
+    let token = token();
+    let mut response = match get(&url, token.as_deref()).call() {
+        Ok(response) => response,
+        // A private repo answers 404 to a caller it does not know.
+        Err(ureq::Error::StatusCode(404)) if token.is_none() => {
+            return Err("Release not found: the repository is private, set GH_TOKEN or run `gh auth login`".into());
+        }
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(_) => return Err("Could not check GitHub releases".into()),
+    };
+    let release: Release = response.body_mut().read_json().map_err(|_| "Invalid release metadata")?;
+    Ok(offered(&release, current, test_tag).then_some(release))
+}
+
+/// Returns the enclosing .app of the running executable.
+pub fn install_target(executable: &Path) -> Result<PathBuf, String> {
+    let bundle = executable.parent().and_then(Path::parent).and_then(Path::parent);
+    match bundle {
+        Some(bundle) if bundle.extension().is_some_and(|v| v == "app") => Ok(bundle.to_owned()),
+        _ => Err("Run Voice Browser from an installed .app".into()),
+    }
+}
+
+fn stage_dir(target: &Path) -> Result<PathBuf, String> {
+    Ok(target.parent().ok_or("Missing install directory")?.join(STAGE))
+}
+
+/// The requirement a replacement must satisfy: the running app's designated requirement, which for a
+/// stable identity pins the certificate. An ad-hoc signature only pins this build's hash, so it can't
+/// vouch for a future one.
+fn designated_requirement(codesign_output: &str) -> Result<String, String> {
+    let requirement = codesign_output
+        .lines()
+        // An ad-hoc signature has no explicit requirement, so codesign prints the implied one as a comment.
+        .find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => "))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .ok_or("Could not read this app's code signature")?;
+    if requirement.contains("cdhash") {
+        return Err("This copy is ad-hoc signed, so it can't verify updates. Install a release build".into());
+    }
+    Ok(requirement.to_owned())
+}
+
+fn run(cmd: &mut Command, failure: &str) -> Result<(), String> {
+    match cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(failure.into()),
+    }
+}
+
+/// The downloaded file must hash to the SHA-256 GitHub published for the asset.
+fn verify_digest(path: &Path, digest: &str) -> Result<(), String> {
+    let sum = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(path).output().map_err(|e| e.to_string())?;
+    if sum.status.success() && String::from_utf8_lossy(&sum.stdout).split_whitespace().next() == Some(digest) {
+        Ok(())
+    } else {
+        Err("Update checksum mismatch".into())
+    }
+}
+
+/// The new app must have a valid signature that also satisfies `requirement`, the running app's
+/// designated requirement: only a build signed by the same identity may replace it.
+fn verify_app(app: &Path, requirement: &str) -> Result<(), String> {
+    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), "Invalid app signature")?;
+    run(
+        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(format!("-R={requirement}")).arg(app),
+        "Update is not signed by the same identity as this app",
+    )
+}
+
+/// Downloads beside the installation, verifies GitHub's SHA-256 and that the new app is signed by the
+/// same identity as the running one. A unique staging directory also acts as the install lock; failed
+/// attempts clean it.
+pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
+    let asset = release.assets.iter().find(|a| a.name == ASSET).ok_or("Release has no asset for this platform")?;
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("Release asset has no SHA-256 digest")?;
+    if asset.size == 0 || asset.size >= 512 * 1024 * 1024 {
+        return Err("Invalid update size".into());
+    }
+    // Refuse before downloading anything if this app can't tell a genuine update from a forged one.
+    let signature = Command::new("/usr/bin/codesign")
+        .args(["-d", "-r-"])
+        .arg(target)
+        .output()
+        .map_err(|e| format!("Could not run codesign: {e}"))?;
+    let requirement = designated_requirement(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&signature.stdout),
+        String::from_utf8_lossy(&signature.stderr)
+    ))?;
+    let stage = stage_dir(target)?;
+    fs::create_dir(&stage).map_err(|_| "Update already staged, or installation is not writable")?;
+    let result = (|| {
+        let path = stage.join("download");
+        let mut response = get(&format!("{API}/releases/assets/{}", asset.id), token().as_deref())
+            .header("Accept", "application/octet-stream")
+            .call()
+            .map_err(|_| "Could not download update")?;
+        let mut file = fs::File::create(&path).map_err(|e| e.to_string())?;
+        let copied = std::io::copy(&mut response.body_mut().as_reader().take(asset.size + 1), &mut file)
+            .map_err(|_| "Could not download update")?;
+        if copied != asset.size {
+            return Err("Incomplete update download".to_owned());
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
+        verify_digest(&path, digest)?;
+        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&path).arg(&stage), "Could not extract update")?;
+        verify_app(&stage.join(APP), &requirement)?;
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        Ok(stage.clone())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
+}
+
+/// Starts a helper that waits for this process to exit, replaces the installation, and restarts it.
+/// The helper keeps the previous version until the new one calls [`confirm_start`]; if the new one
+/// exits first, the helper puts the previous version back, writes `tag` to `notice` (see
+/// [`rolled_back`]), and restarts it.
+pub fn install(stage: &Path, target: &Path, tag: &str, notice: &Path) -> Result<(), String> {
+    let source = stage.join(APP);
+    if !source.exists() {
+        return Err("Staged update is missing".into());
+    }
+    if let Some(dir) = notice.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let script = stage.join("install.sh");
+    fs::write(&script, INSTALL_SCRIPT).map_err(|e| e.to_string())?;
+    Command::new("/bin/sh")
+        .arg(script)
+        .arg(std::process::id().to_string())
+        .arg(target)
+        .arg(stage)
+        .arg(&source)
+        .arg(std::env::consts::OS)
+        .arg(tag)
+        .arg(notice)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not start the update helper: {e}"))
+}
+
+/// Tells a waiting install helper that this freshly installed version started well, so it drops the
+/// previous version. Call it once the window is up. Returns whether an install was waiting; without
+/// one it does nothing.
+pub fn confirm_start(executable: &Path) -> Result<bool, String> {
+    let stage = stage_dir(&install_target(executable)?)?;
+    confirm_in(&stage)
+}
+
+fn confirm_in(stage: &Path) -> Result<bool, String> {
+    // Only the helper creates `previous`, after the old version quit; a download still being staged
+    // by this process has none.
+    if !stage.join("previous").exists() && !stage.join("healthy").exists() {
+        return Ok(false);
+    }
+    if helper_alive(stage) {
+        fs::write(stage.join("healthy"), b"").map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
+    // The helper died mid-install (logout, reboot). This version is up, so keep it and free the
+    // stage, which would otherwise block every later update.
+    fs::remove_dir_all(stage).map_err(|e| e.to_string())?;
+    Ok(false)
+}
+
+fn helper_alive(stage: &Path) -> bool {
+    let Ok(pid) = fs::read_to_string(stage.join("helper")) else {
+        return false;
+    };
+    let pid = pid.trim();
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && Command::new("/bin/sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+/// [`confirm_start`] for the running executable, reporting on stderr. Call once the event loop is up.
+pub fn confirm_current_start() {
+    match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| confirm_start(&exe)) {
+        Ok(true) => eprintln!("[update] confirmed start"),
+        // Not an installed .app, or no install waiting: nothing to confirm.
+        Ok(false) | Err(_) => {}
+    }
+}
+
+/// Hidden `--check-update` / `--self-update` flags: print the result and exit. `--self-update` stages
+/// the release and starts the helper, which swaps and relaunches once this process has exited.
+pub fn cli(install_now: bool) -> ! {
+    let result: Result<String, String> = (|| {
+        let test_tag = std::env::var("VOICE_BROWSER_UPDATE_TAG").ok();
+        let Some(release) = check(env!("CARGO_PKG_VERSION"), test_tag.as_deref())? else {
+            return Ok("up to date".to_owned());
+        };
+        if !install_now {
+            return Ok(format!("update available {}", release.tag_name));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let target = install_target(&exe)?;
+        let stage = prepare(&release, &target)?;
+        install(&stage, &target, &release.tag_name, &notice_path())?;
+        Ok(format!("installing {}", release.tag_name))
+    })();
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            std::process::exit(0)
+        }
+        Err(error) => {
+            eprintln!("update error: {error}");
+            std::process::exit(1)
+        }
+    }
+}
+
+/// Where the install helper records a release it rolled back.
+pub fn notice_path() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("voice-browser").join("update-rolled-back")
+}
+
+/// The release tag the helper rolled back because it exited before it confirmed its start, as
+/// recorded in `notice` by [`install`]. A later good install clears it; a tag no newer than
+/// `current` is stale and ignored.
+#[allow(dead_code)] // called by the Settings → Updates UI, wired separately
+pub fn rolled_back(notice: &Path, current: &str) -> Option<String> {
+    let tag = fs::read_to_string(notice).ok()?;
+    let tag = tag.trim();
+    // A test tag such as v0.1.1-rc.1 counts as its stable triple.
+    let base = |version: &str| stable(version.split('-').next().unwrap_or(version));
+    let newer = match (base(tag), base(current)) {
+        (Some(rejected), Some(running)) => rejected > running || (rejected == running && tag.trim_start_matches('v') != current),
+        _ => false,
+    };
+    newer.then(|| tag.to_owned())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod verify_tests {
+    use super::{agent, verify_app, verify_digest};
+    use std::{fs, path::PathBuf, process::Command};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vb-verify-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_download_must_match_the_published_digest() {
+        let file = scratch("digest").join("download");
+        fs::write(&file, "hello").unwrap();
+        assert!(verify_digest(&file, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824").is_ok());
+        assert!(verify_digest(&file, &"0".repeat(64)).is_err());
+    }
+
+    /// A tiny bundle signed ad hoc under `identifier`.
+    fn app(dir: &PathBuf, identifier: &str) -> PathBuf {
+        let app = dir.join(format!("{identifier}.app"));
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/MacOS/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(app.join("Contents/Info.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>run</string><key>CFBundleIdentifier</key><string>{identifier}</string></dict></plist>"#)).unwrap();
+        assert!(Command::new("chmod").arg("+x").arg(app.join("Contents/MacOS/run")).status().unwrap().success());
+        assert!(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", identifier]).arg(&app).status().unwrap().success());
+        app
+    }
+
+    #[test]
+    fn an_update_must_satisfy_the_running_apps_requirement() {
+        let dir = scratch("sign");
+        let genuine = app(&dir, "dev.voicebrowser.test.genuine");
+        let other = app(&dir, "dev.voicebrowser.test.other");
+        let requirement = r#"identifier "dev.voicebrowser.test.genuine""#;
+        assert!(verify_app(&genuine, requirement).is_ok());
+        assert_eq!(verify_app(&other, requirement).unwrap_err(), "Update is not signed by the same identity as this app");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_token_never_follows_a_redirect() {
+        assert_eq!(agent().config().redirect_auth_headers(), ureq::config::RedirectAuthHeaders::Never);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, prerelease: bool) -> Release {
+        Release { tag_name: tag.into(), draft: false, prerelease, assets: vec![] }
+    }
+
+    #[test]
+    fn stable_versions_order_numerically_and_exclude_prereleases() {
+        assert!(stable("v0.1.10") > stable("v0.1.9"));
+        assert_eq!(stable("v0.1.2-rc.1"), None);
+        assert_eq!(stable("v0.1.2.3"), None);
+        assert_eq!(stable("malformed"), None);
+    }
+
+    #[test]
+    fn only_a_newer_stable_release_is_offered() {
+        assert!(offered(&release("v0.1.1", false), "0.1.0", None));
+        assert!(!offered(&release("v0.1.0", false), "0.1.0", None));
+        assert!(!offered(&release("v0.1.0", false), "0.1.1", None));
+        // A prerelease build is offered its own stable release.
+        assert!(offered(&release("v0.1.1", false), "0.1.1-rc.1", None));
+        assert!(!offered(&release("v0.1.2-rc.1", true), "0.1.0", None));
+        let draft = Release { draft: true, ..release("v0.1.1", false) };
+        assert!(!offered(&draft, "0.1.0", None));
+    }
+
+    #[test]
+    fn a_test_tag_opts_into_that_prerelease_unless_already_running() {
+        let rc = release("v0.1.1-rc.2", true);
+        assert!(offered(&rc, "0.1.1-rc.1", Some("v0.1.1-rc.2")));
+        assert!(!offered(&rc, "0.1.1-rc.2", Some("v0.1.1-rc.2")));
+        assert!(!offered(&rc, "0.1.1-rc.1", None));
+    }
+
+    #[test]
+    fn a_stable_identity_requirement_is_accepted_and_ad_hoc_is_refused() {
+        let stable = "Executable=/x/Voice Browser.app/Contents/MacOS/voice-browser\n\
+                      designated => identifier \"dev.voicebrowser.app\" and certificate leaf = H\"2099401144b50aad7b56c3760b1705e342b88257\"\n";
+        assert_eq!(
+            designated_requirement(stable).unwrap(),
+            "identifier \"dev.voicebrowser.app\" and certificate leaf = H\"2099401144b50aad7b56c3760b1705e342b88257\""
+        );
+        let adhoc = "# designated => cdhash H\"91125eae5e1b8038b3b14fc59c87fa38a339387e\" or cdhash H\"f52aa0f9635a9c8c3252173772fa3b18ee4d4baf\"\n";
+        assert!(designated_requirement(adhoc).unwrap_err().contains("ad-hoc"));
+        assert!(designated_requirement("code object is not signed at all").is_err());
+    }
+
+    #[test]
+    fn install_target_is_the_enclosing_app() {
+        let exe = Path::new("/Applications/Voice Browser.app/Contents/MacOS/voice-browser");
+        assert_eq!(install_target(exe).unwrap(), Path::new("/Applications/Voice Browser.app"));
+        assert!(install_target(Path::new("/repo/target/debug/voice-browser")).is_err());
+    }
+
+    #[test]
+    fn a_rolled_back_tag_no_newer_than_the_running_version_is_stale() {
+        let dir = std::env::temp_dir().join(format!("vb-notice-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let notice = dir.join("update-rolled-back");
+        fs::write(&notice, "v0.1.10\n").unwrap();
+        assert_eq!(rolled_back(&notice, "0.1.9").as_deref(), Some("v0.1.10"));
+        assert_eq!(rolled_back(&notice, "0.1.10"), None);
+        assert_eq!(rolled_back(&notice, "0.1.11"), None);
+        fs::write(&notice, "v0.1.1-rc.1\n").unwrap();
+        assert_eq!(rolled_back(&notice, "0.1.0").as_deref(), Some("v0.1.1-rc.1"));
+        assert_eq!(rolled_back(&notice, "0.1.1").as_deref(), Some("v0.1.1-rc.1"));
+        assert_eq!(rolled_back(&notice, "0.1.1-rc.1"), None);
+        fs::remove_file(&notice).unwrap();
+        assert_eq!(rolled_back(&notice, "0.1.9"), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn confirming_without_a_waiting_install_does_nothing() {
+        let dir = std::env::temp_dir().join(format!("vb-confirm-{}", std::process::id()));
+        let stage = dir.join(STAGE);
+        fs::create_dir_all(&stage).unwrap();
+        // A download this process is still staging has no `previous`.
+        assert!(!confirm_in(&stage).unwrap());
+        assert!(!stage.join("healthy").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_stage_whose_helper_died_is_cleared() {
+        let dir = std::env::temp_dir().join(format!("vb-orphan-{}", std::process::id()));
+        let stage = dir.join(STAGE);
+        fs::create_dir_all(stage.join("previous")).unwrap();
+        // A pid no process has.
+        fs::write(stage.join("helper"), "99999999\n").unwrap();
+        assert!(!confirm_in(&stage).unwrap());
+        assert!(!stage.exists(), "the next update can stage again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

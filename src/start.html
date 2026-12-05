@@ -1,0 +1,115 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Start Page</title>
+<style>
+  :root { --accent: AccentColor; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.5); --tile: #fff; --card: rgba(255,255,255,.7); --edge: rgba(0,0,0,.07);
+    --bg: radial-gradient(1200px 700px at 20% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%),
+          radial-gradient(900px 600px at 100% 110%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%), #f5f5f7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --text: rgba(255,255,255,.92); --text-2: rgba(235,235,245,.55); --tile: #3a3a3c; --card: rgba(255,255,255,.06); --edge: rgba(255,255,255,.09);
+      --bg: radial-gradient(1200px 700px at 20% -10%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 75%), #1c1c1e; }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html { min-height: 100%; background: var(--bg); background-attachment: fixed; }
+  body { color: var(--text); font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; padding: 64px 32px 48px; }
+  main { max-width: 760px; margin: 0 auto; }
+  h2 { font-size: 19px; font-weight: 600; letter-spacing: -.2px; margin: 0 0 16px; }
+  section { margin-bottom: 44px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 22px 18px; }
+  a.site { display: flex; flex-direction: column; align-items: center; gap: 8px; text-decoration: none; color: inherit; border-radius: 16px; padding: 4px 0; }
+  .tile { width: 64px; height: 64px; border-radius: 15px; background: var(--tile); display: grid; place-items: center; overflow: hidden;
+    box-shadow: 0 0 0 .5px var(--edge), 0 1px 2px rgba(0,0,0,.06), 0 6px 16px rgba(0,0,0,.08); transition: transform .15s ease, box-shadow .15s ease; }
+  a.site:hover .tile { transform: translateY(-2px) scale(1.03); box-shadow: 0 0 0 .5px var(--edge), 0 10px 24px rgba(0,0,0,.14); }
+  .tile img { width: 100%; height: 100%; object-fit: cover; }
+  .tile img.small { width: 32px; height: 32px; object-fit: contain; }
+  .tile .l { font-size: 28px; font-weight: 600; color: var(--text-2); width: 100%; height: 100%; display: grid; place-items: center; }
+  .name { font-size: 11px; max-width: 84px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card { max-width: 560px; margin: 0 auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .orb { width: 32px; height: 32px; border-radius: 10px; flex: none; display: grid; place-items: center; color: #fff;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent)); }
+  .orb svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .card h3 { font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
+  .card p { color: var(--text-2); font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
+  .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: inline-flex; align-items: center; font-size: 13px; color: var(--text); text-decoration: none;
+    background: var(--card); box-shadow: inset 0 0 0 .5px var(--edge); }
+  .chip:hover { background: color-mix(in srgb, var(--card) 60%, var(--accent) 12%); }
+  .empty { color: var(--text-2); }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <div class="card">
+      <div class="orb"><svg viewBox="0 0 24 24"><path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/></svg></div>
+      <h3>Where to?</h3>
+      <div class="chips">
+        <a class="chip" href="vb://command/?q=Open%20YouTube">Open YouTube</a>
+        <a class="chip" href="vb://command/?q=Search%20for%20flights%20to%20Lisbon">Search for flights to Lisbon</a>
+        <a class="chip" href="vb://command/?q=Open%20Hacker%20News">Open Hacker News</a>
+      </div>
+      <p id="tip"></p>
+    </div>
+  </section>
+  <section id="favorites"><h2>Favorites</h2><div class="grid"></div></section>
+  <section id="frequent"><h2>Frequently Visited</h2><div class="grid"></div></section>
+</main>
+<script>
+const DATA = __DATA__;
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
+// A short site name: a known brand, else the part of the title that names the site ("GitHub",
+// "… - Gmail", "Hacker News"), else the domain ("x.com" → "X"). Unread counts like "(668)" go.
+const KNOWN = { 'mail.google.com': 'Gmail', 'chatgpt.com': 'ChatGPT', 'youtube.com': 'YouTube', 'x.com': 'X', 'twitter.com': 'X',
+  'linkedin.com': 'LinkedIn', 'github.com': 'GitHub', 'news.ycombinator.com': 'Hacker News', 'docs.google.com': 'Google Docs',
+  'drive.google.com': 'Google Drive', 'calendar.google.com': 'Google Calendar', 'meet.google.com': 'Google Meet', 'claude.ai': 'Claude' };
+const GENERIC = /^(sign in|log ?in|login|home|inbox|página inicial|caixa de entrada|nova sessão|new tab|untitled|dashboard|welcome|início|entrar)$/i;
+const pretty = (t, u) => {
+  const h = host(u);
+  if (KNOWN[h]) return KNOWN[h];
+  const parts = h.split('.');
+  // Deep hosts on a platform domain (machine.tailnet.ts.net, app.vercel.app) are named by their first label.
+  const label = parts.length >= 4 ? parts[0] : parts.length > 2 && parts.slice(-2).join('.').length <= 6 ? parts[parts.length - 3] : parts[parts.length - 2] || h;
+  const segs = (t || '').replace(/\(\d+\+?\)/g, '').split(/ [-–—|·:] | \/ /).map((x) => x.trim()).filter((x) => x && !GENERIC.test(x) && !x.includes('@'));
+  const squash = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const named = segs.find((x) => squash(x).includes(squash(label)));
+  const pick = named || (segs.length > 1 ? segs[segs.length - 1] : segs[0]);
+  // "boat dashboard" → "Boat Dashboard": all-lowercase titles get title case.
+  if (pick && pick.length <= 22) return pick === pick.toLowerCase() ? pick.replace(/\b\p{L}/gu, (c) => c.toUpperCase()) : pick;
+  return label.length <= 3 ? label.toUpperCase() : label[0].toUpperCase() + label.slice(1);
+};
+function tile(site) {
+  const h = host(site.url);
+  const hue = [...h].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+  const origin = (() => { try { return new URL(site.url).origin; } catch { return ''; } })();
+  const letter = `<span class="l">${esc((h[0] || '?').toUpperCase())}</span>`;
+  // The icon the site declared when visited, else its touch icon, else its favicon, else a letter.
+  const first = site.icon || origin + '/apple-touch-icon.png';
+  const then = [site.icon ? origin + '/apple-touch-icon.png' : '', origin + '/favicon.ico'].filter(Boolean).join(' ');
+  return `<a class="site" href="${esc(site.url)}" title="${esc(site.url)}"><span class="tile" data-l='${letter.replace(/'/g, '&#39;')}'>
+    <img src="${esc(first)}" data-next="${esc(then)}" onload="fit(this)" onerror="next(this)"></span>
+    <span class="name">${esc(pretty(site.title, site.url))}</span></a>`;
+}
+function next(img) {
+  const rest = (img.dataset.next || '').split(' ').filter(Boolean);
+  if (rest.length) { img.dataset.next = rest.slice(1).join(' '); img.src = rest[0]; }
+  else img.parentElement.innerHTML = img.parentElement.dataset.l;
+}
+// Big icons fill the tile like an app icon; small favicons sit centered on it.
+function fit(img) { img.className = img.naturalWidth >= 96 ? '' : 'small'; }
+document.getElementById('tip').textContent = DATA.hint || 'Talk, type in the address bar, or click a suggestion.';
+const seen = new Set();
+for (const [id, all] of [['favorites', DATA.favorites], ['frequent', DATA.frequent]]) {
+  // One tile per site name: "Google" twice is noise.
+  const list = all.filter((s) => { const n = pretty(s.title, s.url); return !seen.has(n) && seen.add(n); });
+  const sec = document.getElementById(id);
+  if (list.length < (id === 'favorites' ? 2 : 1)) { sec.style.display = 'none'; continue; }
+  sec.querySelector('.grid').innerHTML = list.map(tile).join('');
+}
+
+</script>
+</body>
+</html>

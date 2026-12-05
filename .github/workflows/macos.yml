@@ -22,6 +22,9 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
 
+      - name: Text contrast of the light and dark themes
+        run: node scripts/check-contrast.mjs
+
       - name: Build the app
         run: scripts/bundle-macos.sh
 

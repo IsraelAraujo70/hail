@@ -1,0 +1,95 @@
+name: Release
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Test version (0.x.y-rc.N)'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('voice-browser-validate-{0}', github.event.pull_request.number) || (github.ref != 'refs/heads/main' && format('voice-browser-test-{0}', github.ref)) || 'voice-browser-release' }}
+  cancel-in-progress: false
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: version
+        env:
+          RELEASE_VERSION: ${{ inputs.version || (github.ref != 'refs/heads/main' && format('0.1.1-rc.{0}', github.run_number)) || '' }}
+        run: echo "version=$(python3 scripts/release-version.py)" >> "$GITHUB_OUTPUT"
+  macos:
+    needs: version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Import Voice Browser release signing identity
+        env:
+          VB_SIGNING_P12_BASE64: ${{ secrets.VB_SIGNING_P12_BASE64 }}
+          VB_SIGNING_P12_PASSWORD: ${{ secrets.VB_SIGNING_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${VB_SIGNING_P12_BASE64:?Voice Browser signing certificate secret is required}"
+          : "${VB_SIGNING_P12_PASSWORD:?Voice Browser signing password secret is required}"
+          certificate="$RUNNER_TEMP/vb-signing.p12"
+          keychain="$RUNNER_TEMP/vb-signing.keychain-db"
+          trap 'rm -f "$certificate"' EXIT
+          umask 077
+          printf '%s' "$VB_SIGNING_P12_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$VB_SIGNING_P12_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$VB_SIGNING_P12_PASSWORD" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$VB_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$VB_SIGNING_P12_PASSWORD" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+      - name: Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Set artifact version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 scripts/release-version.py set "$VERSION"
+      - run: cargo test --locked
+      - name: Bundle with the release identity
+        env:
+          VB_SIGNING_KEYCHAIN: ${{ runner.temp }}/vb-signing.keychain-db
+          VB_REQUIRE_SIGNING: '1'
+        run: scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos
+          path: dist/Voice-Browser-macOS.zip
+      - name: Remove release signing keychain
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/vb-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: [version, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release with generated changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          args=()
+          if [[ "$VERSION" == *-rc.* ]]; then args+=(--prerelease); fi
+          gh release create "v$VERSION" dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Voice Browser $VERSION" --generate-notes "${args[@]}"

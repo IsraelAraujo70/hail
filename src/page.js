@@ -69,6 +69,9 @@ function describe(el) {
     const opt = el.selectedOptions[0];
     extra += opt && opt.value ? ' value="' + clean(opt.text, 40) + '"' : ' empty';
     extra += ' options: ' + clean([...el.options].filter((o) => o.value).map((o) => o.text).join(' | '), 160);
+  } else if (el.type === 'password' || el.__vbSecret) {
+    // A password never reaches the model, not even after the page turns the field into plain text.
+    extra += el.value ? ' filled' : ' empty';
   } else if ('value' in el && tag !== 'button' && type !== 'submit' && type !== 'checkbox' && type !== 'radio') {
     extra += el.value ? ' value="' + clean(el.value, 40) + '"' : (tag === 'input' || tag === 'textarea' ? ' empty' : '');
   }
@@ -230,4 +233,29 @@ function scrollPage(direction) {
   const by = { down: page, up: -page, top: -1e9, bottom: 1e9 }[direction] || page;
   box.scrollBy({ top: by, behavior: 'instant' });
   return 'scrolled ' + direction;
+}
+
+// Whether the visible page has a password field (a login form worth offering to fill).
+function loginForm() {
+  return { hasPassword: !!visiblePassword() };
+}
+
+function visiblePassword() {
+  return [...document.querySelectorAll('input[type=password]')].find((el) => !el.disabled && visible(el));
+}
+
+// Fills the visible password field and the username/email field before it in the same form, only
+// while the page is still on the origin the password was saved for. The result never contains the password.
+function fillLogin(username, password, origin) {
+  if (location.origin !== origin) throw new Error('the page changed site before the password was filled');
+  const pw = visiblePassword();
+  if (!pw) throw new Error('no password field on this page');
+  const scope = pw.form || document;
+  const before = [...scope.querySelectorAll('input')].filter((el) => !el.disabled && el !== pw && visible(el) && el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const user = before.reverse().find((el) => /^(text|email|tel|search|url)?$/i.test(el.type || ''));
+  if (user && username) { user.focus(); setValue(user, username); }
+  pw.focus();
+  pw.__vbSecret = true;
+  setValue(pw, password);
+  return user && username ? 'filled login' : 'filled password only';
 }

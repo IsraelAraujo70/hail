@@ -1,0 +1,350 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { --accent: AccentColor; --on-accent: #fff; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.62); --text-3: rgba(0,0,0,.44); --sep: rgba(0,0,0,.08);
+    --group: rgba(255,255,255,.7); --edge: rgba(0,0,0,.06); --field: rgba(255,255,255,.9); --hover: rgba(0,0,0,.05); --ctl: rgba(0,0,0,.06); --knob: #fff;
+    --red: #ff3b30; --green: #28cd41; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --text: rgba(255,255,255,.9); --text-2: rgba(235,235,245,.64); --text-3: rgba(235,235,245,.4); --sep: rgba(255,255,255,.08);
+      --group: rgba(255,255,255,.055); --edge: rgba(255,255,255,.08); --field: rgba(255,255,255,.07); --hover: rgba(255,255,255,.07); --ctl: rgba(255,255,255,.12); --knob: #e9e9eb;
+      --red: #ff453a; --green: #32d74b; }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  @media (prefers-color-scheme: dark) { html { background: rgba(18,18,20,.62) !important; } #layout .pic svg { filter: invert(.9) hue-rotate(180deg) saturate(1.4); } }
+  html, body { height: 100%; background: transparent; color: var(--text); font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; overflow: hidden; user-select: none; -webkit-user-select: none; cursor: default; }
+  button { all: unset; box-sizing: border-box; cursor: default; }
+  input, textarea, select { font: inherit; color: inherit; }
+  svg.i { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  #title { position: absolute; top: 0; left: 0; right: 0; height: 28px; line-height: 28px; text-align: center; font-weight: 600; font-size: 13px; }
+  #bar { height: 84px; padding-top: 30px; display: flex; justify-content: center; gap: 2px; border-bottom: .5px solid var(--sep); }
+  .tabbtn { width: 74px; height: 48px; border-radius: 9px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-2); font-size: 11px; }
+  .tabbtn:hover { background: var(--hover); }
+  .tabbtn.on { color: var(--text); background: var(--ctl); }
+  .tabbtn.on svg { color: var(--accent); }
+  main { position: absolute; top: 84px; bottom: 0; left: 0; right: 0; overflow-y: auto; padding: 22px 28px 28px; }
+  main::-webkit-scrollbar { width: 0; }
+  .pane { display: none; max-width: 600px; margin: 0 auto; }
+  .pane.on { display: block; animation: fade .18s ease-out; }
+  @keyframes fade { from { opacity: 0; transform: translateY(3px); } }
+  h4 { font-size: 13px; font-weight: 600; margin: 18px 4px 7px; }
+  h4:first-child { margin-top: 0; }
+  .group { border-radius: 12px; background: var(--group); box-shadow: inset 0 0 0 .5px var(--edge); }
+  .row { min-height: 46px; display: flex; align-items: center; gap: 14px; padding: 9px 14px; }
+  .row + .row { border-top: .5px solid var(--sep); }
+  .row .lbl { flex: 1; min-width: 0; }
+  .row .lbl small { display: block; color: var(--text-2); font-size: 11.5px; margin-top: 2px; }
+  .note { color: var(--text-2); font-size: 11.5px; margin: 7px 4px 0; line-height: 1.45; }
+
+  .seg { display: inline-flex; background: var(--ctl); border-radius: 8px; padding: 2px; }
+  .seg button { padding: 4px 12px; border-radius: 6px; font-size: 12px; }
+  .seg button.on { background: var(--knob); color: #000; box-shadow: 0 1px 2px rgba(0,0,0,.15), 0 0 0 .5px rgba(0,0,0,.05); }
+  @media (prefers-color-scheme: dark) { .seg button.on { background: #636366; color: #fff; } }
+  .switch { width: 38px; height: 22px; border-radius: 11px; background: var(--ctl); position: relative; transition: background .18s; flex: none; }
+  .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .18s; }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { transform: translateX(16px); }
+  .field { height: 28px; border-radius: 7px; border: 0; outline: none; background: var(--field); box-shadow: inset 0 0 0 .5px var(--edge), 0 .5px 1px rgba(0,0,0,.06); padding: 0 10px; width: 260px; user-select: text; -webkit-user-select: text; }
+  .field:focus, textarea.field:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent), inset 0 0 0 1px var(--accent); }
+  textarea.field { width: 100%; height: 86px; padding: 8px 10px; resize: none; line-height: 1.4; }
+  textarea.notes { border-radius: 12px; background: var(--group); height: 96px; padding: 10px 14px; }
+  select.field { width: auto; padding-right: 26px; appearance: none; -webkit-appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='12' viewBox='0 0 8 12'%3E%3Cpath d='M1 4.5 4 1.5l3 3M1 7.5l3 3 3-3' stroke='%23888' fill='none' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 9px center; }
+  .pb { height: 28px; padding: 0 14px; border-radius: 7px; background: var(--ctl); font-weight: 500; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+  .pb:hover { filter: brightness(1.06); }
+  .pb.primary { background: var(--accent); color: var(--on-accent); }
+  .pb[disabled] { opacity: .4; pointer-events: none; }
+  .pb.danger { color: var(--red); }
+
+  .choices { display: flex; justify-content: center; gap: 22px; padding: 16px 14px 14px; }
+  .choice { display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 12px; color: var(--text); width: 132px; }
+  .choice .pic { width: 120px; aspect-ratio: 16/10; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 1px var(--edge), 0 2px 6px rgba(0,0,0,.08); }
+  .choice.on { color: var(--text); font-weight: 600; }
+  .choice.on .pic { box-shadow: 0 0 0 3px var(--accent), 0 2px 6px rgba(0,0,0,.08); }
+  .choice svg { width: 100%; height: 100%; display: block; }
+  .mode { display: flex; gap: 12px; padding: 12px 14px; align-items: flex-start; }
+  .mode + .mode { border-top: .5px solid var(--sep); }
+  .radio { width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--text-3); margin-top: 1px; flex: none; display: grid; place-items: center; }
+  .mode.on .radio { background: var(--accent); box-shadow: none; }
+  .mode.on .radio::after { content: ''; width: 5px; height: 5px; border-radius: 50%; background: #fff; }
+  .mode b { font-weight: 500; display: block; }
+  .mode small { color: var(--text-2); font-size: 11.5px; }
+
+  .swatches { display: flex; gap: 9px; }
+  .swatches { gap: 8px; }
+  .sw { width: 16px; height: 16px; border-radius: 50%; position: relative; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .sw.on::after { content: ''; position: absolute; inset: 5px; border-radius: 50%; background: #fff; }
+  .choices + .row { border-top: .5px solid var(--sep); }
+  .sw.multi { background: conic-gradient(#ff5257, #f7821b, #ffc600, #62ba46, #0a7aff, #a550a7, #f74f9e, #ff5257); }
+
+  #rec { width: 120px; text-align: center; font-weight: 500; }
+  #rec.recording { color: var(--accent); }
+  .status { font-size: 12px; color: var(--text-2); }
+  .status.ok { color: var(--green); } .status.err { color: var(--red); }
+  .list { max-height: 380px; overflow-y: auto; }
+  .field.search { width: 100%; margin-bottom: 10px; }
+  h4 .status { font-weight: 400; margin-left: 4px; }
+  .login { display: flex; align-items: center; gap: 12px; padding: 8px 14px; }
+  .login + .login { border-top: .5px solid var(--sep); }
+  .login .ic { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-weight: 600; flex: none; }
+  .login .w { flex: 1; min-width: 0; }
+  .login .w b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .login .w span { color: var(--text-2); font-size: 11.5px; }
+  .login button { width: 26px; height: 26px; border-radius: 6px; display: grid; place-items: center; color: var(--text-2); }
+  .login button:hover { background: var(--hover); color: var(--red); }
+  .login button svg { width: 15px; height: 15px; }
+  .empty { padding: 26px; text-align: center; color: var(--text-2); }
+  .check { display: flex; align-items: center; gap: 9px; }
+  .box { width: 16px; height: 16px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--text-3); display: grid; place-items: center; flex: none; }
+  .check.on .box { background: var(--accent); box-shadow: none; }
+  .check.on .box::after { content: ''; width: 8px; height: 4px; border: solid #fff; border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+  .app { display: flex; align-items: center; gap: 14px; padding: 16px 14px; }
+  .app img { width: 56px; height: 56px; }
+  .app b { font-size: 15px; display: block; }
+  .app span { color: var(--text-2); font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="title" class="drag">General</div>
+<nav id="bar" class="drag"></nav>
+<main>
+  <section class="pane" id="general">
+    <h4>Tabs</h4>
+    <div class="group">
+      <div class="choices two" id="layout">
+        <button class="choice" data-v="top"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="22" fill="#e9ebef"/><circle cx="9" cy="9" r="2.6" fill="#ff5f57"/><circle cx="17" cy="9" r="2.6" fill="#febc2e"/><circle cx="25" cy="9" r="2.6" fill="#28c840"/><rect x="50" y="5" width="60" height="8" rx="4" fill="#fff"/><rect x="8" y="15" width="44" height="6" rx="2" fill="#fff"/><rect x="56" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="104" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="0" y="22" width="160" height="78" fill="#f6f7f9"/><rect x="40" y="40" width="80" height="6" rx="3" fill="#dfe2e7"/><rect x="40" y="52" width="60" height="6" rx="3" fill="#dfe2e7"/></svg></span>Tabs on Top</button>
+        <button class="choice" data-v="side"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="16" fill="#e9ebef"/><circle cx="9" cy="8" r="2.6" fill="#ff5f57"/><circle cx="17" cy="8" r="2.6" fill="#febc2e"/><circle cx="25" cy="8" r="2.6" fill="#28c840"/><rect x="50" y="4" width="70" height="8" rx="4" fill="#fff"/><rect x="0" y="16" width="38" height="84" fill="#e3e6eb"/><rect x="5" y="22" width="28" height="7" rx="2" fill="#fff"/><rect x="5" y="33" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="5" y="44" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="38" y="16" width="122" height="84" fill="#f6f7f9"/><rect x="62" y="40" width="74" height="6" rx="3" fill="#dfe2e7"/><rect x="62" y="52" width="54" height="6" rx="3" fill="#dfe2e7"/></svg></span>Tabs in Sidebar</button>
+      </div>
+    </div>
+    <p class="note">The sidebar button (⇧⌘L) folds the sidebar into a strip of site icons and back. New tabs open the Start Page, with your Favorites and the sites you visit most.</p>
+  </section>
+
+  <section class="pane" id="appearance">
+    <h4>Theme</h4>
+    <div class="group">
+      <div class="choices" id="theme">
+        <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="50" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="40" height="5" rx="2.5" fill="#e5e5ea"/><rect x="90" y="42" width="46" height="5" rx="2.5" fill="#48484a"/><rect x="90" y="53" width="36" height="5" rx="2.5" fill="#48484a"/></svg></span>Automatic</button>
+        <button class="choice" data-v="light"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#f2f2f7"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a7aff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#e5e5ea"/></svg></span>Light</button>
+        <button class="choice" data-v="dark"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#1c1c1e"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#3a3a3c"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#48484a"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#48484a"/></svg></span>Dark</button>
+      </div>
+      <div class="row"><div class="lbl">Accent color</div><div class="swatches" id="accent"></div></div>
+    </div>
+    <p class="note">Pages that support it follow the same light or dark choice.</p>
+  </section>
+
+  <section class="pane" id="voice">
+    <h4>Microphone</h4>
+    <div class="group" id="micmode">
+      <div class="mode" data-v="always"><span class="radio"></span><div><b>Always listening</b><small>Speak any time; it acts when you pause.</small></div></div>
+      <div class="mode" data-v="toggle"><span class="radio"></span><div><b>Toggle with a shortcut</b><small>Press the shortcut to start listening, press it again to stop.</small></div></div>
+      <div class="mode" data-v="push"><span class="radio"></span><div><b>Push to talk</b><small>Hold the shortcut while you speak. Letting go sends it right away.</small></div></div>
+    </div>
+    <div class="group" style="margin-top:12px">
+      <div class="row"><div class="lbl">Keyboard shortcut<small id="hkhelp">Works in any app. Click, then press the keys.</small></div><button class="field" id="rec"></button></div>
+    </div>
+  </section>
+
+  <section class="pane" id="assistant">
+    <h4>Display</h4>
+    <div class="group">
+      <div class="row"><div class="lbl">Show the assistant as<small>Floating status takes the place of the address bar while you talk and it works; the panel lets you type and read the whole conversation.</small></div>
+        <div class="seg" id="panel"><button data-v="false">Floating status</button><button data-v="true">Side panel</button></div></div>
+      <div class="row"><div class="lbl">Speak answers out loud</div><button class="switch" id="speak"></button></div>
+    </div>
+    <h4>Intelligence</h4>
+    <div class="group">
+      <div class="row"><div class="lbl">Model<small id="modelinfo"></small></div><select class="field" id="modelpick"></select></div>
+      <div class="row" id="customrow"><div class="lbl">Model ID<small>Any OpenRouter model that supports tool calling.</small></div><input class="field" id="model" spellcheck="false" placeholder="provider/model"></div>
+      <div class="row"><div class="lbl">OpenRouter key<small id="keyinfo">Stored only on this Mac.</small></div>
+        <span id="keysaved" class="status">•••••••• Saved</span><button class="pb" id="keychange">Change…</button>
+        <input class="field" id="key" type="password" spellcheck="false" placeholder="sk-or-…"></div>
+    </div>
+    <h4>Notes for the assistant</h4>
+    <div><textarea class="field notes" id="notes" spellcheck="false" placeholder="How your sites work, e.g. “On the stock form, ‘next’ means Save & next.”"></textarea></div>
+    <p class="note">Notes are added to every request, so the assistant follows your own words for your own sites.</p>
+  </section>
+
+  <section class="pane" id="passwords">
+    <h4>Saved passwords <span class="status" id="logincount"></span></h4>
+    <input class="field search" id="loginsearch" type="search" placeholder="Search" spellcheck="false">
+    <div class="group"><div class="list" id="logins"></div></div>
+    <p class="note">Passwords live in your macOS Keychain. The assistant can sign you in (“sign me in”) but never sees a password; it only fills the form.</p>
+  </section>
+
+  <section class="pane" id="import">
+    <h4>Import from Google Chrome</h4>
+    <div class="group">
+      <div class="row"><div class="lbl">Profile</div><select class="field" id="profile"></select></div>
+      <div class="row"><button class="check on" data-k="bookmarks"><span class="box"></span>Bookmarks</button></div>
+      <div class="row"><button class="check on" data-k="history"><span class="box"></span>History</button></div>
+      <div class="row"><button class="check on" data-k="passwords"><span class="box"></span>Passwords</button></div>
+      <div class="row"><button class="check on" data-k="cookies"><span class="box"></span>Stay signed in to websites (cookies)</button></div>
+      <div class="row"><div class="lbl"><span class="status" id="impstatus"></span></div><button class="pb primary" id="impbtn">Import</button></div>
+    </div>
+    <p class="note">Passwords and sign-ins are encrypted by Chrome. macOS will ask for permission to use “Chrome Safe Storage” from your Keychain — choose Allow.</p>
+  </section>
+
+  <section class="pane" id="updates">
+    <div class="group">
+      <div class="app"><img id="appicon" alt=""><div><b>Voice Browser</b><span id="version"></span></div></div>
+      <div class="row"><div class="lbl">Install updates automatically<small>Updates come from the project’s GitHub releases and are checked for a valid signature.</small></div><button class="switch" id="auto_update"></button></div>
+      <div class="row"><div class="lbl"><span class="status" id="upstatus">Not checked yet.</span></div><button class="pb" id="upcheck">Check Now</button><button class="pb primary" id="upinstall" style="display:none">Restart to Update</button></div>
+    </div>
+  </section>
+</main>
+<script>
+const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const I = {
+  general: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2 5.5 5.5"/><circle cx="12" cy="12" r="6.6"/>',
+  appearance: '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>',
+  voice: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  assistant: '<path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/>',
+  passwords: '<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>',
+  import: '<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>',
+  updates: '<path d="M19.2 12.6A7.3 7.3 0 1 1 17 7.1"/><path d="M17.6 3.6v4.1h-4.1"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
+};
+const icon = (n) => `<svg class="i" viewBox="0 0 24 24">${I[n]}</svg>`;
+const PANES = [['general', 'General'], ['appearance', 'Appearance'], ['voice', 'Voice'], ['assistant', 'Assistant'], ['passwords', 'Passwords'], ['import', 'Import'], ['updates', 'Updates']];
+$('#bar').innerHTML = PANES.map(([id, name]) => `<button class="tabbtn" data-p="${id}">${icon(id)}${name}</button>`).join('');
+function show(id) {
+  $$('.tabbtn').forEach((b) => b.classList.toggle('on', b.dataset.p === id));
+  $$('.pane').forEach((p) => p.classList.toggle('on', p.id === id));
+  const name = PANES.find((p) => p[0] === id)[1];
+  $('#title').textContent = name;
+  send({ type: 'title', text: name });
+  // The window hugs each pane, like Safari's Settings.
+  requestAnimationFrame(() => send({ type: 'resize', height: Math.ceil(84 + $('#' + id).getBoundingClientRect().height + 50) }));
+}
+$$('.tabbtn').forEach((b) => b.addEventListener('click', () => show(b.dataset.p)));
+document.addEventListener('mousedown', (e) => { if (e.target.closest('.drag') && !e.target.closest('button')) send({ type: 'drag' }); });
+
+let C = {};
+const pref = (name, value) => { C[name] = value; send({ type: 'pref', name, value }); render(); };
+const ACCENTS = { multicolor: '', blue: '#0a7aff', purple: '#a550a7', pink: '#f74f9e', red: '#ff5257', orange: '#f7821b', yellow: '#ffc600', green: '#62ba46', graphite: '#8c8c8c' };
+$('#accent').innerHTML = Object.entries(ACCENTS).map(([k, c]) => `<button class="sw ${k === 'multicolor' ? 'multi' : ''}" data-v="${k}" title="${k[0].toUpperCase() + k.slice(1)}" style="${c ? 'background:' + c : ''}"></button>`).join('');
+$$('#layout .choice').forEach((b) => b.addEventListener('click', () => pref('layout', b.dataset.v)));
+$$('#theme .choice').forEach((b) => b.addEventListener('click', () => pref('theme', b.dataset.v)));
+$$('#accent .sw').forEach((b) => b.addEventListener('click', () => pref('accent', b.dataset.v)));
+$$('#micmode .mode').forEach((b) => b.addEventListener('click', () => pref('mic_mode', b.dataset.v)));
+$$('#panel button').forEach((b) => b.addEventListener('click', () => pref('panel', b.dataset.v === 'true')));
+['speak', 'auto_update'].forEach((k) => $('#' + k).addEventListener('click', () => pref(k, !C[k])));
+// Curated models (checked to support tool calling on OpenRouter); "Other…" takes any ID.
+const MODELS = [
+  ['deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash', 'Fastest. The default.'],
+  ['anthropic/claude-haiku-5.5', 'Claude Haiku 5.5', 'Fast and careful.'],
+  ['openai/gpt-5.6-luna-pro', 'GPT-5.6 Luna Pro', 'Fast, good at forms.'],
+  ['google/gemini-4-hydrogen', 'Gemini 4 Hydrogen', 'Balanced.'],
+  ['anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5', 'Smartest. Slower and pricier.'],
+];
+$('#modelpick').innerHTML = MODELS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('') + '<option value="">Other…</option>';
+let customModel = false;
+$('#modelpick').addEventListener('change', () => {
+  const v = $('#modelpick').value;
+  customModel = !v;
+  if (v) pref('model', v); else { render(); $('#model').focus(); }
+});
+$('#model').addEventListener('change', () => pref('model', $('#model').value));
+let changingKey = false;
+$('#keychange').addEventListener('click', () => { changingKey = true; render(); $('#key').focus(); });
+$('#notes').addEventListener('change', () => pref('instructions', $('#notes').value));
+$('#key').addEventListener('change', () => { if ($('#key').value.trim()) { send({ type: 'pref', name: 'key', value: $('#key').value.trim() }); $('#key').value = ''; changingKey = false; } });
+
+// Shortcut recorder: the next key combination with at least one modifier becomes the shortcut.
+const hk = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', shift: '⇧', ctrl: '⌃', control: '⌃', super: '⌘', cmd: '⌘' }[p.toLowerCase()] || p.replace(/^Key|^Digit/, ''))).join('');
+let recording = false;
+$('#rec').addEventListener('click', () => { recording = !recording; send({ type: 'recording', on: recording }); render(); });
+document.addEventListener('keydown', (e) => {
+  if (!recording) return;
+  e.preventDefault();
+  if (e.key === 'Escape') { recording = false; send({ type: 'recording', on: false }); return render(); }
+  if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+  const mods = [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'super'].filter(Boolean);
+  const fkey = /^F\d+$/.test(e.code);
+  if (!mods.length && !fkey) { $('#hkhelp').textContent = 'Use at least one modifier (⌃ ⌥ ⇧ ⌘), or an F key.'; return; }
+  recording = false;
+  send({ type: 'recording', on: false });
+  pref('hotkey', [...mods, e.code].join('+'));
+});
+
+$$('.check').forEach((c) => c.addEventListener('click', () => c.classList.toggle('on')));
+$('#impbtn').addEventListener('click', () => {
+  const what = $$('.check.on').map((c) => c.dataset.k);
+  if (!what.length) return;
+  $('#impbtn').disabled = true;
+  $('#impstatus').className = 'status';
+  $('#impstatus').textContent = what.some((w) => w === 'passwords' || w === 'cookies') ? 'Waiting for Keychain permission…' : 'Importing…';
+  send({ type: 'importChrome', profile: $('#profile').value, what });
+});
+$('#upcheck').addEventListener('click', () => { $('#upstatus').textContent = 'Checking…'; send({ type: 'checkUpdate' }); });
+$('#upinstall').addEventListener('click', () => send({ type: 'installUpdate' }));
+
+function render() {
+  $$('#layout .choice').forEach((b) => b.classList.toggle('on', b.dataset.v === C.layout));
+  $$('#theme .choice').forEach((b) => b.classList.toggle('on', b.dataset.v === C.theme));
+  $$('#accent .sw').forEach((b) => b.classList.toggle('on', b.dataset.v === C.accent));
+  $$('#micmode .mode').forEach((b) => b.classList.toggle('on', b.dataset.v === C.mic_mode));
+  $$('#panel button').forEach((b) => b.classList.toggle('on', b.dataset.v === String(!!C.panel)));
+  $('#speak').classList.toggle('on', !!C.speak);
+  $('#auto_update').classList.toggle('on', !!C.auto_update);
+  $('#rec').textContent = recording ? 'Type shortcut…' : hk(C.hotkey);
+  $('#rec').classList.toggle('recording', recording);
+  if (document.activeElement !== $('#model')) $('#model').value = C.model || '';
+  const known = MODELS.find((m) => m[0] === C.model);
+  $('#modelpick').value = known && !customModel ? C.model : '';
+  $('#customrow').style.display = known && !customModel ? 'none' : '';
+  $('#modelinfo').textContent = known && !customModel ? known[2] : 'Not on the list: enter its ID below.';
+  const editingKey = changingKey || !C.hasKey;
+  $('#key').style.display = editingKey ? '' : 'none';
+  $('#keysaved').style.display = $('#keychange').style.display = editingKey ? 'none' : '';
+  if (document.activeElement !== $('#notes')) $('#notes').value = C.instructions || '';
+  $('#keyinfo').textContent = C.hasKey ? 'Stored only on this Mac.' : 'Required. Get one at openrouter.ai/keys.';
+  document.documentElement.style.setProperty('--accent', ACCENTS[C.accent] || 'AccentColor');
+}
+let LOGINS = [];
+$('#loginsearch').addEventListener('input', () => renderLogins(LOGINS));
+function renderLogins(all) {
+  LOGINS = all;
+  const q = $('#loginsearch').value.trim().toLowerCase();
+  const list = all.filter((l) => !q || l.origin.toLowerCase().includes(q) || (l.username || '').toLowerCase().includes(q))
+    .sort((a, b) => a.origin.replace(/^https?:\/\/(www\.)?/, '').localeCompare(b.origin.replace(/^https?:\/\/(www\.)?/, '')));
+  $('#logincount').textContent = all.length ? `(${all.length})` : '';
+  $('#loginsearch').style.display = all.length ? '' : 'none';
+  if (!all.length) { $('#logins').innerHTML = `<div class="empty">No saved passwords yet.<br><br><button class="pb" onclick="show('import')">Import from Chrome…</button></div>`; return; }
+  if (!list.length) { $('#logins').innerHTML = '<div class="empty">No matches.</div>'; return; }
+  $('#logins').innerHTML = list.map((l, i) => {
+    const host = l.origin.replace(/^https?:\/\/(www\.)?/, '');
+    const hue = [...host].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
+    return `<div class="login"><span class="ic" style="background:hsl(${hue} 45% 52%)">${esc(host[0].toUpperCase())}</span><div class="w"><b>${esc(host)}</b><span>${esc(l.username || '(no username)')}</span></div><button title="Delete" data-i="${i}">${icon('trash')}</button></div>`;
+  }).join('');
+  $$('#logins button[data-i]').forEach((b) => b.addEventListener('click', () => { const l = list[Number(b.dataset.i)]; send({ type: 'removeLogin', origin: l.origin, username: l.username }); }));
+}
+window.ui = {
+  update(s) {
+    if (s.config) { C = s.config; render(); }
+    if (s.version) $('#version').textContent = 'Version ' + s.version;
+    if (s.icon) $('#appicon').src = s.icon;
+    if (s.profiles) $('#profile').innerHTML = s.profiles.length ? s.profiles.map((p) => `<option value="${esc(p.dir)}">${esc(p.name)}</option>`).join('') : '<option value="">Chrome not found</option>';
+    if (s.logins) renderLogins(s.logins);
+    if (s.import) { $('#impbtn').disabled = false; $('#impstatus').className = 'status ' + (s.import.ok ? 'ok' : 'err'); $('#impstatus').textContent = s.import.text; }
+    if (s.hotkeyError !== undefined) { $('#hkhelp').textContent = s.hotkeyError || 'Works in any app. Click, then press the keys.'; $('#hkhelp').style.color = s.hotkeyError ? 'var(--red)' : ''; }
+    if (s.update) {
+      $('#upstatus').textContent = s.update.text;
+      $('#upstatus').className = 'status ' + (s.update.state === 'error' ? 'err' : s.update.state === 'ready' ? 'ok' : '');
+      $('#upinstall').style.display = s.update.state === 'ready' ? '' : 'none';
+    }
+    if (s.pane) show(s.pane);
+  },
+};
+show('general');
+send({ type: 'ready' });
+</script>
+</body>
+</html>
