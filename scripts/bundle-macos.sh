@@ -22,6 +22,7 @@ lipo -create -output "$APP/Contents/MacOS/voice-browser" \
   target/x86_64-apple-darwin/release/voice-browser
 sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
+# packaging/AppIcon.png is rendered from packaging/icon.svg by scripts/render-icon.sh.
 ICONSET=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
