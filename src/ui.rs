@@ -594,8 +594,8 @@ impl Ui {
     fn stream_should_run(&self) -> bool {
         match self.prefs.mic_mode.as_str() {
             "push" => self.holding,
-            "toggle" => self.shared.listening.load(Ordering::Relaxed),
-            _ => true,
+            // Toggle and always: paused means the mic is off, and so is macOS's indicator.
+            _ => self.shared.listening.load(Ordering::Relaxed),
         }
     }
 
@@ -611,16 +611,33 @@ impl Ui {
     pub fn set_mode(&mut self) {
         self.holding = false;
         self.shared.mic.holding.store(false, Ordering::Relaxed);
-        self.shared.listening.store(self.prefs.mic_mode != "toggle" || self.simulating, Ordering::Relaxed);
+        let listening = match self.prefs.mic_mode.as_str() {
+            "toggle" => self.simulating,
+            "always" => self.simulating || !self.prefs.mic_paused,
+            _ => true,
+        };
+        self.shared.listening.store(listening, Ordering::Relaxed);
         self.sync_stream();
     }
 
     fn toggle_listening(&mut self) {
         let on = !self.shared.listening.load(Ordering::Relaxed);
+        self.set_listening(on);
+    }
+
+    /// Pauses or resumes listening (the mic button, the shortcut, the menu, "stop/start listening").
+    /// Paused, the mic is off. In "always" mode the choice is saved, so a relaunch stays muted.
+    pub fn set_listening(&mut self, on: bool) {
         self.shared.listening.store(on, Ordering::Relaxed);
         if !on {
             self.shared.cancel.store(true, Ordering::Relaxed);
             web::release_all();
+        }
+        if self.prefs.mic_mode == "always" && self.prefs.mic_paused == on && !self.simulating {
+            let mut c = self.shared.config.lock().unwrap();
+            c.mic_paused = !on;
+            let _ = c.save();
+            self.prefs = c.clone();
         }
         self.sync_stream();
     }
@@ -2138,6 +2155,30 @@ mod tests {
         r.update(|ui, tx| ui.set_status("Which one?".into(), Kind::Ask, tx));
         r.frame(60.0);
         assert!(matches!(r.state.hud, Hud::Answer { kind: Kind::Ask, .. }), "a question waits for the answer");
+    }
+
+    #[test]
+    fn muting_turns_the_mic_off_and_a_relaunch_stays_muted() {
+        let mut ui = Ui::headless();
+        ui.simulating = false;
+        ui.prefs.mic_mode = "always".into();
+        ui.set_mode();
+        assert!(ui.stream_should_run(), "always listening opens the mic");
+        ui.set_listening(false);
+        assert!(!ui.stream_should_run(), "muted, the mic is off, so macOS's indicator goes out");
+        assert_eq!(ui.mic_look(), MicLook::Off);
+        assert!(ui.shared.config.lock().unwrap().mic_paused, "the choice is saved");
+
+        // A relaunch starts from the saved settings.
+        let mut again = Ui::headless();
+        again.simulating = false;
+        *again.shared.config.lock().unwrap() = ui.shared.config.lock().unwrap().clone();
+        again.prefs = again.shared.config.lock().unwrap().clone();
+        again.set_mode();
+        assert!(!again.shared.listening.load(Ordering::Relaxed) && !again.stream_should_run(), "still muted");
+        again.set_listening(true);
+        assert!(again.stream_should_run());
+        assert!(!again.shared.config.lock().unwrap().mic_paused);
     }
 
     #[test]

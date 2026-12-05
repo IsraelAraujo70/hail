@@ -43,7 +43,7 @@ There are two ways to follow along (Settings → Assistant):
 | "open YouTube in a new tab" / "switch to tab two" / "close this tab" | tabs |
 | "sign me in" | fills the password saved for this site, then signs in |
 | "stop" / "cancel" | stops what it's doing |
-| "stop listening" / "start listening" | pauses and resumes (the mic button does the same) |
+| "stop listening" | turns the mic off; the mic button or the shortcut turns it back on, and a muted mic stays muted after a relaunch |
 
 It ignores background talk that it can tell isn't meant for it.
 
