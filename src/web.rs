@@ -25,6 +25,9 @@ struct Web {
     radius: f64,
     /// The microphone stream lives here too: cpal streams must stay on the thread that made them.
     stream: Option<cpal::Stream>,
+    /// Each page's camera and microphone prompt and capture observer (media.rs).
+    #[cfg(target_os = "macos")]
+    media: Vec<(u64, crate::media::Hooks)>,
 }
 
 thread_local! {
@@ -65,7 +68,7 @@ pub fn run_stream(on: bool) {
 /// back to the UI through `shared.app`.
 pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
     let app = shared.app.get().cloned().ok_or("the app isn't running")?;
-    let (a1, a2, a3) = (app.clone(), app.clone(), app);
+    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
     let (s1, s2) = (shared.clone(), shared.clone());
     let (window, rect, radius) = WEB.with(|w| {
         let w = w.borrow();
@@ -108,6 +111,18 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
     let view = window.with_raw_handle(|h| builder.build_as_child(&Raw(h)))?.map_err(|e| e.to_string())?;
     round_corners(&view, radius);
     paint_while_covered(&view);
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        let a4 = app.clone();
+        let on_capture = move |c: crate::media::Capture| app.update(move |ui, tx| ui.page_capture(id, c, tx));
+        let hooks = crate::media::attach(&view.webview(), crate::media::prompt, on_capture, move || a4.update(|ui, _| ui.settings.sites = crate::media::sites()));
+        // Without its hooks a page would get every device silently (wry's default), so no page.
+        let hooks = hooks.ok_or("couldn't set up camera and microphone permissions")?;
+        WEB.with(|w| w.borrow_mut().media.push((id, hooks)));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
     WEB.with(|w| w.borrow_mut().views.push((id, view)));
     Ok(())
 }
@@ -116,10 +131,30 @@ pub fn remove(id: u64) {
     // Dropping the webview takes it out of the window.
     let view = WEB.with(|w| {
         let mut w = w.borrow_mut();
+        #[cfg(target_os = "macos")]
+        w.media.retain(|(v, _)| *v != id);
         let i = w.views.iter().position(|(v, _)| *v == id)?;
         Some(w.views.remove(i))
     });
     drop(view);
+}
+
+/// Ends the camera and microphone capture of every page on `page` (an origin, as media.rs keys
+/// sites): Settings → Websites took the permission back.
+pub fn stop_capture(page: &str) {
+    #[cfg(target_os = "macos")]
+    WEB.with(|w| {
+        let Ok(w) = w.try_borrow() else { return };
+        for (_, view) in &w.views {
+            let origin = view.url().ok().and_then(|u| url::Url::parse(&u).ok()).map(|u| u.origin().ascii_serialization());
+            if origin.as_deref() == Some(page) {
+                use wry::WebViewExtMacOS;
+                crate::media::stop(&view.webview());
+            }
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = page;
 }
 
 /// Shows tab `id`'s page over the hole and hides the others.

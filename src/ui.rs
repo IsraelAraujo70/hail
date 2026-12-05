@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
 use crate::mascot::{self, Mood};
+use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
 use crate::{START, Shared, agent, library, updater, vault, web};
@@ -100,6 +101,8 @@ pub struct Tab {
     /// The page has a login form.
     pub login: bool,
     pub zoom: f64,
+    /// The camera and microphone the page holds right now.
+    pub capture: Capture,
 }
 
 /// The voice HUD over the address field (status line mode).
@@ -174,6 +177,9 @@ pub struct Ui {
     pub heard: String,
     pub hud: Hud,
     hotkey: Option<rune::ShortcutId>,
+    /// A page holds the microphone, and listening paused for it (to resume when it lets go).
+    page_mic: bool,
+    paused_for_page: bool,
     // Assistant.
     pub log: Vec<Entry>,
     next_entry: u64,
@@ -223,6 +229,8 @@ impl Ui {
             heard: String::new(),
             hud: Hud::Hidden,
             hotkey: None,
+            page_mic: false,
+            paused_for_page: false,
             log: Vec::new(),
             next_entry: 1,
             busy: false,
@@ -310,7 +318,12 @@ impl Ui {
             self.load(START);
             return;
         }
-        web::remove(self.tabs.remove(index).id);
+        let closed = self.tabs.remove(index);
+        web::remove(closed.id);
+        if closed.capture.microphone {
+            // Its webview is gone without saying so; resume listening if it was the last holder.
+            self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
+        }
         let next = if index < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
         self.select(next.min(self.tabs.len() - 1));
     }
@@ -620,6 +633,8 @@ impl Ui {
     }
 
     fn toggle_listening(&mut self) {
+        // Your choice now wins over resuming when a page lets go of the microphone.
+        self.paused_for_page = false;
         let on = !self.shared.listening.load(Ordering::Relaxed);
         self.set_listening(on);
     }
@@ -681,6 +696,46 @@ impl Ui {
             _ if pressed => self.toggle_listening(),
             _ => {}
         }
+    }
+
+    // ── Pages using the camera or microphone ──────────────
+
+    /// A page started or stopped holding the camera or microphone (media.rs watches WebKit).
+    pub fn page_capture(&mut self, id: u64, capture: Capture, tx: &mut Tx) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        tab.capture = capture;
+        self.sync_page_mic(tx);
+    }
+
+    /// While any page holds the microphone, hands-free listening pauses so a meeting isn't taken
+    /// for commands (and Hail doesn't hear the call through the speakers); it resumes when the last
+    /// one lets go, unless you turned listening on or off yourself meanwhile. Push-to-talk only
+    /// listens while you hold the key, a choice made then, so it stays as it is.
+    fn sync_page_mic(&mut self, tx: &mut Tx) {
+        let holder = self.tabs.iter().find(|t| t.capture.microphone).map(|t| host_of(&t.url));
+        if holder.is_some() == self.page_mic {
+            return;
+        }
+        self.page_mic = holder.is_some();
+        let listening = self.shared.listening.load(Ordering::Relaxed);
+        if let Some(site) = holder {
+            if listening && self.prefs.mic_mode != "push" {
+                self.paused_for_page = true;
+                self.shared.listening.store(false, Ordering::Relaxed);
+                self.sync_stream();
+                self.set_status(format!("Paused listening while {site} uses the microphone."), Kind::Done, tx);
+            }
+        } else if std::mem::take(&mut self.paused_for_page) && !listening {
+            self.shared.listening.store(true, Ordering::Relaxed);
+            self.sync_stream();
+            self.set_status("Listening again: no page is using the microphone.".into(), Kind::Done, tx);
+        }
+    }
+
+    /// The tab whose capture the address bar shows: the active one's, else another tab's.
+    fn capturing_tab(&self) -> Option<(usize, &Tab)> {
+        let active = self.active_tab().filter(|t| t.capture.any()).map(|t| (self.active, t));
+        active.or_else(|| self.tabs.iter().enumerate().find(|(_, t)| t.capture.any()))
     }
 
     /// (Re)registers the global shortcut from Settings; push-to-talk needs its release too.
@@ -1490,6 +1545,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
             &icons::GLOBE
         };
         let shown = if start { "Search, enter a website, or ask".to_owned() } else { host_of(&tab.url) };
+        let capturing = ui.capturing_tab().map(|(i, c)| (i, host_of(&c.url), c.capture));
         field = field.child(
             row()
                 .key("addr-idle")
@@ -1498,7 +1554,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .h_full()
                 .center()
                 .gap(6.0)
-                .px(70.0)
+                .px(if capturing.is_some() { 100.0 } else { 70.0 })
                 .role("button")
                 .label("Address")
                 .on_press_tx(|ui: &mut Ui, tx| ui.focus_address(tx))
@@ -1506,6 +1562,25 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
         );
         let mut trail = row().key("trail").pin(None, Some(3.0), Some(3.0), None);
+        if let Some((index, site, capture)) = capturing {
+            // Pages never hold a device unseen: this shows while any tab does. Click: that tab, or
+            // for this tab, Settings → Websites to take the permission back.
+            let elsewhere = index != ui.active;
+            let tip = format!("{site} is using your {}{}", capture.what(), if elsewhere { " (in another tab)" } else { "" });
+            let (icon, color): (&'static Icon, Color) = if capture.camera { (&icons::CAMERA_FILL, t.green) } else { (&icons::MIC_FILL, t.orange) };
+            trail = trail.child(
+                el().key("capture")
+                    .role("button")
+                    .label(&tip)
+                    .help(&tip)
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press_tx(move |ui: &mut Ui, tx| if elsewhere { ui.select(index) } else { ui.open_settings(Some(Pane::Websites), tx) })
+                    .child(glyph(icon, 15.0, color)),
+            );
+        }
         if ui.can_fill(&tab) {
             trail = trail.child(
                 el().key("keybtn")
@@ -2238,6 +2313,91 @@ mod tests {
         r.update(|ui, tx| ui.set_status("Which one?".into(), Kind::Ask, tx));
         r.frame(60.0);
         assert!(matches!(r.state.hud, Hud::Answer { kind: Kind::Ask, .. }), "a question waits for the answer");
+    }
+
+    fn meeting(mic: bool) -> Capture {
+        Capture { camera: true, microphone: mic }
+    }
+
+    #[test]
+    fn a_page_on_the_mic_pauses_listening_until_it_lets_go() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "always".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed), "a meeting isn't taken for commands");
+        assert_eq!(r.state.mic_look(), MicLook::Off);
+        assert!(matches!(&r.state.hud, Hud::Answer { text, .. } if text == "Paused listening while news.ycombinator.com uses the microphone."));
+        r.update(|ui, tx| ui.page_capture(2, meeting(false), tx));
+        assert!(r.state.shared.listening.load(Ordering::Relaxed), "the camera alone doesn't keep listening paused");
+        assert!(matches!(&r.state.hud, Hud::Answer { text, .. } if text.starts_with("Listening again")));
+    }
+
+    #[test]
+    fn listening_resumes_only_when_the_last_page_lets_go() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "always".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(1, meeting(true), tx));
+        r.update(|ui, tx| ui.page_capture(3, meeting(true), tx));
+        r.update(|ui, tx| ui.page_capture(1, Capture::default(), tx));
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed), "another tab still holds the mic");
+        r.update(|ui, tx| ui.page_capture(3, Capture::default(), tx));
+        assert!(r.state.shared.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn your_own_choice_during_a_call_wins() {
+        // Turned back on during the call: the call ending changes nothing, and new events don't
+        // pause it again.
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "always".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        r.update(|ui, _| ui.toggle_listening());
+        assert!(r.state.shared.listening.load(Ordering::Relaxed));
+        r.update(|ui, tx| ui.page_capture(2, Capture { camera: false, microphone: true }, tx));
+        assert!(r.state.shared.listening.load(Ordering::Relaxed), "the page muting its camera doesn't pause it again");
+        r.update(|ui, _| ui.toggle_listening());
+        r.update(|ui, tx| ui.page_capture(2, Capture::default(), tx));
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed), "turned off by you, it stays off");
+
+        // Not listening when the call started (toggle mode, idle): nothing to resume after.
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "toggle".into();
+        ui.shared.listening.store(false, Ordering::Relaxed);
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        r.update(|ui, tx| ui.page_capture(2, Capture::default(), tx));
+        assert!(!r.state.shared.listening.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn push_to_talk_is_left_alone_by_a_call() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "push".into();
+        demo_tabs(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.page_capture(2, meeting(true), tx));
+        assert!(r.state.shared.listening.load(Ordering::Relaxed), "holding the key is a choice made then");
+        assert_eq!(r.state.hud, Hud::Hidden);
+    }
+
+    #[test]
+    fn the_address_bar_shows_a_page_using_the_camera_or_mic() {
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        assert!(rt(Ui { tabs: ui.tabs.clone(), active: ui.active, ..Ui::headless() }).find("capture").is_none(), "nothing held, nothing shown");
+        let active = ui.active_id();
+        let other = ui.tabs.iter().find(|t| t.id != active).unwrap().id;
+        ui.tabs.iter_mut().find(|t| t.id == other).unwrap().capture = meeting(true);
+        let r = rt(ui);
+        let shown = r.find("capture").expect("a background tab's call shows too");
+        assert!(r.elements().iter().any(|e| e.key.as_deref() == Some("capture") && e.label.as_deref().is_some_and(|l| l.ends_with("is using your camera and microphone (in another tab)"))), "{shown:?}");
     }
 
     #[test]
