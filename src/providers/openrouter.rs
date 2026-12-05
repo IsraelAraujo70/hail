@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::{Chat, ChatProvider, Model, Provider, Setting, Speech, SpeechProvider};
 use crate::config::Config;
+use crate::i18n::{tkey, tr};
 
 const BASE: &str = "https://openrouter.ai/api/v1";
 const STT_MODEL: &str = "moondream/parakeet-ultra";
@@ -19,33 +20,33 @@ pub const PROVIDER: Provider = Provider {
     name: "OpenRouter",
     settings: &[Setting {
         name: "key",
-        label: "OpenRouter key",
+        label: tkey("providers.openrouter.key_label"),
         placeholder: "sk-or-…",
-        help: "Required. Get one at openrouter.ai/keys.",
+        help: tkey("providers.openrouter.key_help"),
         env: Some("OPENROUTER_API_KEY"),
     }],
     chat: Some(Chat {
         default_model: DEFAULT_MODEL,
         // Checked to support tool calling on OpenRouter.
         models: &[
-            Model { id: DEFAULT_MODEL, name: "DeepSeek V4.1 Flash", note: "Fastest. The default." },
-            Model { id: "anthropic/claude-haiku-5.5", name: "Claude Haiku 5.5", note: "Fast and careful." },
-            Model { id: "openai/gpt-5.6-luna-pro", name: "GPT-5.6 Luna Pro", note: "Fast, good at forms." },
-            Model { id: "google/gemini-4-hydrogen", name: "Gemini 4 Hydrogen", note: "Balanced." },
-            Model { id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet 5.5", note: "Smartest. Slower and pricier." },
+            Model { id: DEFAULT_MODEL, name: "DeepSeek V4.1 Flash", note: tkey("providers.note.fastest_default") },
+            Model { id: "anthropic/claude-haiku-5.5", name: "Claude Haiku 5.5", note: tkey("providers.note.fast_careful") },
+            Model { id: "openai/gpt-5.6-luna-pro", name: "GPT-5.6 Luna Pro", note: tkey("providers.note.fast_forms") },
+            Model { id: "google/gemini-4-hydrogen", name: "Gemini 4 Hydrogen", note: tkey("providers.note.balanced") },
+            Model { id: "anthropic/claude-sonnet-5.5", name: "Claude Sonnet 5.5", note: tkey("providers.note.smartest") },
         ],
         build: |config| Ok(Box::new(OpenRouterChat(client(config)?))),
     }),
     speech: Some(Speech {
         default_model: STT_MODEL,
-        models: &[Model { id: STT_MODEL, name: "Parakeet Ultra", note: "Fast. The default." }],
+        models: &[Model { id: STT_MODEL, name: "Parakeet Ultra", note: tkey("providers.note.fast_default") }],
         build: |config| Ok(Box::new(OpenRouterSpeech { http: client(config)?, model: config.voice_model.clone() })),
     }),
 };
 
 fn client(config: &Config) -> Result<OpenAiCompat, String> {
     match config.setting(PROVIDER.id, "key") {
-        "" => Err("Add your OpenRouter key in Settings.".into()),
+        "" => Err(tr("provider.add_key").into()),
         key => Ok(OpenAiCompat::new(BASE, key, PROVIDER.name)),
     }
 }

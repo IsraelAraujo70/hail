@@ -18,6 +18,8 @@ use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use cookie::{Cookie, SameSite};
 use serde::{Deserialize, Serialize};
+
+use crate::i18n::tr;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -110,7 +112,7 @@ impl CookieRecord {
 
 fn chrome_dir() -> Result<PathBuf, String> {
     let dir = dirs::data_dir().ok_or("no application support folder")?.join("Google").join("Chrome");
-    if dir.is_dir() { Ok(dir) } else { Err("Chrome isn't installed here (no Google/Chrome folder)".into()) }
+    if dir.is_dir() { Ok(dir) } else { Err(tr("import.err_no_chrome").into()) }
 }
 
 fn profile_dir(p: &Profile) -> Result<PathBuf, String> {
@@ -298,7 +300,7 @@ pub fn safe_storage_key() -> Result<[u8; 16], String> {
         .output()
         .map_err(|e| format!("can't run security: {e}"))?;
     if !out.status.success() {
-        return Err("couldn't read \"Chrome Safe Storage\" from the Keychain (denied or not there)".into());
+        return Err(tr("import.err_keychain").into());
     }
     let pw = String::from_utf8(out.stdout).map_err(|_| "Keychain password isn't text")?;
     Ok(derive_key(pw.trim_end_matches('\n')))

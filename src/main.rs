@@ -789,6 +789,49 @@ mod tests {
     }
 
     #[test]
+    fn the_listening_commands_work_in_both_languages_whatever_the_window_speaks() {
+        for (said, local) in [("Stop listening", "pause"), ("Parar de ouvir.", "pause"), ("Voltar a ouvir", "resume"), ("Start listening!", "resume"), ("Cancelar", "cancel"), ("never mind", "cancel")] {
+            let got = match super::local_command(said) {
+                Some(super::Local::Pause) => "pause",
+                Some(super::Local::Resume) => "resume",
+                Some(super::Local::Cancel) => "cancel",
+                None => "none",
+            };
+            assert_eq!(got, local, "{said}");
+        }
+        assert!(super::local_command("abrir o YouTube").is_none());
+    }
+
+    #[test]
+    fn rune_names_its_own_labels_and_our_menus_in_the_interface_language() {
+        use rune::Label;
+        crate::i18n::apply("pt");
+        assert_eq!(super::rune_label(Label::Menu("File")).as_deref(), Some("Arquivo"));
+        assert_eq!(super::rune_label(Label::Menu("Window")).as_deref(), Some("Janela"));
+        assert_eq!(super::rune_label(Label::Paste).as_deref(), Some("Colar"));
+        assert_eq!(super::rune_label(Label::Quit("Hail")).as_deref(), Some("Encerrar Hail"));
+        assert_eq!(super::rune_label(Label::Menu("Something else")), None, "a menu we don't know keeps its own name");
+        crate::i18n::apply("en");
+        assert_eq!(super::rune_label(Label::Menu("File")).as_deref(), Some("File"));
+        assert_eq!(super::rune_label(Label::Quit("Hail")).as_deref(), Some("Quit Hail"));
+    }
+
+    #[test]
+    fn the_start_page_is_built_in_the_interface_language() {
+        let page = |lang: &str| {
+            crate::i18n::apply(lang);
+            let ui = crate::ui::Ui::headless();
+            String::from_utf8(super::start_page(&ui.shared).into_body().into_owned()).unwrap()
+        };
+        let en = page("en");
+        assert!(en.contains("<html lang=\"en\">") && en.contains("<title>Start Page</title>") && en.contains("Where to?") && en.contains("Open YouTube"), "{en}");
+        let pt = page("pt");
+        assert!(pt.contains("<html lang=\"pt-BR\">") && pt.contains("<title>Página Inicial</title>") && pt.contains("Para onde?") && pt.contains("Abrir o YouTube"), "{pt}");
+        assert!(!pt.contains("__") && !pt.contains("Where to?"), "everything the page says came from the catalog");
+        crate::i18n::apply("en");
+    }
+
+    #[test]
     fn saved_shortcuts_parse_as_global_shortcuts() {
         for spec in ["alt+Space", "ctrl+shift+KeyK", "super+alt+Digit1", "F5"] {
             assert!(spec.parse::<rune::Shortcut>().is_ok(), "{spec}");

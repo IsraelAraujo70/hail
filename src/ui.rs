@@ -20,6 +20,7 @@ use rune::{
 use serde_json::{Value, json};
 
 use crate::config::Config;
+use crate::i18n::{tr, tr_with};
 use crate::mascot::{self, Mood};
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
@@ -277,7 +278,7 @@ impl Ui {
         let id = self.next_id;
         self.next_id += 1;
         if let Err(e) = web::create(id, &url, &self.shared) {
-            self.set_status(format!("Couldn't open a tab: {e}"), Kind::Error, tx);
+            self.set_status(tr_with("status.tab_failed", &[("error", &e)]), Kind::Error, tx);
             return;
         }
         self.tabs.push(Tab { id, url, loading: true, zoom: 1.0, ..Tab::default() });
@@ -675,13 +676,13 @@ impl Ui {
         }
         let spec = self.prefs.hotkey.clone();
         let err = match spec.parse::<rune::Shortcut>() {
-            Err(e) => Some(format!("“{spec}” isn't a shortcut: {e}")),
+            Err(e) => Some(tr_with("hotkey.invalid", &[("shortcut", &spec), ("error", &e)])),
             Ok(sc) => match app.register_hold_shortcut(sc, |ui: &mut Ui, ev: rune::GlobalShortcutEvent, _: &mut Tx| ui.hotkey(ev.phase == rune::ShortcutPhase::Pressed)) {
                 Ok(id) => {
                     self.hotkey = Some(id);
                     None
                 }
-                Err(e) => Some(format!("That shortcut is taken by another app ({e}). Pick another.")),
+                Err(e) => Some(tr_with("hotkey.taken", &[("error", &e)])),
             },
         };
         if let Some(e) = &err {
@@ -787,7 +788,7 @@ impl Ui {
     fn cancel(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
         web::release_all();
-        self.add_log(Role::Note, "Stopped.".into(), false);
+        self.add_log(Role::Note, tr("note.stopped").into(), false);
         self.hide_hud();
     }
 
@@ -829,7 +830,7 @@ impl Ui {
             r
         };
         if let Err(e) = saved {
-            self.set_status(format!("Couldn't save settings: {e}"), Kind::Error, tx);
+            self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
         }
         match name {
             "theme" => {
@@ -854,7 +855,7 @@ impl Ui {
             "hotkey" => {
                 self.register_hotkey();
             }
-            "provider_setting" => self.set_status("Saved. Just talk.".into(), Kind::Done, tx),
+            "provider_setting" => self.set_status(tr("status.saved").into(), Kind::Done, tx),
             _ => {}
         }
     }
@@ -881,7 +882,7 @@ impl Ui {
             added
         };
         self.refresh_favorites();
-        self.set_status(if added { "Added to Favorites." } else { "Removed from Favorites." }.into(), Kind::Done, tx);
+        self.set_status(if added { tr("status.fav_added") } else { tr("status.fav_removed") }.into(), Kind::Done, tx);
     }
 
     pub fn refresh_favorites(&mut self) {
@@ -928,7 +929,7 @@ impl Ui {
     pub fn check_updates(&mut self, manual: bool) {
         if manual {
             self.update_state = UpdateState::Working;
-            self.update_text = "Checking…".into();
+            self.update_text = tr("update.checking").into();
         }
         let shared = self.shared.clone();
         std::thread::spawn(move || {
@@ -945,13 +946,13 @@ impl Ui {
     fn update_checked(&mut self, result: Result<Option<updater::Release>, String>, manual: bool) {
         let (state, text) = match result {
             Ok(Some(r)) => {
-                let text = format!("Version {} is ready to install.", r.tag_name.trim_start_matches('v'));
+                let text = tr_with("update.ready", &[("version", &r.tag_name.trim_start_matches('v'))]);
                 self.update = Some(r);
                 (UpdateState::Ready, text)
             }
-            Ok(None) => (UpdateState::Current, format!("Hail {} is up to date.", crate::VERSION)),
+            Ok(None) => (UpdateState::Current, tr_with("update.current", &[("version", &crate::VERSION)])),
             // Background checks fail quietly (offline, no token); a click shows why.
-            Err(e) if manual => (UpdateState::Error, format!("Couldn't check for updates: {e}")),
+            Err(e) if manual => (UpdateState::Error, tr_with("update.check_failed", &[("error", &e)])),
             Err(_) => return,
         };
         self.update_state = state;
@@ -961,8 +962,8 @@ impl Ui {
     pub fn install_update(&mut self, tx: &mut Tx) {
         let Some(release) = self.update.clone() else { return };
         self.update_state = UpdateState::Working;
-        self.update_text = "Downloading and checking the update…".into();
-        self.set_status("Downloading the update…".into(), Kind::Busy, tx);
+        self.update_text = tr("update.installing").into();
+        self.set_status(tr("status.downloading_update").into(), Kind::Busy, tx);
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let result = (|| {
@@ -974,7 +975,7 @@ impl Ui {
                 // The helper swaps the app once this process is gone, then reopens it.
                 Ok(()) => shared.ui(|ui, tx| ui.quit(tx)),
                 Err(e) => shared.ui(move |ui, tx| {
-                    let text = format!("Couldn't install the update: {e}");
+                    let text = tr_with("update.install_failed", &[("error", &e)]);
                     ui.update_state = UpdateState::Error;
                     ui.update_text = text.clone();
                     ui.set_status(text, Kind::Error, tx);
@@ -1107,10 +1108,10 @@ fn tab_title(t: &Tab) -> String {
     if !t.title.is_empty() {
         t.title.clone()
     } else if is_start(&t.url) {
-        "Start Page".into()
+        tr("menu.start_page").into()
     } else {
         let h = host_of(&t.url);
-        if h.is_empty() { "New Tab".into() } else { h }
+        if h.is_empty() { tr("menu.new_tab").into() } else { h }
     }
 }
 
@@ -1274,7 +1275,7 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
         .pr(if panel { 8.0 } else { 10.0 })
         .window_drag();
     if !sidebar_shown {
-        let help = if side { "Expand sidebar" } else { "Show sidebar" };
+        let help = if side { tr("toolbar.expand_sidebar") } else { tr("toolbar.show_sidebar") };
         bar = bar.child(capsule(t, "sbtoggle").child(tool_button(t, "sidebar", &icons::SIDEBAR, help, |ui, tx| {
             let v = !ui.prefs.sidebar;
             ui.set_pref("sidebar", json!(v), tx);
@@ -1283,9 +1284,9 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
     bar = bar
         .child(
             capsule(t, "nav")
-                .child(tool_button(t, "back", &icons::BACK, "Back", |ui, _| ui.back()))
+                .child(tool_button(t, "back", &icons::BACK, tr("menu.back"), |ui, _| ui.back()))
                 .child(divider(t))
-                .child(tool_button(t, "forward", &icons::FORWARD, "Forward", |ui, _| ui.forward())),
+                .child(tool_button(t, "forward", &icons::FORWARD, tr("menu.forward"), |ui, _| ui.forward())),
         )
         .child(spacer().min_w(8.0))
         .child(address(ui, t))
@@ -1294,7 +1295,7 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
         bar = bar.child(
             el().key("update")
                 .role("button")
-                .label("Restart to Update")
+                .label(tr("update.restart"))
                 .h(28.0)
                 .px(12.0)
                 .radius(14.0)
@@ -1302,24 +1303,24 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
                 .fill(t.accent)
                 .hover_brightness(1.08)
                 .on_press_tx(|ui: &mut Ui, tx| ui.install_update(tx))
-                .child(text("Restart to Update").font(font(12.0, 600.0)).color(t.on_accent)),
+                .child(text(tr("update.restart")).font(font(12.0, 600.0)).color(t.on_accent)),
         );
     }
     bar.child(capsule(t, "actions").child(mic_button(ui, t, "mic", 30.0)).child(divider(t)).child(assist_button(ui, t)))
-        .child(capsule(t, "ntgroup").child(tool_button(t, "newtab", &icons::PLUS, "New Tab (⌘T)", |ui, tx| ui.open_tab(None, true, tx))))
+        .child(capsule(t, "ntgroup").child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx))))
 }
 
 fn mic_help(ui: &Ui) -> String {
     let key = crate::hotkey_label(&ui.prefs.hotkey);
     match ui.mic_look() {
-        MicLook::Error => format!("Microphone unavailable: {}", ui.mic_error.clone().unwrap_or_default()),
-        MicLook::Speaking => "Hearing you".into(),
-        MicLook::Live if ui.prefs.mic_mode == "push" => format!("Hold {key} to talk"),
-        MicLook::Live => "Listening — click to pause".into(),
+        MicLook::Error => tr_with("mic.unavailable", &[("error", &ui.mic_error.clone().unwrap_or_default())]),
+        MicLook::Speaking => tr("mic.hearing").into(),
+        MicLook::Live if ui.prefs.mic_mode == "push" => tr_with("mic.hold", &[("key", &key)]),
+        MicLook::Live => tr("mic.listening").into(),
         _ => match ui.prefs.mic_mode.as_str() {
-            "push" => format!("Hold {key} to talk"),
-            "toggle" => format!("Press {key} to start listening"),
-            _ => "Paused — click to listen".into(),
+            "push" => tr_with("mic.hold", &[("key", &key)]),
+            "toggle" => tr_with("mic.press", &[("key", &key)]),
+            _ => tr("mic.paused").into(),
         },
     }
 }
@@ -1338,7 +1339,7 @@ fn mic_button(ui: &Ui, t: &Theme, key: &str, d: f32) -> El {
     let mut b = el()
         .key(key)
         .role("button")
-        .label("Microphone")
+        .label(tr("mic.label"))
         .help(mic_help(ui))
         .size(d, d)
         .radius(d / 2.0)
@@ -1367,8 +1368,8 @@ fn assist_button(ui: &Ui, t: &Theme) -> El {
     let on = ui.prefs.panel;
     el().key("assist")
         .role("button")
-        .label("Assistant")
-        .help("Assistant (⇧⌘A)")
+        .label(tr("assistant.label"))
+        .help(tr("assistant.help"))
         .checked(on)
         .size(30.0, 30.0)
         .radius(15.0)
@@ -1417,12 +1418,12 @@ fn address(ui: &Ui, t: &Theme) -> El {
             .child(
                 text_input(&ui.addr, font(13.5, 400.0))
                     .key("url")
-                    .label("Address")
+                    .label(tr("address.label"))
                     .single_line()
                     .grow(1.0)
                     .pr(14.0)
                     .color(t.text)
-                    .placeholder("Search, enter a website, or ask", t.text2)
+                    .placeholder(tr("address.placeholder"), t.text2)
                     .on_edit(|ui: &mut Ui| &mut ui.addr)
                     .on_input_change(|ui: &mut Ui, _| ui.address_changed())
                     .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| ui.address_key(ev, tx))
@@ -1442,7 +1443,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
         } else {
             &icons::GLOBE
         };
-        let shown = if start { "Search, enter a website, or ask".to_owned() } else { host_of(&tab.url) };
+        let shown = if start { tr("address.placeholder").to_owned() } else { host_of(&tab.url) };
         field = field.child(
             row()
                 .key("addr-idle")
@@ -1453,7 +1454,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .gap(6.0)
                 .px(70.0)
                 .role("button")
-                .label("Address")
+                .label(tr("address.label"))
                 .on_press_tx(|ui: &mut Ui, tx| ui.focus_address(tx))
                 .child(glyph(lead, if start { 14.0 } else { 12.0 }, t.text2))
                 .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
@@ -1463,8 +1464,8 @@ fn address(ui: &Ui, t: &Theme) -> El {
             trail = trail.child(
                 el().key("keybtn")
                     .role("button")
-                    .label("Fill saved password")
-                    .help("Fill saved password")
+                    .label(tr("address.fill_password"))
+                    .help(tr("address.fill_password"))
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .center()
@@ -1477,8 +1478,8 @@ fn address(ui: &Ui, t: &Theme) -> El {
             trail = trail.child(
                 el().key("reload")
                     .role("button")
-                    .label("Reload")
-                    .help("Reload (⌘R)")
+                    .label(tr("address.reload"))
+                    .help(tr("address.reload_help"))
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .center()
@@ -1509,8 +1510,8 @@ fn hud(ui: &Ui, t: &Theme) -> El {
     let close = el()
         .key("hud-x")
         .role("button")
-        .label("Stop (Esc)")
-        .help("Stop (Esc)")
+        .label(tr("hud.stop"))
+        .help(tr("hud.stop"))
         .size(24.0, 24.0)
         .radius(12.0)
         .center()
@@ -1528,7 +1529,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
                 let h = 3.0 + (14.0 * l * s).round();
                 wave = wave.child(el().key(format!("bar{i}")).w(3.0).h(h).radius(1.5).fill(t.accent).motion(Spring::new(0.12, 0.0)));
             }
-            cap = cap.child(spacer()).child(skipper).child(wave).child(text("Listening…").font(font(13.0, 500.0)).color(t.text)).child(spacer()).child(close);
+            cap = cap.child(spacer()).child(skipper).child(wave).child(text(tr("hud.listening")).font(font(13.0, 500.0)).color(t.text)).child(spacer()).child(close);
         }
         Hud::Working(line) => {
             cap = cap.child(spacer()).child(skipper).child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate()).child(spacer()).child(close);
@@ -1536,7 +1537,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         Hud::Answer { kind, text: line, .. } => {
             cap = cap
                 .role("button")
-                .label("Show the conversation")
+                .label(tr("hud.show_conversation"))
                 .help(line.clone())
                 .on_press_tx(|ui: &mut Ui, tx| {
                     if !ui.prefs.panel {
@@ -1598,8 +1599,8 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
         let close = el()
             .key("x")
             .role("button")
-            .label("Close tab")
-            .help("Close tab")
+            .label(tr("tab.close"))
+            .help(tr("tab.close"))
             .absolute(5.0, 6.0)
             .size(16.0, 16.0)
             .radius(4.0)
@@ -1650,7 +1651,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     let side = ui.prefs.layout == "side";
     let mut s = sheet(t, "sheet");
     if !rail {
-        let help = if side { "Collapse sidebar" } else { "Hide sidebar" };
+        let help = if side { tr("sidebar.collapse") } else { tr("sidebar.hide") };
         s = s.child(row().key("sb-head").h(36.0).w_full().pl(78.0).pr(8.0).center_y().window_drag().child(spacer()).child(tool_button(
             t,
             "sb-toggle",
@@ -1664,7 +1665,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     }
     let mut list = col().key("sb-list").w_full().px(if rail { 8.0 } else { 8.0 }).py(if rail { 8.0 } else { 4.0 }).gap(if rail { 4.0 } else { 1.0 });
     if !rail {
-        list = list.child(section_title(t, "Tabs"));
+        list = list.child(section_title(t, "tabs", tr("sidebar.tabs")));
     }
     for (i, tab) in ui.tabs.iter().enumerate() {
         list = list.child(vtab(ui, t, tab, i == ui.active, rail));
@@ -1672,14 +1673,14 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     if !rail {
         list = list.child(
             sb_row(t, "newrow", rail)
-                .label("New Tab")
+                .label(tr("menu.new_tab"))
                 .on_press_tx(|ui: &mut Ui, tx| ui.open_tab(None, true, tx))
                 .child(el().w(16.0).center().child(glyph(&icons::PLUS, 15.0, t.text2)))
-                .child(text("New Tab").font(font(size::BODY, 400.0)).color(t.text2)),
+                .child(text(tr("menu.new_tab")).font(font(size::BODY, 400.0)).color(t.text2)),
         );
     }
     if !ui.favorites.is_empty() {
-        list = list.child(if rail { el().key("fav-sep").w(44.0).h(0.5).my(6.0).fill(t.sep) } else { section_title(t, "Favorites") });
+        list = list.child(if rail { el().key("fav-sep").w(44.0).h(0.5).my(6.0).fill(t.sep) } else { section_title(t, "favorites", tr("sidebar.favorites")) });
         for (i, f) in ui.favorites.iter().take(MAX_FAVORITES).enumerate() {
             let url = f.url.clone();
             let title = if f.title.is_empty() { host_of(&f.url) } else { f.title.clone() };
@@ -1696,14 +1697,14 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     }
     s = s.child(col().key("sb-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list));
     if rail {
-        s = s.child(col().key("sb-foot").w_full().py(6.0).center().child(tool_button(t, "rail-new", &icons::PLUS, "New Tab (⌘T)", |ui, tx| ui.open_tab(None, true, tx))));
+        s = s.child(col().key("sb-foot").w_full().py(6.0).center().child(tool_button(t, "rail-new", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx))));
     }
     let (w, pt) = if rail { (RAIL_W, 0.0) } else { (SIDE_W + GAP, GAP) };
     col().key("sidebar").w(w).h_full().pt(pt).pb(GAP).pl(GAP).child(s)
 }
 
-fn section_title(t: &Theme, s: &str) -> El {
-    el().key(format!("title-{s}")).pt(12.0).pb(5.0).px(10.0).child(text(s).font(font(11.0, 600.0)).color(t.text2))
+fn section_title(t: &Theme, id: &str, title: &str) -> El {
+    el().key(format!("title-{id}")).pt(12.0).pb(5.0).px(10.0).child(text(title).font(font(11.0, 600.0)).color(t.text2))
 }
 
 fn sb_row(t: &Theme, key: &str, rail: bool) -> El {
@@ -1736,7 +1737,7 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
         r = r.child(text(title).font(font(size::BODY, if active { 500.0 } else { 400.0 })).color(t.text).truncate().grow(1.0)).child(
             el().key("x")
                 .role("button")
-                .label("Close tab")
+                .label(tr("tab.close"))
                 .size(20.0, 20.0)
                 .radius(5.0)
                 .center()
@@ -1753,7 +1754,7 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
 
 fn assistant(ui: &Ui, t: &Theme) -> El {
     let tab = ui.active_tab().cloned().unwrap_or_default();
-    let looking = if is_start(&tab.url) { "On the Start Page".to_owned() } else { format!("Looking at {}", host_of(&tab.url)) };
+    let looking = if is_start(&tab.url) { tr("panel.on_start").to_owned() } else { tr_with("panel.looking", &[("host", &host_of(&tab.url))]) };
     let head = row()
         .key("p-head")
         .h(44.0)
@@ -1765,9 +1766,9 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .border_sides([0.0, 0.0, 0.5, 0.0], t.sep)
         .window_drag()
         .child(mascot::skipper("head", ui.mood(), ui.level, 32.0))
-        .child(col().grow(1.0).min_w(0.0).child(text("Assistant").font(font(13.0, 600.0)).color(t.text)).child(label(looking, size::CAPTION, t.text2).truncate()))
-        .child(tool_button(t, "clear", &icons::COMPOSE, "New conversation", |ui, _| ui.log.clear()))
-        .child(tool_button(t, "pclose", &icons::CLOSE, "Close", |ui, tx| ui.toggle_panel(tx)));
+        .child(col().grow(1.0).min_w(0.0).child(text(tr("assistant.label")).font(font(13.0, 600.0)).color(t.text)).child(label(looking, size::CAPTION, t.text2).truncate()))
+        .child(tool_button(t, "clear", &icons::COMPOSE, tr("panel.new_conversation"), |ui, _| ui.log.clear()))
+        .child(tool_button(t, "pclose", &icons::CLOSE, tr("panel.close"), |ui, tx| ui.toggle_panel(tx)));
 
     let mut log = col().key("log").w_full().gap(14.0).px(14.0).pt(14.0).pb(6.0);
     if ui.log.is_empty() {
@@ -1777,7 +1778,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         log = log.child(entry(t, e));
     }
     if ui.busy {
-        log = log.child(text("Thinking…").key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
+        log = log.child(text(tr("status.thinking")).key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
     }
     let scroller = col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log);
 
@@ -1798,12 +1799,12 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .child(
             text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
                 .key("ask")
-                .label("Ask the assistant")
+                .label(tr("panel.ask_label"))
                 .grow(1.0)
                 .py(4.0)
                 .max_h(120.0)
                 .color(t.text)
-                .placeholder("Ask, or tell it what to do", t.text2)
+                .placeholder(tr("panel.ask_placeholder"), t.text2)
                 .on_edit(|ui: &mut Ui| &mut ui.composer)
                 // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
                 .on_focus_change(|ui: &mut Ui, focused, _| {
@@ -1824,8 +1825,8 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .child(
             el().key("send")
                 .role("button")
-                .label("Send")
-                .help("Send (Return)")
+                .label(tr("panel.send"))
+                .help(tr("panel.send_help"))
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .center()
@@ -1835,9 +1836,9 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         );
     let key = crate::hotkey_label(&ui.prefs.hotkey);
     let hint = match ui.prefs.mic_mode.as_str() {
-        "push" => format!("Hold {key} to talk"),
-        "toggle" => format!("{key} to talk"),
-        _ => "Or just talk".to_owned(),
+        "push" => tr_with("mic.hold", &[("key", &key)]),
+        "toggle" => tr_with("panel.hint_toggle", &[("key", &key)]),
+        _ => tr("panel.hint_always").to_owned(),
     };
     let s = sheet(t, "p-sheet")
         .child(head)
@@ -1847,8 +1848,8 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
 }
 
 fn empty_state(ui: &Ui, t: &Theme) -> El {
-    let chip = |s: &'static str| {
-        el().key(format!("chip-{s}"))
+    let chip = |id: &'static str, s: &'static str| {
+        el().key(format!("chip-{id}"))
             .role("button")
             .label(s)
             .h(28.0)
@@ -1868,9 +1869,9 @@ fn empty_state(ui: &Ui, t: &Theme) -> El {
         .gap(10.0)
         .items_center()
         .child(mascot::skipper("hero", ui.mood(), ui.level, 72.0))
-        .child(text("What should we do?").font(font(size::TITLE, 600.0)).color(t.text))
-        .child(label("Talk, or type here. I can browse, click, fill forms and answer questions about the page.", size::SMALL, t.text2).align(Align::Center).max_w(250.0).wrap())
-        .child(col().key("chips").gap(6.0).items_center().child(row().gap(6.0).child(chip("Summarize this page")).child(chip("Scroll down"))).child(chip("Open Hacker News")))
+        .child(text(tr("empty.title")).font(font(size::TITLE, 600.0)).color(t.text))
+        .child(label(tr("empty.body"), size::SMALL, t.text2).align(Align::Center).max_w(250.0).wrap())
+        .child(col().key("chips").gap(6.0).items_center().child(row().gap(6.0).child(chip("summarize", tr("empty.chip_summarize"))).child(chip("scroll", tr("empty.chip_scroll")))).child(chip("hacker-news", tr("start.chip_hacker_news"))))
 }
 
 fn entry(t: &Theme, e: &Entry) -> El {
@@ -1895,7 +1896,7 @@ fn entry(t: &Theme, e: &Entry) -> El {
             .border(0.5, t.yellow.alpha(0.5))
             .gap(2.0)
             .child(label(e.text.clone(), size::BODY, t.text).wrap())
-            .child(label("Waiting for your answer — say it or type it.", size::CAPTION, t.text2)),
+            .child(label(tr("entry.waiting"), size::CAPTION, t.text2)),
         Role::Step | Role::Done | Role::Note => {
             let mut pill = row().key(key).self_start().gap(7.0).px(9.0).py(5.0).radius(8.0).fill(t.hover);
             match e.role {
@@ -1928,7 +1929,7 @@ impl Suggest {
 }
 
 pub fn suggest_overlay() -> ConfiguredOverlay<Suggest> {
-    let spec = OverlaySpec { name: "Suggestions", size: (600.0, 300.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: true, view: suggest_view };
+    let spec = OverlaySpec { name: tr("suggest.name"), size: (600.0, 300.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: true, view: suggest_view };
     spec.options(OverlayOptions { input: rune::OverlayInput::Regions, ..Default::default() })
 }
 
@@ -1972,7 +1973,7 @@ fn suggest_view(s: &Suggest, cx: &mut Cx<Suggest>) -> El {
             0,
             if looks_like_url { &icons::GLOBE } else { &icons::SEARCH },
             s.query.clone(),
-            if looks_like_url { "— Go to site".into() } else { "— Search Google".into() },
+            if looks_like_url { tr("suggest.go_site").into() } else { tr("suggest.search").into() },
             s.query.clone(),
         ));
     if !s.rows.is_empty() {
@@ -2326,6 +2327,49 @@ mod tests {
             ui.hud = hud.clone();
             assert!(rt(ui).find("hud-skipper").is_some(), "{hud:?}");
         }
+    }
+
+    fn label_of(r: &rune::Runtime<Ui>, key: &str) -> String {
+        r.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).label.unwrap_or_default()
+    }
+
+    #[test]
+    fn the_window_changes_language_the_moment_the_setting_does() {
+        crate::i18n::apply("en");
+        let mut r = panel_with(|_| {});
+        assert_eq!((label_of(&r, "send").as_str(), label_of(&r, "assist").as_str(), label_of(&r, "pmic").as_str()), ("Send", "Assistant", "Microphone"));
+        r.update(|ui, tx| ui.set_pref("language", json!("pt"), tx));
+        r.frame(0.1);
+        assert_eq!(r.state.prefs.language, "pt");
+        assert_eq!((label_of(&r, "send").as_str(), label_of(&r, "assist").as_str(), label_of(&r, "pmic").as_str()), ("Enviar", "Assistente", "Microfone"));
+        r.update(|ui, tx| ui.set_pref("language", json!("en"), tx));
+        r.frame(0.2);
+        assert_eq!(label_of(&r, "send"), "Send", "and back, without restarting");
+    }
+
+    #[test]
+    fn the_empty_panel_and_the_sidebar_speak_portuguese() {
+        crate::i18n::apply("pt");
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        let r = rt(ui);
+        assert_eq!(label_of(&r, "newrow"), "Nova Aba");
+        assert_eq!(label_of(&r, "chip-summarize"), "Resumir esta página");
+        assert_eq!(label_of(&r, "ask"), "Perguntar ao assistente");
+        assert_eq!(tab_title(&Tab { url: START.into(), ..Tab::default() }), "Página Inicial");
+        crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn a_status_the_app_writes_is_in_the_language_it_has_when_it_is_written() {
+        crate::i18n::apply("pt");
+        let mut ui = Ui::headless();
+        ui.add_log(Role::Note, tr("note.stopped").into(), false);
+        assert_eq!(ui.log.last().map(|e| e.text.as_str()), Some("Parado."));
+        assert_eq!(tr_with("status.opening", &[("url", &"example.com")]), "Abrindo example.com");
+        crate::i18n::apply("en");
     }
 
     #[test]
