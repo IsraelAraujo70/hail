@@ -76,6 +76,10 @@
   /* Rail (side layout, collapsed): the toolbar spans the window and the rail sits under it. */
   body.rail #sidebar { grid-row: 2 / 4; }
   body.rail #toolbar { grid-column: 1 / 4; }
+  /* With the assistant open, it runs the full height like the sidebar and the toolbar covers only the page. */
+  body.panel-open #toolbar { grid-column: 2 / 3; }
+  body.rail.panel-open #toolbar { grid-column: 1 / 3; }
+  body.panel-open #panel { grid-row: 1 / 4; padding-top: var(--gap); }
 
   /* ── Toolbar ──────────────────────────────────────────── */
   #toolbar { height: var(--toolbar-h); display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; position: relative; }
@@ -85,7 +89,7 @@
   .btn { height: 30px; min-width: 30px; padding: 0 6px; border-radius: 15px; display: grid; place-items: center; color: var(--text); opacity: .82; transition: background .12s, opacity .12s; }
   .btn:hover { background: var(--hover); opacity: 1; }
   .btn:active { background: var(--press); }
-  .btn.on { color: var(--accent); opacity: 1; }
+  .btn.on { color: var(--accent); opacity: 1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
   .btn[disabled] { opacity: .3; pointer-events: none; }
   .group .div { width: .5px; height: 16px; background: var(--sep); }
   .solo { width: 34px; padding: 0; justify-content: center; }
@@ -113,21 +117,17 @@
   #star.on { color: var(--yellow); opacity: 1; }
   #keybtn { color: var(--accent); opacity: 1 !important; }
 
-  /* Mic pill */
-  #mic { width: 34px; height: 34px; border-radius: 17px; display: grid; place-items: center; background: var(--glass);
-    box-shadow: inset 0 0 0 .5px var(--glass-edge), inset 0 1px 0 var(--glass-hi), var(--shadow); flex: none; transition: background .2s, color .2s, box-shadow .2s; }
-  #miclabel { display: none; }
-  #mic:hover { background: color-mix(in srgb, var(--glass) 70%, var(--hover)); }
-  #wave { display: flex; align-items: center; justify-content: center; gap: 2px; height: 16px; width: 18px; }
-  #wave i { width: 2.5px; border-radius: 2px; background: currentColor; height: 4px; transition: height .09s ease-out; }
+  /* Mic button (in the actions group) */
+  #mic { width: 30px; padding: 0; border-radius: 15px; transition: background .2s, color .2s; }
   #mic .ico { display: none; }
-  body[data-mic=live] #mic { color: var(--accent); }
-  body[data-mic=speaking] #mic { color: #fff; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow); }
+  #mic .ico svg { width: 16px; height: 16px; }
+  body[data-mic=off] #mic .ico.off, body[data-mic=error] #mic .ico.off { display: block; }
+  body[data-mic=idle] #mic .ico.on, body[data-mic=live] #mic .ico.on, body[data-mic=speaking] #mic .ico.on { display: block; }
   body[data-mic=off] #mic, body[data-mic=idle] #mic { color: var(--text); }
-  body[data-mic=off] #wave, body[data-mic=idle] #wave, body[data-mic=error] #wave { display: none; }
-  body[data-mic=off] #mic .ico.off, body[data-mic=error] #mic .ico.off, body[data-mic=idle] #mic .ico.on { display: block; }
+  body[data-mic=live] #mic { color: var(--accent); opacity: 1; }
+  body[data-mic=speaking] #mic { color: #fff; background: var(--accent); opacity: 1; }
   body[data-mic=error] #mic { color: var(--red); }
-
+  body.layout-side #newtab, body.layout-side #actions .div.nt { display: none; }
 
   #update { display: none; height: 28px; padding: 0 12px; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 12px; align-items: center; }
   body.update #update { display: flex; }
@@ -143,14 +143,14 @@
   .tab.active { background: var(--tab-active); color: var(--text); box-shadow: 0 0 0 .5px var(--glass-edge), 0 1px 1.5px rgba(0,0,0,.1); }
   .tab .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .tab .x { position: absolute; left: 5px; width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; opacity: 0; color: var(--text-2); }
-  .tab:hover .x, .tab.active .x { opacity: 1; }
+  .tab:hover .x { opacity: 1; }
   .tab .x:hover { background: var(--press); color: var(--text); }
   .tab .x svg { width: 10px; height: 10px; stroke-width: 2.2; }
   .fav { width: 16px; height: 16px; border-radius: 4px; flex: none; object-fit: contain; }
   .letter { width: 16px; height: 16px; border-radius: 4px; flex: none; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; background: #8e8e93; }
   .tab.loading .fav, .vtab.loading .fav { animation: pulse 1s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .35; } }
-  body.layout-side #newtab { display: none; }
+
 
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.6px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; flex: none; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -195,14 +195,14 @@
   /* ── Assistant panel ──────────────────────────────────── */
   #panel { display: none; width: calc(var(--panel-w) + var(--gap)); padding: 0 var(--gap) var(--gap) var(--gap); }
   body.panel-open #panel { display: block; }
-  .p-head { height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px; flex: none; border-bottom: .5px solid var(--sep); }
+  .p-head { height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 10px 0 14px; flex: none; border-bottom: .5px solid var(--sep); }
   .orb { width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center; color: #fff; flex: none;
     background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent) 55%, color-mix(in srgb, var(--accent) 70%, #000)); box-shadow: inset 0 1px 0 rgba(255,255,255,.35); }
   .orb svg { width: 15px; height: 15px; }
   .p-head .who { flex: 1; min-width: 0; }
   .p-head .who b { display: block; font-size: 13px; font-weight: 600; }
   .p-head .who span { display: block; font-size: 11px; color: var(--text-2); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  #log { flex: 1; overflow-y: auto; padding: 14px 14px 6px; display: flex; flex-direction: column; gap: 10px; user-select: text; -webkit-user-select: text; }
+  #log { flex: 1; overflow-y: auto; padding: 14px 14px 6px; display: flex; flex-direction: column; gap: 14px; user-select: text; -webkit-user-select: text; }
   #log::-webkit-scrollbar { width: 6px; } #log::-webkit-scrollbar-thumb { background: var(--sep); border-radius: 3px; }
   .m { max-width: 100%; font-size: 13px; line-height: 1.45; animation: rise .22s ease-out; }
   @keyframes rise { from { opacity: 0; transform: translateY(4px); } }
@@ -210,7 +210,7 @@
   .m.user .via { display: inline-flex; vertical-align: -2px; margin-right: 5px; color: var(--text-2); }
   .m.user .via svg { width: 12px; height: 12px; }
   .m.said { align-self: flex-start; color: var(--text); padding: 0 2px; }
-  .m.step, .m.done, .m.note { align-self: flex-start; display: flex; gap: 7px; align-items: flex-start; color: var(--text-2); font-size: 12px; padding: 0 2px; }
+  .m.step, .m.done, .m.note { align-self: flex-start; display: flex; gap: 7px; align-items: flex-start; color: var(--text-2); font-size: 12px; padding: 5px 9px; border-radius: 8px; background: rgba(128,128,128,.09); }
   .m.step svg, .m.done svg, .m.note svg, .m.error svg { width: 13px; height: 13px; margin-top: 1.5px; }
   .m.done svg { color: var(--green); }
   .m.error { align-self: flex-start; display: flex; gap: 7px; color: var(--red); font-size: 12px; padding: 0 2px; }
@@ -267,10 +267,8 @@
       <div class="sb-row newrow" data-act="newTab"><span class="ico"></span><span class="t">New Tab</span></div>
       <div id="favwrap"><div class="sb-title">Favorites</div><div id="favs"></div></div>
     </div>
-    <div class="sb-foot">
-      <button class="btn" title="Settings" data-act="settings"></button>
-      <span class="spacer"></span>
-      <button class="btn rail-only" title="New tab" data-act="newTab"></button>
+    <div class="sb-foot rail-only">
+      <button class="btn" title="New Tab (⌘T)" data-act="newTab"></button>
     </div>
   </div></aside>
 
@@ -283,16 +281,16 @@
     <div id="addr">
       <span class="lead" id="lead"></span>
       <input id="url" spellcheck="false" autocomplete="off" placeholder="Search, enter a website, or ask">
-      <span class="trail"><button class="btn" id="keybtn" title="Fill saved password" data-act="fillLogin"></button><button class="btn" id="star" title="Add to Favorites" data-act="favorite"></button><button class="btn" id="reload" title="Reload" data-act="reload"></button></span>
+      <span class="trail"><button class="btn" id="keybtn" title="Fill saved password" data-act="fillLogin"></button><button class="btn" id="reload" title="Reload" data-act="reload"></button></span>
       <div id="progress"><i></i></div>
     </div>
     <span class="spacer drag"></span>
     <button id="update" data-act="installUpdate">Restart to Update</button>
-    <button id="mic" title="Microphone"><span id="wave"><i></i><i></i><i></i><i></i></span><span class="ico off"></span><span class="ico on"></span><span id="miclabel"></span></button>
-    <div class="group">
-      <button class="btn" id="newtab" title="New Tab (⌘T)" data-act="newTab"></button>
+    <div class="group" id="actions">
+      <button class="btn" id="mic" title="Microphone"><span class="ico off"></span><span class="ico on"></span></button>
+      <span class="div nt"></span><button class="btn" id="newtab" title="New Tab (⌘T)" data-act="newTab"></button>
+      <span class="div"></span><button class="btn" id="assist" title="Assistant (⇧⌘A)" data-act="panel"></button>
     </div>
-    <div class="group solo"><button class="btn" id="assist" title="Assistant (⇧⌘A)" data-act="panel"></button></div>
   </header>
 
   <nav id="tabstrip"></nav>
@@ -321,7 +319,7 @@
     </div>
     <div class="composer" id="composer">
       <textarea id="ask" rows="1" placeholder="Ask, or tell it what to do"></textarea>
-      <button id="pmic" title="Microphone"></button>
+
       <button id="send" title="Send" disabled></button>
     </div>
     <div class="hint" id="hint">Return to send</div>
@@ -368,7 +366,7 @@ $$('[data-act]').forEach((b) => { if (ACT_ICON[b.dataset.act] && !b.innerHTML.tr
 $$('[data-icon]').forEach((e) => { e.innerHTML = icon(e.dataset.icon); });
 $('#mic .ico.off').innerHTML = icon('micoff');
 $('#mic .ico.on').innerHTML = icon('micfill', 'fill');
-$('#pmic').innerHTML = icon('mic');
+
 $('#send').innerHTML = icon('up');
 $('#lead').innerHTML = icon('search');
 $('#pclose').innerHTML = icon('close');
@@ -419,9 +417,9 @@ let sugg = [], sel = -1;
 // Safari keeps the lock right next to the centered domain.
 const measure = document.createElement('canvas').getContext('2d');
 function placeLead() {
-  if (document.activeElement === url || !url.value) { $('#addr').style.removeProperty('--lead-x'); return; }
+  if (document.activeElement === url) { $('#addr').style.removeProperty('--lead-x'); return; }
   measure.font = getComputedStyle(url).font;
-  const w = measure.measureText(url.value).width, box = $('#addr').getBoundingClientRect();
+  const w = measure.measureText(url.value || url.placeholder).width, box = $('#addr').getBoundingClientRect();
   $('#addr').style.setProperty('--lead-x', Math.max(8, box.width / 2 - w / 2 - 22) + 'px');
 }
 new ResizeObserver(placeLead).observe($('#addr'));
@@ -431,8 +429,7 @@ function showUrl() {
   url.value = isStart(t.url) ? '' : hostOf(t.url);
   requestAnimationFrame(placeLead);
   $('#lead').innerHTML = isStart(t.url) ? icon('search') : t.url && t.url.startsWith('https:') ? icon('lock') : icon('globe');
-  $('#star').classList.toggle('on', !!t.favorite);
-  $('#star').style.display = isStart(t.url) ? 'none' : '';
+
   $('#reload').style.display = isStart(t.url) ? 'none' : '';
   $('#keybtn').style.display = t.login ? '' : 'none';
 }
@@ -488,9 +485,7 @@ const hotkeyLabel = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', option
 mic.addEventListener('mousedown', (e) => { if (S.prefs.mic_mode === 'push') { e.preventDefault(); send({ type: 'push', down: true }); } });
 mic.addEventListener('mouseup', () => { if (S.prefs.mic_mode === 'push') send({ type: 'push', down: false }); });
 mic.addEventListener('click', () => { if (S.prefs.mic_mode !== 'push') send({ type: 'toggleMic' }); });
-$('#pmic').addEventListener('mousedown', (e) => { if (S.prefs.mic_mode === 'push') { e.preventDefault(); send({ type: 'push', down: true }); } });
-$('#pmic').addEventListener('mouseup', () => { if (S.prefs.mic_mode === 'push') send({ type: 'push', down: false }); });
-$('#pmic').addEventListener('click', () => { if (S.prefs.mic_mode !== 'push') send({ type: 'toggleMic' }); });
+
 function renderMic() {
   const key = hotkeyLabel(S.prefs.hotkey);
   const mode = S.prefs.mic_mode;
@@ -502,12 +497,8 @@ function renderMic() {
   mic.title = what + (mode === 'push' && state !== 'idle' ? '' : mode === 'push' ? '' : state === 'live' ? ' — click to pause' : '');
   $('#hint').textContent = mode === 'push' ? `Hold ${key} to talk` : mode === 'toggle' ? `${key} to talk` : 'Or just talk';
 }
-function renderLevel() {
-  const bars = $$('#wave i');
-  const l = Math.min(S.level * 30, 1);
-  const shape = [.55, 1, .8, .5];
-  bars.forEach((b, i) => { b.style.height = 3 + Math.round(13 * l * shape[i] * (0.75 + Math.random() * 0.5)) + 'px'; });
-}
+// The level is drawn by the voice HUD, not the toolbar.
+function renderLevel() {}
 
 // ── Tabs ──────────────────────────────────────────────────
 function renderTabs() {
@@ -522,6 +513,7 @@ function renderTabs() {
   $$('.tab, .vtab').forEach((el) => el.addEventListener('auxclick', (e) => { if (e.button === 1) send({ type: 'closeTab', id: Number(el.dataset.id) }); }));
   const t = activeTab();
   document.body.classList.toggle('loading', !!t.loading);
+  $('#model').textContent = isStart(t.url) ? 'On the Start Page' : 'Looking at ' + hostOf(t.url);
   showUrl();
 }
 function renderFavs() {
@@ -543,6 +535,7 @@ function render() {
   $('#sbtoggle').style.display = p.sidebar ? 'none' : '';
   $('#sbtoggle .btn').title = side ? (p.sidebar ? 'Collapse sidebar' : 'Expand sidebar') : 'Show sidebar';
   $$('.rail-only').forEach((e) => { e.style.display = side && !p.sidebar ? '' : 'none'; });
+  $$('.newrow').forEach((e) => { e.style.display = side && !p.sidebar ? 'none' : ''; });
   $('#assist').classList.toggle('on', !!p.panel);
   if (p.accent) document.documentElement.style.setProperty('--accent', ACCENTS[p.accent] || 'AccentColor');
   renderMic();
@@ -551,11 +544,14 @@ function render() {
 const ACCENTS = { multicolor: 'AccentColor', blue: '#0a7aff', purple: '#a550a7', pink: '#f74f9e', red: '#ff5257', orange: '#f7821b', yellow: '#ffc600', green: '#62ba46', graphite: '#8c8c8c' };
 function reportInsets() {
   const r = $('#content').getBoundingClientRect();
-  const insets = { top: Math.round(r.top), left: Math.round(r.left), right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom) };
+  const a = $('#addr').getBoundingClientRect();
+  const insets = { top: Math.round(r.top), left: Math.round(r.left), right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom),
+    addr: [Math.round(a.left), Math.round(a.top), Math.round(a.width), Math.round(a.height)] };
   const key = JSON.stringify(insets);
   if (key !== lastInsets) { lastInsets = key; send({ type: 'insets', ...insets }); }
 }
 new ResizeObserver(reportInsets).observe($('#content'));
+new ResizeObserver(reportInsets).observe($('#addr'));
 
 // ── Assistant log ─────────────────────────────────────────
 function addLog(m) {
@@ -585,12 +581,6 @@ $('#send').addEventListener('click', submit);
 function submit() { const t = ask.value.trim(); if (!t) return; send({ type: 'command', text: t }); ask.value = ''; grow(); }
 $$('.chip').forEach((c) => c.addEventListener('click', () => send({ type: 'command', text: c.textContent })));
 
-// "deepseek/deepseek-v4.1-flash" → "DeepSeek V4.1 Flash"
-function modelName(id) {
-  const KNOWN = { deepseek: 'DeepSeek', gpt: 'GPT', claude: 'Claude', gemini: 'Gemini', llama: 'Llama', qwen: 'Qwen', grok: 'Grok', mistral: 'Mistral' };
-  return (id.split('/').pop() || id).split('-').map((w) => KNOWN[w] || (/^v?\d/.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(' ');
-}
-
 // ── Updates from the app ──────────────────────────────────
 let doneTimer;
 window.ui = {
@@ -604,7 +594,6 @@ window.ui = {
     if (s.status !== undefined) document.body.classList.toggle('busy', s.kind === 'busy');
     if (s.log) addLog(s.log);
     if (s.suggestions) { sugg = s.suggestions; renderSuggest(); }
-    if (s.model !== undefined) $('#model').textContent = modelName(s.model);
     if (s.update !== undefined) document.body.classList.toggle('update', !!s.update);
     if (s.focusUrl) { url.focus(); }
   },

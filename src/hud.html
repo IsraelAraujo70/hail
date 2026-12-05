@@ -15,10 +15,15 @@
   * { box-sizing: border-box; margin: 0; }
   html, body { background: transparent; overflow: hidden; font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased;
     user-select: none; -webkit-user-select: none; cursor: default; }
-  #cap { position: absolute; left: 50%; top: 6px; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 10px; width: max-content; max-width: 600px;
-    min-height: 36px; padding: 7px 16px 7px 12px; border-radius: 20px; background: var(--bg); color: var(--text);
-    box-shadow: 0 0 0 .5px var(--edge), 0 8px 28px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08); transition: opacity .25s ease, transform .25s ease; }
-  body.hidden #cap { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(.98); }
+  /* Docked over the address field: same width, centered text, the field comes back when it fades. */
+  #cap { position: absolute; left: 14px; right: 14px; top: 6px; display: flex; align-items: center; justify-content: center; gap: 10px;
+    min-height: 36px; padding: 6px 40px 6px 14px; border-radius: 18px; background: var(--bg); color: var(--text);
+    box-shadow: 0 0 0 .5px var(--edge), 0 3px 10px rgba(0,0,0,.2); transition: opacity .25s ease, transform .25s ease; }
+  body.hidden #cap { opacity: 0; transform: scale(.98); }
+  #x { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; border-radius: 11px; border: 0; display: grid; place-items: center;
+    background: transparent; color: var(--text-2); cursor: default; }
+  #x:hover { background: rgba(128,128,128,.18); color: var(--text); }
+  #x svg { width: 11px; height: 11px; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; fill: none; }
   .ico { width: 20px; height: 20px; flex: none; display: grid; place-items: center; color: var(--accent); }
   .ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   #wave { display: none; align-items: center; gap: 2px; height: 16px; }
@@ -27,18 +32,18 @@
   body.listening .ico { display: none; }
   .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.8px solid var(--accent); border-right-color: transparent; animation: spin .7s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  #text { display: flex; flex-direction: column; min-width: 0; }
+  #text { display: flex; flex-direction: column; min-width: 0; text-align: center; }
   #heard { color: var(--text-2); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #heard:empty { display: none; }
   #main { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-weight: 500; }
   body.error .ico { color: var(--red); }
   body.done .ico { color: var(--green); }
-  body.ask #cap { box-shadow: 0 0 0 1.5px var(--yellow), 0 8px 28px rgba(0,0,0,.18); }
+  body.ask #cap { box-shadow: 0 0 0 1.5px var(--yellow), 0 3px 10px rgba(0,0,0,.2); }
   body.ask .ico { color: #c79600; }
 </style>
 </head>
 <body class="hidden">
-<div id="cap"><span class="ico" id="ico"></span><span id="wave"><i></i><i></i><i></i><i></i><i></i></span><span id="text"><span id="heard"></span><span id="main"></span></span></div>
+<div id="cap"><span class="ico" id="ico"></span><span id="wave"><i></i><i></i><i></i><i></i><i></i></span><span id="text"><span id="heard"></span><span id="main"></span></span><button id="x" title="Stop (Esc)"><svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg></button></div>
 <script>
 const $ = (s) => document.querySelector(s);
 const send = (m) => window.ipc.postMessage(JSON.stringify(m));
@@ -58,7 +63,8 @@ function show(kind, main, ms) {
   $('#ico').innerHTML = kind === 'busy' ? '<i class="spin"></i>' : `<svg viewBox="0 0 24 24">${ICON[{ error: 'warn', done: 'check', ask: 'ask', said: 'sparkles' }[kind] || 'mic']}</svg>`;
   // Measured right away: a hidden webview gets no animation frames, so rAF would never fire.
   const r = $('#cap').getBoundingClientRect();
-  send({ type: 'hud', show: true, w: Math.ceil(r.width) + 16, h: Math.ceil(r.height) + 14 });
+  // Room for the shadow below, so the webview's edge never clips it into a box.
+  send({ type: 'hud', show: true, w: 0, h: Math.ceil(r.height) + 26 });
   shown = true;
   if (ms) hideTimer = setTimeout(hide, ms);
 }
@@ -85,6 +91,8 @@ window.ui = {
     }
   },
 };
+document.getElementById('x').addEventListener('click', () => { send({ type: 'cancel' }); hide(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { send({ type: 'cancel' }); hide(); } });
 send({ type: 'ready' });
 </script>
 </body>

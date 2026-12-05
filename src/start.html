@@ -10,14 +10,13 @@
           radial-gradient(900px 600px at 100% 110%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 70%), #f5f5f7; }
   @media (prefers-color-scheme: dark) {
     :root { --text: rgba(255,255,255,.92); --text-2: rgba(235,235,245,.55); --tile: #3a3a3c; --card: rgba(255,255,255,.06); --edge: rgba(255,255,255,.09);
-      --bg: radial-gradient(1200px 700px at 20% -10%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 70%),
-            radial-gradient(900px 600px at 100% 110%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%), #1c1c1e; }
+      --bg: radial-gradient(1200px 700px at 20% -10%, color-mix(in srgb, var(--accent) 11%, transparent), transparent 75%), #1c1c1e; }
   }
   * { box-sizing: border-box; margin: 0; }
   html { min-height: 100%; background: var(--bg); background-attachment: fixed; }
   body { color: var(--text); font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; padding: 64px 32px 48px; }
   main { max-width: 760px; margin: 0 auto; }
-  h2 { font-size: 21px; font-weight: 700; letter-spacing: -.3px; margin: 0 0 18px; }
+  h2 { font-size: 19px; font-weight: 600; letter-spacing: -.2px; margin: 0 0 16px; }
   section { margin-bottom: 44px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 22px 18px; }
   a.site { display: flex; flex-direction: column; align-items: center; gap: 8px; text-decoration: none; color: inherit; border-radius: 16px; padding: 4px 0; }
@@ -25,14 +24,14 @@
     box-shadow: 0 0 0 .5px var(--edge), 0 1px 2px rgba(0,0,0,.06), 0 6px 16px rgba(0,0,0,.08); transition: transform .15s ease, box-shadow .15s ease; }
   a.site:hover .tile { transform: translateY(-2px) scale(1.03); box-shadow: 0 0 0 .5px var(--edge), 0 10px 24px rgba(0,0,0,.14); }
   .tile img { width: 100%; height: 100%; object-fit: cover; }
-  .tile img.small { width: 34px; height: 34px; object-fit: contain; }
+  .tile img.small { width: 40px; height: 40px; object-fit: contain; }
   .tile .l { font-size: 30px; font-weight: 600; color: #fff; width: 100%; height: 100%; display: grid; place-items: center; }
   .name { font-size: 11px; max-width: 84px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .card { max-width: 560px; margin: 0 auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
   .orb { width: 32px; height: 32px; border-radius: 10px; flex: none; display: grid; place-items: center; color: #fff;
     background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent)); }
   .orb svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-  .card h3 { font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
+  .card h3 { font-size: 27px; font-weight: 600; letter-spacing: -.5px; }
   .card p { color: var(--text-2); font-size: 12px; }
   .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
   .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: inline-flex; align-items: center; font-size: 13px; color: var(--text); text-decoration: none;
@@ -52,7 +51,7 @@
         <a class="chip" href="vb://command/?q=Search%20for%20flights%20to%20Lisbon">Search for flights to Lisbon</a>
         <a class="chip" href="vb://command/?q=Open%20Hacker%20News">Open Hacker News</a>
       </div>
-      <p id="tip">Say it, type it in the address bar, or tap one.</p>
+      <p id="tip"></p>
     </div>
   </section>
   <section id="favorites"><h2>Favorites</h2><div class="grid"></div></section>
@@ -77,24 +76,34 @@ const pretty = (t, u) => {
   const squash = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '');
   const named = segs.find((x) => squash(x).includes(squash(label)));
   const pick = named || (segs.length > 1 ? segs[segs.length - 1] : segs[0]);
-  if (pick && pick.length <= 22) return pick;
+  // "boat dashboard" → "Boat Dashboard": all-lowercase titles get title case.
+  if (pick && pick.length <= 22) return pick === pick.toLowerCase() ? pick.replace(/\b\p{L}/gu, (c) => c.toUpperCase()) : pick;
   return label.length <= 3 ? label.toUpperCase() : label[0].toUpperCase() + label.slice(1);
 };
 function tile(site) {
   const h = host(site.url);
   const hue = [...h].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
   const origin = (() => { try { return new URL(site.url).origin; } catch { return ''; } })();
-  const letter = `<span class="l" style="background:linear-gradient(160deg,hsl(${hue} 55% 60%),hsl(${hue} 50% 45%))">${esc((h[0] || '?').toUpperCase())}</span>`;
-  // Touch icon first (sharp, made for tiles), then the favicon, then a letter.
+  const letter = `<span class="l" style="background:linear-gradient(160deg,hsl(${hue} 32% 56%),hsl(${hue} 30% 44%))">${esc((h[0] || '?').toUpperCase())}</span>`;
+  // The icon the site declared when visited, else its touch icon, else its favicon, else a letter.
+  const first = site.icon || origin + '/apple-touch-icon.png';
+  const then = [site.icon ? origin + '/apple-touch-icon.png' : '', origin + '/favicon.ico'].filter(Boolean).join(' ');
   return `<a class="site" href="${esc(site.url)}" title="${esc(site.url)}"><span class="tile" data-l='${letter.replace(/'/g, '&#39;')}'>
-    <img src="${esc(origin)}/apple-touch-icon.png" data-next="${esc(origin)}/favicon.ico" onerror="next(this)"></span>
+    <img src="${esc(first)}" data-next="${esc(then)}" onload="fit(this)" onerror="next(this)"></span>
     <span class="name">${esc(pretty(site.title, site.url))}</span></a>`;
 }
 function next(img) {
-  if (img.dataset.next) { img.src = img.dataset.next; img.dataset.next = ''; img.className = 'small'; }
+  const rest = (img.dataset.next || '').split(' ').filter(Boolean);
+  if (rest.length) { img.dataset.next = rest.slice(1).join(' '); img.src = rest[0]; }
   else img.parentElement.innerHTML = img.parentElement.dataset.l;
 }
-for (const [id, list] of [['favorites', DATA.favorites], ['frequent', DATA.frequent]]) {
+// Big icons fill the tile like an app icon; small favicons sit centered on it.
+function fit(img) { img.className = img.naturalWidth >= 96 ? '' : 'small'; }
+document.getElementById('tip').textContent = DATA.hint || 'Talk, type in the address bar, or click a suggestion.';
+const seen = new Set();
+for (const [id, all] of [['favorites', DATA.favorites], ['frequent', DATA.frequent]]) {
+  // One tile per site name: "Google" twice is noise.
+  const list = all.filter((s) => { const n = pretty(s.title, s.url); return !seen.has(n) && seen.add(n); });
   const sec = document.getElementById(id);
   if (list.length < (id === 'favorites' ? 2 : 1)) { sec.style.display = 'none'; continue; }
   sec.querySelector('.grid').innerHTML = list.map(tile).join('');

@@ -50,6 +50,7 @@
   .field { height: 28px; border-radius: 7px; border: 0; outline: none; background: var(--field); box-shadow: inset 0 0 0 .5px var(--edge), 0 .5px 1px rgba(0,0,0,.06); padding: 0 10px; width: 260px; user-select: text; -webkit-user-select: text; }
   .field:focus, textarea.field:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent), inset 0 0 0 1px var(--accent); }
   textarea.field { width: 100%; height: 86px; padding: 8px 10px; resize: none; line-height: 1.4; }
+  textarea.notes { border-radius: 12px; background: var(--group); height: 96px; padding: 10px 14px; }
   select.field { width: auto; padding-right: 26px; appearance: none; -webkit-appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='12' viewBox='0 0 8 12'%3E%3Cpath d='M1 4.5 4 1.5l3 3M1 7.5l3 3 3-3' stroke='%23888' fill='none' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
     background-repeat: no-repeat; background-position: right 9px center; }
@@ -61,15 +62,15 @@
 
   .choices { display: flex; justify-content: center; gap: 22px; padding: 16px 14px 14px; }
   .choice { display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 12px; color: var(--text); width: 132px; }
-  .choice .pic { width: 120px; aspect-ratio: 16/10; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 .5px var(--edge), 0 2px 6px rgba(0,0,0,.08); }
+  .choice .pic { width: 120px; aspect-ratio: 16/10; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 1px var(--edge), 0 2px 6px rgba(0,0,0,.08); }
   .choice.on { color: var(--text); font-weight: 600; }
   .choice.on .pic { box-shadow: 0 0 0 3px var(--accent), 0 2px 6px rgba(0,0,0,.08); }
   .choice svg { width: 100%; height: 100%; display: block; }
   .mode { display: flex; gap: 12px; padding: 12px 14px; align-items: flex-start; }
   .mode + .mode { border-top: .5px solid var(--sep); }
-  .radio { width: 16px; height: 16px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--text-3); margin-top: 1px; flex: none; display: grid; place-items: center; }
+  .radio { width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--text-3); margin-top: 1px; flex: none; display: grid; place-items: center; }
   .mode.on .radio { background: var(--accent); box-shadow: none; }
-  .mode.on .radio::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #fff; }
+  .mode.on .radio::after { content: ''; width: 5px; height: 5px; border-radius: 50%; background: #fff; }
   .mode b { font-weight: 500; display: block; }
   .mode small { color: var(--text-2); font-size: 11.5px; }
 
@@ -123,9 +124,10 @@
   </section>
 
   <section class="pane" id="appearance">
+    <h4>Theme</h4>
     <div class="group">
       <div class="choices" id="theme">
-        <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/></svg></span>Auto</button>
+        <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="50" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="40" height="5" rx="2.5" fill="#e5e5ea"/><rect x="90" y="42" width="46" height="5" rx="2.5" fill="#48484a"/><rect x="90" y="53" width="36" height="5" rx="2.5" fill="#48484a"/></svg></span>Auto</button>
         <button class="choice" data-v="light"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#f2f2f7"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a7aff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#e5e5ea"/></svg></span>Light</button>
         <button class="choice" data-v="dark"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#1c1c1e"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#3a3a3c"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#48484a"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#48484a"/></svg></span>Dark</button>
       </div>
@@ -147,18 +149,22 @@
   </section>
 
   <section class="pane" id="assistant">
+    <h4>Display</h4>
     <div class="group">
       <div class="row"><div class="lbl">Show the assistant as<small>The status line floats over the top of the page while it works; the panel lets you type and read the whole conversation.</small></div>
-        <div class="seg" id="panel"><button data-v="false">Status line</button><button data-v="true">Side panel</button></div></div>
+        <div class="seg" id="panel"><button data-v="false">Floating status</button><button data-v="true">Side panel</button></div></div>
       <div class="row"><div class="lbl">Speak answers out loud</div><button class="switch" id="speak"></button></div>
     </div>
-    <h4>OpenRouter</h4>
+    <h4>Model</h4>
     <div class="group">
-      <div class="row"><div class="lbl">API key<small id="keyinfo">Stored only on this Mac.</small></div><input class="field" id="key" type="password" spellcheck="false" placeholder="sk-or-…"></div>
-      <div class="row"><div class="lbl">Model<small>Any OpenRouter model with tool calling.</small></div><input class="field" id="model" spellcheck="false"></div>
+      <div class="row"><div class="lbl">Model<small id="modelinfo"></small></div><select class="field" id="modelpick"></select></div>
+      <div class="row" id="customrow"><div class="lbl">Model ID<small>Any OpenRouter model that supports tool calling.</small></div><input class="field" id="model" spellcheck="false" placeholder="provider/model"></div>
+      <div class="row"><div class="lbl">OpenRouter key<small id="keyinfo">Stored only on this Mac.</small></div>
+        <span id="keysaved" class="status">•••••••• Saved</span><button class="pb" id="keychange">Change…</button>
+        <input class="field" id="key" type="password" spellcheck="false" placeholder="sk-or-…"></div>
     </div>
     <h4>Notes for the assistant</h4>
-    <div class="group"><div class="row"><textarea class="field" id="notes" spellcheck="false" placeholder="How your sites work, e.g. “On the stock form, ‘next’ means Save & next.”"></textarea></div></div>
+    <div><textarea class="field notes" id="notes" spellcheck="false" placeholder="How your sites work, e.g. “On the stock form, ‘next’ means Save & next.”"></textarea></div>
     <p class="note">Notes are added to every request, so the assistant follows your own words for your own sites.</p>
   </section>
 
@@ -196,8 +202,8 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const I = {
-  general: '<rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M3.5 9h17M7 7h.01M9.5 7h.01"/>',
-  appearance: '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17z" fill="currentColor"/>',
+  general: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2 5.5 5.5"/><circle cx="12" cy="12" r="6.6"/>',
+  appearance: '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>',
   voice: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
   assistant: '<path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/>',
   passwords: '<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>',
@@ -230,9 +236,26 @@ $$('#accent .sw').forEach((b) => b.addEventListener('click', () => pref('accent'
 $$('#micmode .mode').forEach((b) => b.addEventListener('click', () => pref('mic_mode', b.dataset.v)));
 $$('#panel button').forEach((b) => b.addEventListener('click', () => pref('panel', b.dataset.v === 'true')));
 ['speak', 'auto_update'].forEach((k) => $('#' + k).addEventListener('click', () => pref(k, !C[k])));
+// Curated models (checked to support tool calling on OpenRouter); "Other…" takes any ID.
+const MODELS = [
+  ['deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash', 'Fastest. The default.'],
+  ['anthropic/claude-haiku-5.5', 'Claude Haiku 5.5', 'Fast and careful.'],
+  ['openai/gpt-5.6-luna-pro', 'GPT-5.6 Luna Pro', 'Fast, good at forms.'],
+  ['google/gemini-4-hydrogen', 'Gemini 4 Hydrogen', 'Balanced.'],
+  ['anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5', 'Smartest. Slower and pricier.'],
+];
+$('#modelpick').innerHTML = MODELS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('') + '<option value="">Other…</option>';
+let customModel = false;
+$('#modelpick').addEventListener('change', () => {
+  const v = $('#modelpick').value;
+  customModel = !v;
+  if (v) pref('model', v); else { render(); $('#model').focus(); }
+});
 $('#model').addEventListener('change', () => pref('model', $('#model').value));
+let changingKey = false;
+$('#keychange').addEventListener('click', () => { changingKey = true; render(); $('#key').focus(); });
 $('#notes').addEventListener('change', () => pref('instructions', $('#notes').value));
-$('#key').addEventListener('change', () => { if ($('#key').value.trim()) { send({ type: 'pref', name: 'key', value: $('#key').value.trim() }); $('#key').value = ''; } });
+$('#key').addEventListener('change', () => { if ($('#key').value.trim()) { send({ type: 'pref', name: 'key', value: $('#key').value.trim() }); $('#key').value = ''; changingKey = false; } });
 
 // Shortcut recorder: the next key combination with at least one modifier becomes the shortcut.
 const hk = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', shift: '⇧', ctrl: '⌃', control: '⌃', super: '⌘', cmd: '⌘' }[p.toLowerCase()] || p.replace(/^Key|^Digit/, ''))).join('');
@@ -274,8 +297,15 @@ function render() {
   $('#rec').textContent = recording ? 'Type shortcut…' : hk(C.hotkey);
   $('#rec').classList.toggle('recording', recording);
   if (document.activeElement !== $('#model')) $('#model').value = C.model || '';
+  const known = MODELS.find((m) => m[0] === C.model);
+  $('#modelpick').value = known && !customModel ? C.model : '';
+  $('#customrow').style.display = known && !customModel ? 'none' : '';
+  $('#modelinfo').textContent = known && !customModel ? known[2] : 'Not on the list: enter its ID below.';
+  const editingKey = changingKey || !C.hasKey;
+  $('#key').style.display = editingKey ? '' : 'none';
+  $('#keysaved').style.display = $('#keychange').style.display = editingKey ? 'none' : '';
   if (document.activeElement !== $('#notes')) $('#notes').value = C.instructions || '';
-  $('#keyinfo').textContent = C.hasKey ? 'Saved on this Mac. Paste a new one to replace it.' : 'Required. Get one at openrouter.ai/keys.';
+  $('#keyinfo').textContent = C.hasKey ? 'Stored only on this Mac.' : 'Required. Get one at openrouter.ai/keys.';
   document.documentElement.style.setProperty('--accent', ACCENTS[C.accent] || 'AccentColor');
 }
 let LOGINS = [];

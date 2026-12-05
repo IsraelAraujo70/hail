@@ -28,6 +28,8 @@ pub struct Favorite {
 pub struct Library {
     pub history: Vec<Visit>,
     pub favorites: Vec<Favorite>,
+    /// The best icon each site declared when it was last visited (touch icon first), by host.
+    pub icons: HashMap<String, String>,
     #[serde(skip)]
     dirty: bool,
 }
@@ -150,6 +152,13 @@ impl Library {
         }
     }
 
+    pub fn set_icon(&mut self, url: &str, icon: &str) {
+        if remembered(url) && remembered(icon) && self.icons.get(host(url)).map(String::as_str) != Some(icon) {
+            self.icons.insert(host(url).to_owned(), icon.to_owned());
+            self.dirty = true;
+        }
+    }
+
     pub fn is_favorite(&self, url: &str) -> bool {
         self.favorites.iter().any(|f| f.url == url)
     }
@@ -190,7 +199,9 @@ impl Library {
     /// The most visited sites, one entry per host (titled by its most visited page), for the start page.
     pub fn frequent(&self, limit: usize) -> Vec<Value> {
         let mut by_host: HashMap<&str, (u32, &Visit)> = HashMap::new();
-        for v in &self.history {
+        // Sign-in pages are steps on the way somewhere, not places people want to go back to.
+        let auth = |h: &str| ["accounts.", "login.", "auth.", "signin.", "sso.", "id."].iter().any(|p| h.starts_with(p));
+        for v in self.history.iter().filter(|v| !auth(host(&v.url))) {
             let e = by_host.entry(host(&v.url)).or_insert((0, v));
             e.0 += v.visits;
             if v.visits > e.1.visits {
@@ -203,7 +214,7 @@ impl Library {
             .take(limit)
             .map(|(h, (_, v))| {
                 let scheme = if v.url.starts_with("http://") { "http" } else { "https" };
-                json!({"url": format!("{scheme}://{h}"), "title": if v.title.is_empty() { h } else { &v.title }})
+                json!({"url": format!("{scheme}://{h}"), "title": if v.title.is_empty() { h } else { &v.title }, "icon": self.icons.get(h)})
             })
             .collect()
     }
@@ -246,6 +257,17 @@ mod tests {
         assert_eq!(f[0]["title"], "YouTube");
         assert_eq!(f[0]["url"], "https://youtube.com");
         assert_eq!(f.len(), 2);
+    }
+
+    #[test]
+    fn frequent_sites_skip_sign_in_pages_and_carry_their_icon() {
+        let mut l = lib();
+        l.visit("https://accounts.google.com/signin", "Sign In");
+        l.visit("https://accounts.google.com/signin", "Sign In");
+        l.set_icon("https://www.youtube.com/watch?v=2", "https://www.youtube.com/apple-touch-icon.png");
+        let f = l.frequent(8);
+        assert!(f.iter().all(|s| s["title"] != "Sign In"));
+        assert_eq!(f[0]["icon"], "https://www.youtube.com/apple-touch-icon.png");
     }
 
     #[test]

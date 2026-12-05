@@ -56,7 +56,7 @@ enum UserEvent {
     CloseTab(Option<usize>),
     PageLoad { tab: u64, url: String, finished: bool },
     Title { tab: u64, title: String },
-    PageInfo { tab: u64, icon: String, login: bool },
+    PageInfo { tab: u64, icon: String, touch: String, login: bool },
     FillLogin(Sender<String>),
     /// A saved login read off the UI thread, to fill into the tab it was read for.
     FillWith { tab: u64, origin: String, username: String, password: String, reply: Sender<String> },
@@ -373,13 +373,35 @@ fn simulate(files: Vec<String>, audio_tx: Sender<AudioEvent>, idle: Receiver<()>
 }
 
 /// The `vb://start/` page: favorites and the most visited sites.
-fn start_page(library: &Mutex<Library>) -> Response<std::borrow::Cow<'static, [u8]>> {
+fn start_page(shared: &Shared) -> Response<std::borrow::Cow<'static, [u8]>> {
+    let (mode, hotkey) = {
+        let c = shared.config.lock().unwrap();
+        (c.mic_mode.clone(), hotkey_label(&c.hotkey))
+    };
+    let hint = match mode.as_str() {
+        "push" => format!("Hold {hotkey} and speak, type in the address bar, or click a suggestion."),
+        "toggle" => format!("Press {hotkey} and speak, type in the address bar, or click a suggestion."),
+        _ => "Just talk, type in the address bar, or click a suggestion.".to_owned(),
+    };
     let data = {
-        let lib = library.lock().unwrap();
-        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12)})
+        let lib = shared.library.lock().unwrap();
+        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint})
     };
     let html = include_str!("start.html").replace("__DATA__", &data.to_string().replace("</", "<\\/"));
     Response::builder().header("Content-Type", "text/html; charset=utf-8").body(std::borrow::Cow::Owned(html.into_bytes())).unwrap()
+}
+
+/// "alt+Space" → "⌥Space", the way macOS writes shortcuts.
+fn hotkey_label(spec: &str) -> String {
+    spec.split('+')
+        .map(|p| match p.to_ascii_lowercase().as_str() {
+            "alt" | "option" => "⌥".to_owned(),
+            "shift" => "⇧".to_owned(),
+            "ctrl" | "control" => "⌃".to_owned(),
+            "super" | "cmd" | "command" | "meta" => "⌘".to_owned(),
+            _ => p.trim_start_matches("Key").trim_start_matches("Digit").to_owned(),
+        })
+        .collect()
 }
 
 /// The request in a start-page chip link, `vb://command/?q=Open%20YouTube` → "Open YouTube".
@@ -424,6 +446,12 @@ fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcuts_are_written_the_mac_way() {
+        assert_eq!(super::hotkey_label("alt+Space"), "⌥Space");
+        assert_eq!(super::hotkey_label("ctrl+shift+KeyK"), "⌃⇧K");
+    }
+
     #[test]
     fn start_page_chips_carry_their_request() {
         assert_eq!(super::command_link("vb://command/?q=Open%20YouTube").as_deref(), Some("Open YouTube"));
@@ -472,9 +500,11 @@ struct Tab {
 struct App {
     window: Window,
     chrome: WebView,
-    /// The voice HUD floating over the top of the page (status line mode), and its size while shown.
+    /// The voice HUD docked over the address field (status line mode), and its height while shown.
     hud: WebView,
     hud_size: Option<(u32, u32)>,
+    /// The address field's frame in the window: x, y, width, height.
+    addr: [i32; 4],
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -519,12 +549,10 @@ impl App {
 
     /// Centers the HUD over the top of the page and keeps it above the tab views.
     fn place_hud(&self) {
-        let Some((w, h)) = self.hud_size else { return };
-        let s = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
-        let [top, left, right, _] = self.insets;
-        let avail = s.width.saturating_sub(left + right);
-        let w = w.min(avail);
-        let _ = self.hud.set_bounds(rect((left + (avail - w) / 2) as i32, top as i32, w, h));
+        let Some((_, h)) = self.hud_size else { return };
+        // Over the address field (its own margins hold the shadow), so it never covers the page's header.
+        let [x, y, w, _] = self.addr;
+        let _ = self.hud.set_bounds(rect(x - 14, y - 6, w.max(200) as u32 + 28, h));
         #[cfg(target_os = "macos")]
         {
             use tao::platform::macos::WindowExtMacOS;
@@ -535,6 +563,10 @@ impl App {
 
     fn hud_ipc(&mut self, body: &str) {
         let msg: Value = serde_json::from_str(body).unwrap_or_default();
+        if msg["type"] == "cancel" {
+            self.shared.cancel.store(true, Ordering::Relaxed);
+            self.shared.log("note", "Stopped.");
+        }
         if msg["type"] != "hud" {
             return;
         }
@@ -551,7 +583,7 @@ impl App {
     fn tab_view(&self, id: u64, url: &str) -> wry::Result<WebView> {
         let p = self.shared.proxy.clone();
         let (p1, p2, p3, p4) = (p.clone(), p.clone(), p.clone(), p.clone());
-        let library = self.shared.library.clone();
+        let shared = self.shared.clone();
         child(
             &self.window,
             WebViewBuilder::new()
@@ -560,7 +592,7 @@ impl App {
                 .with_user_agent(USER_AGENT)
                 .with_back_forward_navigation_gestures(true)
                 .with_devtools(true)
-                .with_custom_protocol("vb".into(), move |_, _req: Request<Vec<u8>>| start_page(&library))
+                .with_custom_protocol("vb".into(), move |_, _req: Request<Vec<u8>>| start_page(&shared))
                 .with_on_page_load_handler(move |ev, url| {
                     drop(p1.send_event(UserEvent::PageLoad { tab: id, url, finished: matches!(ev, PageLoadEvent::Finished) }))
                 })
@@ -1121,6 +1153,10 @@ impl App {
             "insets" => {
                 let n = |k: &str| msg[k].as_u64().unwrap_or(0) as u32;
                 self.insets = [n("top"), n("left"), n("right"), n("bottom")];
+                if let Some(a) = msg["addr"].as_array() {
+                    let v = |i: usize| a.get(i).and_then(Value::as_i64).unwrap_or(0) as i32;
+                    self.addr = [v(0), v(1), v(2), v(3)];
+                }
                 self.layout();
             }
             "drag" => drop(self.window.drag_window()),
@@ -1146,17 +1182,7 @@ impl App {
                     self.close(i)
                 }
             }
-            "favorite" => {
-                let (url, title) = (self.active().url.clone(), self.active().title.clone());
-                if url.starts_with("http") {
-                    let mut lib = self.shared.library.lock().unwrap();
-                    lib.toggle_favorite(&url, &title);
-                    lib.save();
-                    drop(lib);
-                    self.push_favorites();
-                    self.push_tabs();
-                }
-            }
+            "favorite" => self.toggle_favorite(),
             "fillLogin" => {
                 let (tx, rx) = mpsc::channel();
                 self.fill_login(tx);
@@ -1190,8 +1216,24 @@ impl App {
         }
     }
 
+    fn toggle_favorite(&self) {
+        let (url, title) = (self.active().url.clone(), self.active().title.clone());
+        if url.starts_with("http") {
+            let added = {
+                let mut lib = self.shared.library.lock().unwrap();
+                let added = lib.toggle_favorite(&url, &title);
+                lib.save();
+                added
+            };
+            self.push_favorites();
+            self.push_tabs();
+            self.shared.ui(json!({"status": if added { "Added to Favorites." } else { "Removed from Favorites." }, "kind": "done"}));
+        }
+    }
+
     fn menu(&mut self, target: &EventLoopWindowTarget<UserEvent>, id: &str) {
         match id {
+            "favorite" => self.toggle_favorite(),
             "settings" => self.open_settings(target, None),
             "settings-assistant" => self.open_settings(target, Some("assistant")),
             "check-update" => {
@@ -1310,6 +1352,8 @@ fn menu() -> muda::Menu {
             &item("back", "Back", cmd, Some(Code::BracketLeft)),
             &item("forward", "Forward", cmd, Some(Code::BracketRight)),
             &item("home", "Start Page", cmd_shift, Some(Code::KeyH)),
+            &P::separator(),
+            &item("favorite", "Add to Favorites", cmd, Some(Code::KeyD)),
         ],
     )
     .unwrap();
@@ -1476,6 +1520,7 @@ fn main() -> wry::Result<()> {
         chrome: chrome_view,
         hud: hud_view,
         hud_size: None,
+        addr: [200, 8, 600, 36],
         tabs: Vec::new(),
         active: 0,
         next_id: 1,
@@ -1575,8 +1620,9 @@ fn main() -> wry::Result<()> {
                     app.shared.library.lock().unwrap().visit(&url, &t.title);
                     // The page's icon, and whether it has a login form we hold a password for.
                     let p = app.shared.proxy.clone();
+                    // Icons honor their media query, so a site's dark-mode favicon shows on a dark tab.
                     let js = agent::wrap(
-                        "({icon: ([...document.querySelectorAll('link[rel~=\"icon\"], link[rel=\"apple-touch-icon\"]')].map(l => l.href)[0] || (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : '')), login: loginForm().hasPassword})",
+                        "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const touch = ls.find(l => l.rel.startsWith('apple-touch')); const icon = ls.find(l => !l.rel.startsWith('apple-touch')) || touch; return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: loginForm().hasPassword}; })()",
                     );
                     let _ = t.view.evaluate_script_with_callback(&js, move |r| {
                         let v: Value = serde_json::from_str(&r).unwrap_or_default();
@@ -1584,8 +1630,8 @@ fn main() -> wry::Result<()> {
                             Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
                             _ => v,
                         };
-                        let icon = v["icon"].as_str().unwrap_or("").to_owned();
-                        drop(p.send_event(UserEvent::PageInfo { tab, icon, login: v["login"].as_bool().unwrap_or(false) }));
+                        let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
+                        drop(p.send_event(UserEvent::PageInfo { tab, icon, touch, login: v["login"].as_bool().unwrap_or(false) }));
                     });
                 }
                 app.push_tabs();
@@ -1597,8 +1643,9 @@ fn main() -> wry::Result<()> {
                 }
                 app.push_tabs();
             }
-            Event::UserEvent(UserEvent::PageInfo { tab, icon, login }) => {
+            Event::UserEvent(UserEvent::PageInfo { tab, icon, touch, login }) => {
                 if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
+                    app.shared.library.lock().unwrap().set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
                     t.icon = icon;
                     t.login = login && vault::origin_of(&t.url).is_some_and(|o| app.shared.login_origins.lock().unwrap().contains(&o));
                 }
