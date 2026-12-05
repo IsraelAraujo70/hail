@@ -22,11 +22,17 @@ lipo -create -output "$APP/Contents/MacOS/voice-browser" \
   target/x86_64-apple-darwin/release/voice-browser
 sed "s/__VERSION__/$VERSION/g" packaging/Info.plist > "$APP/Contents/Info.plist"
 
+# Drawn by scripts/make-icon.py; 16 and 32 px use the solid pointer, which stays legible that small.
 ICONSET=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
-  sips -z $size $size packaging/AppIcon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-  sips -z $((size * 2)) $((size * 2)) packaging/AppIcon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  for scale in 1 2; do
+    px=$((size * scale))
+    src=packaging/AppIcon.png
+    [ $px -le 32 ] && src=packaging/AppIcon-small.png
+    suffix=$([ $scale = 2 ] && echo @2x || true)
+    sips -z $px $px "$src" --out "$ICONSET/icon_${size}x${size}${suffix}.png" >/dev/null
+  done
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
