@@ -1172,7 +1172,8 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     if !rail {
         middle = middle.child(toolbar(ui, &t, sidebar_open, panel));
     }
-    if !side && ui.tabs.len() > 1 {
+    // The sidebar lists the tabs itself, so the strip only shows while it's closed.
+    if !sidebar_open && ui.tabs.len() > 1 {
         middle = middle.child(tab_strip(ui, &t));
     }
     let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
@@ -1453,12 +1454,12 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         .role("button")
         .label("Stop (Esc)")
         .help("Stop (Esc)")
-        .size(22.0, 22.0)
-        .radius(11.0)
+        .size(24.0, 24.0)
+        .radius(12.0)
         .center()
         .hover(t.hover)
         .on_press(|ui: &mut Ui| ui.cancel())
-        .child(glyph(&icons::CLOSE, 11.0, t.text2));
+        .child(glyph(&icons::CLOSE, 13.0, t.text2));
     let mut cap = row().key("hud").grow(1.0).min_w(0.0).h_full().center_y().gap(9.0).pl(14.0).pr(8.0);
     match &ui.hud {
         Hud::Listening => {
@@ -1500,7 +1501,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
                 .child(glyph(ic, 16.0, c))
                 .child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate())
                 // The expand cue: the rest of the answer is in the assistant panel.
-                .child(glyph(&icons::EXPAND, 12.0, t.text3))
+                .child(glyph(&icons::EXPAND, 13.0, t.text2))
                 .child(spacer())
                 .child(close);
         }
@@ -1850,7 +1851,7 @@ fn entry(t: &Theme, e: &Entry) -> El {
             .child(label(e.text.clone(), size::BODY, t.text).wrap())
             .child(label("Waiting for your answer — say it or type it.", size::CAPTION, t.text2)),
         Role::Step | Role::Done | Role::Note => {
-            let mut pill = row().key(key).self_start().max_w(280.0).gap(7.0).px(9.0).py(5.0).radius(8.0).fill(t.hover);
+            let mut pill = row().key(key).self_start().gap(7.0).px(9.0).py(5.0).radius(8.0).fill(t.hover);
             match e.role {
                 Role::Step => pill = pill.child(glyph(&icons::ARROW, 13.0, t.text2)),
                 Role::Done => pill = pill.child(glyph(&icons::CHECK, 13.0, t.green)),

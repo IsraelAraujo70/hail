@@ -234,7 +234,7 @@ fn push_button(t: &Theme, key: &str, title: &str, primary: bool, f: impl Fn(&mut
         .px(12.0)
         .radius(6.0)
         .center()
-        .fill(if primary { t.accent } else { t.ctl })
+        .fill(if primary { t.accent } else { t.button() })
         .border(0.5, if primary { Color::TRANSPARENT } else { t.glass_edge })
         .shadow(0.5, 1.0, t.shadow.alpha(0.08))
         .hover_brightness(1.06)
@@ -255,7 +255,7 @@ fn popup(t: &Theme, key: &str, current: &str, f: impl Fn(&mut Ui, &mut Tx) + 'st
         .gap(6.0)
         .radius(6.0)
         .center_y()
-        .fill(t.ctl)
+        .fill(t.button())
         .border(0.5, t.glass_edge)
         .shadow(0.5, 1.0, t.shadow.alpha(0.08))
         .hover_brightness(1.06)
@@ -314,9 +314,18 @@ fn choice(t: &Theme, key: &str, title: &str, on: bool, pic: El, f: impl Fn(&mut 
         .checked(on)
         .gap(7.0)
         .items_center()
-        .w(132.0)
+        .w(136.0)
         .on_press_tx(f)
-        .child(el().size(120.0, 75.0).radius(8.0).clip_rounded(8.0).border(if on { 3.0 } else { 1.0 }, if on { t.accent } else { t.glass_edge }).border_layout().child(pic))
+        .child(
+            el().size(132.0, 87.0).radius(11.0).padding(6.0).border(3.0, if on { t.accent } else { Color::TRANSPARENT }).child(
+                el().size(120.0, 75.0)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .child(pic)
+                    // The hairline goes over the art so the thumbnail's edge shows on a light group.
+                    .child(el().absolute(0.0, 0.0).size(120.0, 75.0).radius(8.0).border(1.0, t.glass_edge)),
+            ),
+        )
         .child(text(title).font(font(size::SMALL, if on { 600.0 } else { 400.0 })).color(t.text))
 }
 
@@ -354,7 +363,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
 fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, side: bool) -> El {
     let dots = row().gap(3.0).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(255, 95, 87))).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(254, 188, 46))).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(40, 200, 64)));
     let toolbar = row().h(16.0).w_full().px(6.0).gap(10.0).center_y().fill(bar).child(dots).child(el().h(7.0).grow(1.0).mr(20.0).radius(3.5).fill(page));
-    let lines = col().grow(1.0).padding(12.0).gap(6.0).fill(page).child(el().h(5.0).w(60.0).radius(2.5).fill(accent)).child(el().h(4.0).w(80.0).radius(2.0).fill(line)).child(el().h(4.0).w(56.0).radius(2.0).fill(line));
+    let lines = col().grow(1.0).padding(12.0).gap(6.0).fill(page).child(el().h(5.0).w(44.0).radius(2.5).fill(accent)).child(el().h(4.0).w(60.0).radius(2.0).fill(line)).child(el().h(4.0).w(40.0).radius(2.0).fill(line));
     let body = if side {
         row().grow(1.0).w_full().child(col().w(30.0).h_full().padding(4.0).gap(4.0).fill(bar.mix(line, 0.3)).child(el().h(5.0).w_full().radius(2.0).fill(page)).child(el().h(5.0).w_full().radius(2.0).fill(line)).child(el().h(5.0).w_full().radius(2.0).fill(line))).child(lines)
     } else {
@@ -370,7 +379,11 @@ fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, s
 // ── The window ───────────────────────────────────────────────────────────────
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    let mut t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    if t.dark {
+        // A deeper tint than the browser's, so the grouped rows stand off the window in dark mode.
+        t.tint = rgb(18, 18, 20).alpha(0.75);
+    }
     let s = &ui.settings;
     let mut bar = row().key("bar").w_full().h(56.0).center().gap(2.0).window_drag();
     for (p, name, ic) in PANES {

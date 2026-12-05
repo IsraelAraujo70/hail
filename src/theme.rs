@@ -197,6 +197,13 @@ impl Theme {
     }
 }
 
+impl Theme {
+    /// AppKit's push and pop-up button face: white in light mode, the control fill in dark.
+    pub fn button(&self) -> Color {
+        if self.dark { self.ctl } else { Color::WHITE }
+    }
+}
+
 /// A window's background: its tint over the system's sidebar vibrancy, or the same color opaque
 /// under Reduce Transparency.
 pub trait WindowFill {
