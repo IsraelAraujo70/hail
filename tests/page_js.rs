@@ -169,13 +169,19 @@ mod webkit {
         check("you taking over outlives the page dropping the overlay", page.eval(&format!("aim({go})")) == -1);
         page.eval("release()");
 
-        // A page that broke the animation APIs still gets its click and its text.
-        page.eval("(Element.prototype.animate = () => { throw new Error('nope'); }, window.matchMedia = undefined, 0)");
-        check("aiming still answers when the page broke animate and matchMedia", page.eval(&format!("aim({go})")).as_i64().unwrap() >= 0);
-        check("the click still lands there", page.eval(&format!("click({go})")) == r#"clicked "Continue""#);
+        // A page that broke the animation APIs still gets its click and its text: first animate()
+        // alone (so the glide and the press do call it), then matchMedia too.
         let email = page.eval("window.__vbEls.findIndex((e) => e.id === 'email')").as_i64().unwrap();
-        check("and so does typing", page.eval(&format!("typeText({email}, 'a@b.c', false)")) == "Email: a@b.c");
-        page.eval("release()");
+        for (broken, setup) in [
+            ("animate", "(Element.prototype.animate = () => { throw new Error('nope'); }, window.matchMedia = () => ({ matches: false }), 0)"),
+            ("animate and matchMedia", "(window.matchMedia = undefined, 0)"),
+        ] {
+            page.eval(setup);
+            check(&format!("aiming still answers when the page broke {broken}"), page.eval(&format!("aim({go})")).as_i64().unwrap() >= 0);
+            check("the click still lands there", page.eval(&format!("click({go})")) == r#"clicked "Continue""#);
+            check("and so does typing", page.eval(&format!("typeText({email}, 'a@b.c', false)")) == "Email: a@b.c");
+            page.eval("release()");
+        }
 
         // A strict style CSP (no 'unsafe-inline') blocks <style> elements, the overlay's included.
         let strict = FIXTURE.replace(r#"<meta charset="utf-8">"#, r#"<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="style-src 'nonce-abc'">"#);

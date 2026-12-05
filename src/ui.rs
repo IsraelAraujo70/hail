@@ -620,6 +620,7 @@ impl Ui {
         self.shared.listening.store(on, Ordering::Relaxed);
         if !on {
             self.shared.cancel.store(true, Ordering::Relaxed);
+            web::release_all();
         }
         self.sync_stream();
     }
