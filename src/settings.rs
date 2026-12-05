@@ -791,7 +791,7 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
     let mut skills_head = row().key("skills-head").w_full().center_y().child(heading(t, "Skills")).child(el().grow(1.0));
     if let Some(dir) = folder {
         skills_head = skills_head.child(push_button(t, "skills-folder", "Show in Finder", false, move |_, _| {
-            let _ = std::fs::create_dir_all(&dir);
+            let _ = crate::memory::private_dir(&dir);
             let _ = std::process::Command::new("open").arg(&dir).spawn();
         }));
     }

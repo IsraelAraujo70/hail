@@ -278,7 +278,9 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
             // "Cancel" answers a skill waiting for a yes, too.
-            if let Some(dropped) = shared.memory.lock().unwrap().answer(false) {
+            // (Let go of the store before logging: the log writes to it too.)
+            let dropped = shared.memory.lock().unwrap().answer(false);
+            if let Some(dropped) = dropped {
                 shared.log(Role::Note, &dropped);
             }
             shared.ui(move |ui, tx| {

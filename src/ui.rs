@@ -879,6 +879,11 @@ impl Ui {
 
     fn cancel(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
+        // Stop answers a skill waiting for a yes, too.
+        let dropped = self.shared.memory.lock().unwrap().answer(false);
+        if let Some(d) = dropped {
+            self.add_log(Role::Note, d, false);
+        }
         web::release_all();
         self.add_log(Role::Note, "Stopped.".into(), false);
         self.hide_hud();

@@ -81,7 +81,8 @@ impl Session {
         for (i, l) in self.lines.iter().enumerate().filter(|(_, l)| l.role == "user") {
             let answer: Vec<&Line> = self.lines[i + 1..].iter().take_while(|r| r.role != "user").collect();
             let steps: Vec<&str> = answer.iter().filter(|r| r.role == "step").map(|r| r.text.as_str()).collect();
-            let what = match answer.iter().find(|r| r.role != "step") {
+            let closing = answer.iter().find(|r| matches!(r.role.as_str(), "done" | "said" | "ask" | "error")).or_else(|| answer.iter().find(|r| r.role != "step"));
+            let what = match closing {
                 Some(r) if r.role == "said" => format!("said: {}", r.text),
                 Some(r) if r.role == "ask" => format!("asked the user: {} (waiting for their answer)", r.text),
                 Some(r) if r.role == "error" => format!("failed: {}", r.text),
@@ -145,6 +146,8 @@ impl Skill {
     }
 
     pub fn from_markdown(s: &str) -> Option<Skill> {
+        // Edited elsewhere, a file may have Windows line ends.
+        let s = s.replace("\r\n", "\n");
         let rest = s.strip_prefix("---\n")?;
         let (head, steps) = rest.split_once("\n---")?;
         let mut skill = Skill { name: String::new(), when: String::new(), site: String::new(), steps: steps.trim().to_owned(), enabled: true };
@@ -184,27 +187,30 @@ impl Skill {
 pub fn host_of(url: &str) -> String {
     let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // "user:pass@host": never keep what comes before the @.
+    let host = host.rsplit('@').next().unwrap_or(host);
     host.trim_start_matches("www.").to_lowercase()
 }
 
 /// Your answer to "Save the skill …?": Some(true) for a yes, Some(false) for a no, None when the
 /// words are another request. Decided here, never by the model, so only you can confirm.
 pub fn confirmation(text: &str) -> Option<bool> {
-    // A short answer made only of these words; the first one says which way it goes.
-    const YES: [&str; 10] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "save", "delete"];
-    const NO: [&str; 6] = ["no", "nope", "nah", "don", "dont", "cancel"];
-    const FILLER: [&str; 14] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "thank", "you", "keep", "not", "never", "mind"];
+    // A short answer made only of these words. "Save it" or "delete it" isn't one: said to the
+    // other question it would do the opposite.
+    const YES: [&str; 8] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm"];
+    const NO: [&str; 9] = ["no", "nope", "nah", "don", "dont", "cancel", "not", "never", "mind"];
+    const FILLER: [&str; 9] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "keep"];
     let w = words(text);
-    let first = w.first()?.as_str();
-    if w.len() > 5 || !w.iter().all(|x| YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str())) {
+    let known = |x: &String| YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str());
+    if w.is_empty() || w.len() > 5 || !w.iter().all(known) {
         return None;
     }
-    if YES.contains(&first) && !w.iter().any(|x| NO.contains(&x.as_str()) || x == "not") {
-        Some(true)
-    } else if NO.contains(&first) {
-        Some(false)
-    } else {
-        None
+    let negated = w.iter().any(|x| NO.contains(&x.as_str()));
+    match (YES.contains(&w[0].as_str()), negated) {
+        (true, false) => Some(true),
+        (false, true) if NO.contains(&w[0].as_str()) => Some(false),
+        // "yes, never mind": not a clear answer.
+        _ => None,
     }
 }
 
@@ -307,6 +313,7 @@ impl Store {
         let s = self.session(id)?.clone();
         self.current = Some(id);
         self.resume = Some(s.recent());
+        self.pending = None;
         Some(s)
     }
 
@@ -416,15 +423,18 @@ impl Store {
     /// True when it replaced one.
     fn put_skill(&mut self, old: Option<&str>, skill: Skill) -> bool {
         let old = old.unwrap_or(&skill.name).to_owned();
+        // The new file first: a failed write never costs you the old skill.
+        self.write(&format!("skills/{}", skill.file_name()), &skill.to_markdown());
         let replaced = match self.skills.iter().position(|s| s.name.eq_ignore_ascii_case(&old)) {
             Some(i) => {
                 let gone = self.skills.remove(i);
-                self.remove(&format!("skills/{}", gone.file_name()));
+                if gone.file_name() != skill.file_name() {
+                    self.remove(&format!("skills/{}", gone.file_name()));
+                }
                 true
             }
             None => false,
         };
-        self.write(&format!("skills/{}", skill.file_name()), &skill.to_markdown());
         self.skills.push(skill);
         self.skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         replaced
@@ -510,15 +520,19 @@ impl Store {
     }
 }
 
-/// Writes a file only you can read, whole or not at all: a crash mid-write leaves the old file.
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+/// Creates a folder only you can open (and its parents).
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     let mut folder = std::fs::DirBuilder::new();
     folder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-    folder.create(parent)?;
+    folder.create(dir)
+}
+
+/// Writes a file only you can read, whole or not at all: a crash mid-write leaves the old file.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    private_dir(path.parent().ok_or_else(|| std::io::Error::other("no folder"))?)?;
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create(true).truncate(true);
@@ -548,26 +562,32 @@ fn checked(text: &str, max: usize) -> Result<String, String> {
 // ── Secrets ──────────────────────────────────────────────────────────────────
 
 const PASSWORD_WORDS: [&str; 6] = ["password", "passwd", "passcode", "passphrase", "senha", "contraseña"];
-const CODE_WORDS: [&str; 9] = ["otp", "2fa", "pin", "cvv", "cvc", "one-time", "verification", "two-factor", "authenticator"];
-/// "… code is 123456", but not a zip or area code.
-const PLAIN_CODES: [&str; 4] = ["zip", "postal", "area", "country"];
+/// "my password manager is …", "click the password field": the thing, not its value.
+const PASSWORD_THINGS: [&str; 10] = ["manager", "managers", "field", "box", "reset", "page", "form", "prompt", "hint", "autofill"];
+/// Words that make a nearby number a code ("PIN 4921", "CVV: 123", "verification code 482913").
+const CODE_WORDS: [&str; 8] = ["otp", "2fa", "pin", "cvv", "cvc", "passcode", "verification", "authenticator"];
+const CODE_PHRASES: [&str; 4] = ["one time", "one-time", "two factor", "two-factor"];
+/// "… code is 123456", but not these codes, which are no secret.
+const PLAIN_CODES: [&str; 14] = ["zip", "postal", "area", "country", "title", "status", "promo", "coupon", "discount", "error", "product", "item", "sku", "issue"];
+const KEY_PREFIXES: [&str; 11] = ["sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ"];
 
 /// What kind of secret the text holds, if any.
 pub fn secret(text: &str) -> Option<&'static str> {
     find_secrets(text).first().map(|s| s.2)
 }
 
-/// The text with every secret replaced by a placeholder.
+/// The text with every secret replaced by a placeholder; overlapping secrets become one.
 pub fn redact(text: &str) -> String {
-    let mut out = text.to_owned();
-    let mut spans = find_secrets(text);
-    spans.sort_by_key(|s| std::cmp::Reverse(s.0));
-    let mut last = usize::MAX;
-    for (start, end, _) in spans {
-        if end <= last {
-            out.replace_range(start..end, "[removed]");
-            last = start;
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end, _) in find_secrets(text) {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
         }
+    }
+    let mut out = text.to_owned();
+    for (start, end) in merged.into_iter().rev() {
+        out.replace_range(start..end, "[removed]");
     }
     out
 }
@@ -602,79 +622,132 @@ fn luhn(digits: &[u8]) -> bool {
     sum % 10 == 0
 }
 
+/// Where a "key=value" or "key:value" word's value starts (None without a sign or a value).
+fn after_sign(w: &str) -> Option<usize> {
+    let i = w.rfind([':', '='])? + 1;
+    (i < w.len()).then_some(i)
+}
+
+/// Looks like a typed secret rather than a word: has a digit or a symbol, and some letter or digit.
+fn strong(w: &str) -> bool {
+    w.chars().count() >= 4 && w.chars().any(char::is_alphanumeric) && w.chars().any(|c| c.is_ascii_digit() || (!c.is_alphanumeric() && c != '-'))
+}
+
 /// Byte ranges of the secrets in `text`, and what each one is.
 fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     let mut out = Vec::new();
     let b = text.as_bytes();
-    // Card numbers: 13–19 digits, maybe grouped by spaces or dashes, that pass the Luhn check.
-    // ponytail: one greedy run per group of digits; a card glued to other digits ("4111… 12") is
-    // missed, try every 13–19 digit window of the run if that shows up.
+    // Card numbers: 13–19 digits grouped by spaces, dashes or ", " (how speech writes them) that pass
+    // the Luhn check. The longest such start of a run counts, so an expiry or CVV said right after
+    // the number ("4111 1111 1111 1111 12 28") doesn't hide it.
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_digit() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
-            let (start, mut end, mut j) = (i, i, i);
-            let mut digits = Vec::new();
+            let mut j = i;
+            let mut digits: Vec<(u8, usize)> = Vec::new();
             while j < b.len() {
                 if b[j].is_ascii_digit() {
-                    digits.push(b[j]);
+                    digits.push((b[j], j + 1));
                     j += 1;
-                    end = j;
                 } else if matches!(b[j], b' ' | b'-') && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
                     j += 1;
+                } else if b[j] == b',' && b.get(j + 1) == Some(&b' ') && b.get(j + 2).is_some_and(u8::is_ascii_digit) {
+                    j += 2;
                 } else {
                     break;
                 }
             }
-            if (13..=19).contains(&digits.len()) && luhn(&digits) {
-                out.push((start, end, "a card number"));
+            let ds: Vec<u8> = digits.iter().map(|d| d.0).collect();
+            if let Some(n) = (13..=ds.len().min(19)).rev().find(|&n| luhn(&ds[..n])) {
+                out.push((i, digits[n - 1].1, "a card number"));
             }
-            i = end.max(i + 1);
+            i = digits.last().map_or(i + 1, |d| d.1);
         } else {
             i += 1;
         }
     }
     let ws = spans(text);
     let lower: Vec<String> = ws.iter().map(|w| w.2.to_lowercase()).collect();
-    let marker = |w: &str| matches!(w, "is" | "was" | "é" | "=" | ":" | "equals" | "to");
-    // Passwords: the word, then a value after "is" / ":" / "=", or a word with a digit or symbol
-    // right after it ("password hunter2"). "the saved password, then …" is no secret.
+    let marker = |w: &str| matches!(w, "is" | "was" | "é" | "=" | ":" | "equals");
+    // To the end of the clause, from word `v` (a passphrase may be several words).
+    let clause = |v: usize| (v..ws.len()).find(|&x| text[ws[x].1..].starts_with([',', ';', '.'])).unwrap_or(ws.len() - 1);
+    // Passwords: "password is …", "password: …", "password=…", "Input[password]: …", or a
+    // secret-looking word right after it ("password hunter2"). "the saved password, then …" and
+    // "my password manager is …" are no secret.
     for (k, w) in lower.iter().enumerate() {
-        let Some(kw) = PASSWORD_WORDS.iter().find(|p| w.starts_with(*p)) else { continue };
-        let tail = &w[kw.len()..];
-        let value = if tail.starts_with(':') || tail.starts_with('=') {
-            Some(k + 1)
+        let Some(at) = PASSWORD_WORDS.iter().find_map(|p| w.find(p).map(|i| i + p.len())) else { continue };
+        let tail = &w[at..];
+        let orig = ws[k].2;
+        let next = lower.get(k + 1).map(String::as_str).unwrap_or("");
+        let start = if tail.contains([':', '=']) {
+            match after_sign(orig) {
+                Some(off) => Some(ws[k].0 + off),
+                None => ws.get(k + 1).map(|n| n.0),
+            }
+        } else if tail.starts_with("'s") || tail.starts_with("’s") {
+            ws.get(k + 1).map(|n| n.0)
+        } else if PASSWORD_THINGS.contains(&next) {
+            None
+        } else if let Some(p) = lower[k + 1..].iter().take(3).position(|x| marker(x)) {
+            ws.get(k + p + 2).map(|n| n.0)
+        } else if next == "to" && lower.get(k + 2).is_some_and(|v| strong(v)) {
+            Some(ws[k + 2].0)
+        } else if strong(next) {
+            Some(ws[k + 1].0)
         } else {
-            lower[k + 1..].iter().take(3).position(|x| marker(x)).map(|p| k + p + 2).or_else(|| {
-                let next = lower.get(k + 1)?;
-                (next.chars().any(|c| c.is_ascii_digit()) || next.chars().any(|c| !c.is_alphanumeric() && c != '-')).then_some(k + 1)
-            })
+            None
         };
-        if let Some(v) = value.filter(|v| *v < ws.len()) {
-            // To the end of the clause.
-            let last = (v..ws.len()).find(|&x| text[ws[x].1..].starts_with([',', ';', '.'])).unwrap_or(ws.len() - 1);
-            out.push((ws[v].0, ws[last].1, "a password"));
+        if let Some(start) = start {
+            let from = (k..ws.len()).find(|&x| ws[x].1 > start).unwrap_or(k);
+            out.push((start, ws[clause(from)].1, "a password"));
         }
     }
-    // One-time codes and PINs: a 3–8 digit number in a sentence about codes.
-    let digits = |w: &str| (3..=8).contains(&w.len()) && w.bytes().all(|c| c.is_ascii_digit());
-    // "CVV: 123" and "Security code: 4821" are how a filled field reads in the conversation.
-    let bare = |w: &str| w.trim_end_matches(':').to_owned();
+    // One-time codes and PINs: 3–8 digits ("482913", "482-913", "CVV:123", or "4 9 2 1" spoken)
+    // right after a code word, or after "code is" / "code:" unless it's a zip, title, … code.
+    let code_digits = |w: &str| {
+        let d: String = w.chars().filter(|c| *c != '-').collect();
+        (3..=8).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()) && !w.starts_with('-') && !w.ends_with('-')
+    };
     let plain = |k: usize| PLAIN_CODES.contains(&lower[k].as_str());
-    let about_codes = lower.iter().map(|w| bare(w)).any(|w| CODE_WORDS.iter().any(|c| w == *c || w.starts_with(&format!("{c}-")))) || text.to_lowercase().contains("one time");
-    for (k, w) in lower.iter().enumerate() {
-        let code_is = (k >= 2 && marker(&lower[k - 1]) && lower[k - 2].starts_with("code") && !(k >= 3 && plain(k - 3)))
-            || (k >= 1 && lower[k - 1].ends_with(':') && bare(&lower[k - 1]) == "code" && !(k >= 2 && plain(k - 2)));
-        if digits(w) && (about_codes || code_is) {
-            out.push((ws[k].0, ws[k].1, "a one-time code"));
+    let mut k = 0;
+    while k < ws.len() {
+        let w = &lower[k];
+        // Offsets come from the word as written: lowercasing can change a word's length in bytes.
+        let orig = ws[k].2;
+        let sign = after_sign(orig);
+        let value = sign.map_or(orig, |i| &orig[i..]);
+        // Spoken digits one by one: "4 9 2 1".
+        let run = (k..ws.len()).take_while(|&x| lower[x].len() == 1 && lower[x].bytes().all(|c| c.is_ascii_digit())).count();
+        let (is_code, last) = if run >= 4 { (true, k + run - 1) } else { (code_digits(value), k) };
+        if is_code {
+            let mut before: Vec<String> = lower[k.saturating_sub(3)..k].to_vec();
+            if let Some(i) = sign {
+                before.push(orig[..i].to_lowercase());
+            }
+            let near = before.join(" ");
+            let about_codes = words(&near).iter().any(|t| CODE_WORDS.contains(&t.as_str())) || CODE_PHRASES.iter().any(|p| near.contains(p));
+            let prev = |n: usize| (k >= n).then(|| lower[k - n].as_str());
+            let code_is = (prev(1).is_some_and(marker) && prev(2).is_some_and(|c| c.starts_with("code")) && !(k >= 3 && plain(k - 3)))
+                || (prev(1).is_some_and(|c| c == "code:") && !(k >= 2 && plain(k - 2)))
+                || (sign.is_some() && w.starts_with("code") && !(k >= 1 && plain(k - 1)));
+            if about_codes || code_is {
+                let start = ws[k].0 + sign.unwrap_or(0);
+                out.push((start, ws[last].1, "a one-time code"));
+            }
         }
+        k = last + 1;
     }
-    // API keys and tokens: a long run of letters and digits in mixed case, or a known key prefix.
-    for (s, e, w) in &ws {
-        let token = w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        let mixed = w.len() >= 24 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_ascii_lowercase()) && w.chars().any(|c| c.is_ascii_uppercase());
-        let prefixed = w.len() >= 16 && ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA"].iter().any(|p| w.starts_with(p));
+    // API keys and tokens, alone or after "KEY=": a long run of letters and digits in mixed case,
+    // or a known key prefix (JWTs start with "eyJ").
+    for (s, _, w) in &ws {
+        let off = after_sign(w).unwrap_or(0);
+        let v = &w[off..];
+        let jwt = v.starts_with("eyJ") && v.matches('.').count() == 2;
+        let token = v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (jwt && c == '.'));
+        let mixed = v.len() >= 24 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_lowercase()) && v.chars().any(|c| c.is_ascii_uppercase());
+        let prefixed = v.len() >= 16 && KEY_PREFIXES.iter().any(|p| v.starts_with(p));
         if token && (mixed || prefixed) {
-            out.push((*s, *e, "a key or token"));
+            out.push((s + off, s + w.len(), "a key or token"));
         }
     }
     out.sort_by_key(|s| s.0);
@@ -813,6 +886,26 @@ mod tests {
             ("CVV: 123", "a one-time code"),
             ("Security code: 4821", "a one-time code"),
             ("Password: correct horse", "a password"),
+            // From the cross-family review: how speech-to-text and filled fields really read.
+            ("password=hunter2", "a password"),
+            ("password:correcthorse", "a password"),
+            ("my password's sunshine", "a password"),
+            ("Input[password]: correct horse", "a password"),
+            ("new-password: correct horse", "a password"),
+            ("change my password to Tr0ub4dor&3", "a password"),
+            ("card 4111 1111 1111 1111 12/28", "a card number"),
+            ("card 4111 1111 1111 1111 12 28", "a card number"),
+            ("card 4111 1111 1111 1111 123", "a card number"),
+            ("4111, 1111, 1111, 1111", "a card number"),
+            ("Security code (CVV): 123", "a one-time code"),
+            ("CVC/CVV: 123", "a one-time code"),
+            ("CVV:123", "a one-time code"),
+            ("my verification code is 123-456", "a one-time code"),
+            ("my PIN is 4 9 2 1", "a one-time code"),
+            ("your one-time code: 552019", "a one-time code"),
+            ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGVzdHNpZ25hdHVyZQ", "a key or token"),
+            ("API_KEY=sk-or-v1-abcdef0123456789abcdef", "a key or token"),
+            ("sk_live_abcdef0123456789abcdef", "a key or token"),
         ];
         let mut s = Store::default();
         for (text, what) in refused {
@@ -832,11 +925,23 @@ mod tests {
             "the model is deepseek/deepseek-v4.1-flash",
             "Zip code: 90210",
             "Issue: 300",
+            "my password manager is Bitwarden",
+            "click the password field to sign in",
+            "use the saved password to log in",
+            "fill password & click Sign in",
+            "the title code is 1234",
+            "Title code: 300",
+            "pin the comic issue 123",
+            "one time fee of 500 dollars",
         ] {
             assert_eq!(secret(fine), None, "{fine}");
         }
         assert_eq!(redact("type 4111111111111111 in the card field"), "type [removed] in the card field");
         assert_eq!(redact("my password is hunter2, then sign in"), "my password is [removed], then sign in");
+        assert_eq!(redact("my password is hunter2 and my card is 4111 1111 1111 1111"), "my password is [removed]", "overlapping secrets go together");
+        assert_eq!(redact("Password: hunter2. CVV: 123"), "Password: [removed]. CVV: [removed]");
+        assert_eq!(redact("Ünïcödé PASSWORD: ÄBC123"), "Ünïcödé PASSWORD: [removed]");
+        assert_eq!(host_of("https://user:hunter2@Example.com/login"), "example.com", "no credentials from a URL");
         let mut s = Store::default();
         s.record("user", "my code is 123456 for the one-time login", false, "");
         assert_eq!(s.sessions[0].lines[0].text, "my code is [removed] for the one-time login", "conversations are redacted too");
@@ -853,6 +958,7 @@ mod tests {
         s.record("user", "what is this page about?", true, "");
         s.record("said", "A tech news site.", false, "");
         s.record("user", "title code fan", true, "");
+        s.record("note", "Didn't save the skill “x”", false, "");
         s.record("ask", "Which Fantastic Four?", false, "");
         let id = s.sessions[0].id;
         s.new_conversation();
@@ -909,17 +1015,19 @@ mod tests {
         assert_eq!(md, "---\nname: register comic\nwhen: adding a comic to the stock form\nsite: 127.0.0.1:8765\n---\n1. Title code, issue, grade, price come in that order.\n2. Fill each field, then click Save & next.\n");
         assert_eq!(Skill::from_markdown(&md), Some(comic()));
         assert_eq!(Skill::from_markdown("no front matter"), None);
+        assert_eq!(Skill::from_markdown(&md.replace('\n', "\r\n")), Some(comic()), "Windows line ends");
     }
 
     #[test]
     fn only_a_short_yes_or_no_answers_a_skill_question() {
-        for yes in ["yes", "Yes.", "yeah, save it", "ok", "sure, go ahead", "confirm", "yes please", "delete it"] {
+        for yes in ["yes", "Yes.", "yeah, do it", "ok", "sure, go ahead", "confirm", "yes please"] {
             assert_eq!(confirmation(yes), Some(true), "{yes}");
         }
-        for no in ["no", "No thanks", "don't", "don't save it", "nope", "cancel", "no, keep it"] {
+        for no in ["no", "No thanks", "don't", "don't do it", "nope", "cancel", "no, keep it", "never mind"] {
             assert_eq!(confirmation(no), Some(false), "{no}");
         }
-        for other in ["", "open hacker news", "yes and open youtube", "save this as a skill", "register comic FAN2 12", "ok google search the weather in lisbon", "sure not"] {
+        // "save it" to "Delete the skill?" would delete it: only yes and no words count.
+        for other in ["", "save it", "delete it", "yes, never mind", "open hacker news", "yes and open youtube", "save this as a skill", "register comic FAN2 12", "ok google search the weather in lisbon", "sure not"] {
             assert_eq!(confirmation(other), None, "{other}");
         }
     }
@@ -938,8 +1046,13 @@ mod tests {
     }
 
     #[test]
-    fn a_new_conversation_drops_a_skill_waiting_for_a_yes() {
+    fn a_new_or_continued_conversation_drops_a_skill_waiting_for_a_yes() {
         let mut s = Store::default();
+        s.record("user", "a", false, "");
+        let id = s.current.unwrap();
+        s.propose_save(comic()).unwrap();
+        s.continue_session(id);
+        assert!(!s.has_pending());
         s.propose_save(comic()).unwrap();
         s.new_conversation();
         assert!(!s.has_pending());
