@@ -143,7 +143,174 @@ function click(i) {
     el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
   }
   if (el.isConnected) el.click();
+  tap();
   return 'clicked "' + what + '"';
+}
+
+// ── The assistant's hands on the page ──────────────────────────────────────────
+// While the assistant acts, the page glows at its edge and its own cursor glides onto what it
+// clicks or types into, with a ring around it. All of it lives in one host node at the end of
+// <html> with a closed shadow root: the pointer goes through it (pointer-events: none, held by an
+// inline !important no page stylesheet outranks), so the user's clicks, elementFromPoint and the
+// snapshot never meet it; it has no text; and after it's added nothing outside the shadow root
+// changes, so pageState's MutationObserver never sees it move. It's built node by node and styled
+// with a constructed sheet, so a strict style CSP or Trusted Types don't stop it; anything a page
+// broke in the drawing never stops the action itself. Its state is in window.__vbHands.
+const HANDS_CSS = `
+* { pointer-events: none !important; box-sizing: border-box; }
+.glow { position: fixed; inset: 0; opacity: 0; transition: opacity .25s ease;
+  box-shadow: inset 0 0 0 2px rgba(123,92,255,.9), inset 0 0 0 4px rgba(127,227,255,.35),
+    inset 0 0 34px 8px rgba(106,76,245,.32), inset 0 0 110px 16px rgba(79,141,255,.16); }
+.glow.on { opacity: 1; animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: .7; } }
+.ring { position: fixed; left: 0; top: 0; opacity: 0; transition: opacity .18s ease;
+  box-shadow: 0 0 0 2px rgba(127,227,255,.95), 0 0 0 6px rgba(123,92,255,.28), 0 0 22px 6px rgba(106,76,245,.35); }
+.cursor { position: fixed; left: 0; top: 0; width: 26px; height: 26px; opacity: 0; transition: opacity .15s ease;
+  filter: drop-shadow(0 2px 3px rgba(27,18,80,.4)); }
+@media (prefers-reduced-motion: reduce) { .glow.on { animation: none; } }`;
+const CURSOR_PATHS = [
+  { d: 'M3 2.5V20l4.6-4.2 3.2 7.2 3.2-1.4-3.1-7 6.3-.4z', fill: '#5b5cff', stroke: '#fff', 'stroke-width': '1.6', 'stroke-linejoin': 'round' },
+  { d: 'M5 6.6v9l2.4-2.2', fill: 'none', stroke: '#9fe8ff', 'stroke-width': '1.2', 'stroke-linecap': 'round' },
+];
+
+function hands() {
+  const h = window.__vbHands;
+  if (h && h.host.isConnected) return h;
+  const host = document.createElement('vb-assistant');
+  // Nowhere to draw (an SVG or XML document): the caller acts without the show.
+  if (!document.documentElement || !(host instanceof HTMLElement)) throw new Error('no page to draw on');
+  host.setAttribute('aria-hidden', 'true');
+  host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;contain:strict!important';
+  const root = host.attachShadow({ mode: 'closed' });
+  try {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(HANDS_CSS);
+    root.adoptedStyleSheets = [sheet];
+  } catch (e) {
+    const style = document.createElement('style');
+    style.textContent = HANDS_CSS;
+    root.append(style);
+  }
+  const div = (cls) => Object.assign(document.createElement('div'), { className: cls });
+  const svgNode = (tag, attrs) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  };
+  // Sized in its attributes too, so even unstyled it stays a cursor.
+  const cursor = svgNode('svg', { class: 'cursor', viewBox: '0 0 26 26', width: '26', height: '26' });
+  for (const p of CURSOR_PATHS) cursor.append(svgNode('path', p));
+  const glow = div('glow');
+  const ring = div('ring');
+  root.append(glow, ring, cursor);
+  document.documentElement.appendChild(host);
+  // A page that dropped the old node (re-rendering <html>) doesn't undo you taking over.
+  const fresh = { host, glow, ring, cursor, x: null, y: null, active: false, tookOver: !!(h && h.tookOver) };
+  window.__vbHands = fresh;
+  // So the end of a request can let go of every tab without loading these helpers into each one.
+  window.__vbRelease = release;
+  if (!window.__vbTakeOver) {
+    // You take over: your own click or key press in the page (a pointer, the keyboard, or VoiceOver,
+    // whose press is a click with no pointerdown; never the page's script or the assistant's
+    // synthetic events) puts its hands down, and the request stops at its next step.
+    window.__vbTakeOver = (e) => {
+      const now = window.__vbHands;
+      if (e.isTrusted && now && now.active) {
+        now.tookOver = true;
+        lift(now);
+      }
+    };
+    for (const type of ['pointerdown', 'keydown', 'click']) addEventListener(type, window.__vbTakeOver, true);
+  }
+  return fresh;
+}
+
+function lift(h) {
+  h.active = false;
+  h.glow.classList.remove('on');
+  h.ring.style.opacity = '0';
+  h.cursor.style.opacity = '0';
+}
+
+function reducedMotion() {
+  try {
+    return matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (e) {
+    return true;
+  }
+}
+
+// Before each action: the glow, and for element i its cursor gliding there and a ring around it.
+// Returns how long to wait before acting, or -1 when you took over since the assistant began.
+function aim(i) {
+  if (tookOver()) return -1;
+  let h;
+  try {
+    h = hands();
+  } catch (e) {
+    return 0;
+  }
+  h.active = true;
+  h.glow.classList.add('on');
+  if (i == null) return 0;
+  const el = target(i);
+  try {
+    return glide(h, el);
+  } catch (e) {
+    return 0;
+  }
+}
+
+function glide(h, el) {
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const r = el.getBoundingClientRect();
+  const x = Math.min(Math.max(r.left + r.width / 2, 4), innerWidth - 4);
+  const y = Math.min(Math.max(r.top + r.height / 2, 4), innerHeight - 4);
+  const pad = 4;
+  const radius = Math.min(parseFloat(getComputedStyle(el).borderTopLeftRadius) || 6, r.height / 2) + pad;
+  Object.assign(h.ring.style, { width: r.width + 2 * pad + 'px', height: r.height + 2 * pad + 'px', borderRadius: radius + 'px',
+    transform: 'translate(' + (r.left - pad) + 'px,' + (r.top - pad) + 'px)', transitionDelay: '0s', opacity: '1' });
+  // The first time, it drifts in from below and to the right, toward where you are.
+  const from = h.x == null ? [x + 60, y + 80] : [h.x, h.y];
+  // 200 ms for the next field down a form, up to 320 ms across the page: short, so it stays fast.
+  const ms = Math.round(200 + Math.min(120, Math.hypot(x - from[0], y - from[1]) * 0.3));
+  const to = 'translate(' + x + 'px,' + y + 'px)';
+  h.cursor.style.transform = to;
+  h.cursor.style.opacity = '1';
+  h.x = x;
+  h.y = y;
+  // With Reduce Motion it doesn't travel; the ring still fades in before the action.
+  if (reducedMotion()) return 120;
+  h.cursor.animate([{ transform: 'translate(' + from[0] + 'px,' + from[1] + 'px)' }, { transform: to }], { duration: ms, easing: 'cubic-bezier(.3,.7,.2,1)' });
+  return ms;
+}
+
+// Whether you clicked or typed in the page since the assistant put its hands on it.
+function tookOver() {
+  return !!(window.__vbHands && window.__vbHands.tookOver);
+}
+
+// The click or keystroke landing: the cursor presses and the ring lets go. Only for show.
+function tap() {
+  const h = window.__vbHands;
+  if (!h || !h.active) return;
+  try {
+    Object.assign(h.ring.style, { transitionDelay: '.45s', opacity: '0' });
+    if (!reducedMotion()) h.cursor.animate([{ scale: '1' }, { scale: '.82' }, { scale: '1' }], { duration: 220, easing: 'ease-out' });
+  } catch (e) {
+    // A page that broke animate() just gets no press.
+  }
+}
+
+// The request ended, or you stopped it: everything fades out and the next request starts fresh.
+function release() {
+  const h = window.__vbHands;
+  if (h) {
+    lift(h);
+    h.tookOver = false;
+    h.x = h.y = null;
+  }
+  return 'released';
 }
 
 function key(el, name) {
@@ -171,6 +338,7 @@ function typeText(i, text, submit) {
   const el = target(i);
   const what = nameOf(el);
   el.scrollIntoView({ block: 'center' });
+  tap();
 
   // select2: open it and type into its search box; the results show up in the next page state.
   const s2 = select2Of(el);

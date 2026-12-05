@@ -1,0 +1,197 @@
+//! page.js in a real WebKit view: the assistant's cursor, ring and glow never reach the page
+//! snapshot, never take a click, and never look like a DOM change to the page. A plain `main`
+//! (harness = false) because WebKit runs on the main thread; the view is never put in a window, so
+//! nothing shows on screen or takes focus.
+
+#[cfg(target_os = "macos")]
+fn main() {
+    webkit::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+mod webkit {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSRunLoop, NSString, NSURL};
+    use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+    use serde_json::Value;
+
+    const PAGE_JS: &str = include_str!("../src/page.js");
+
+    /// A page that fights back: its stylesheet tries to make everything clickable and on top.
+    const FIXTURE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Fixture</title>
+<style>
+  * { pointer-events: auto !important; }
+  html > * { z-index: 3 !important; position: relative; }
+  body { margin: 0; font: 14px -apple-system; }
+  header { display: flex; gap: 12px; padding: 12px; }
+  main { padding: 12px; height: 1400px; }
+  button, input { font: inherit; padding: 6px 10px; }
+</style></head><body>
+<header><button id="signin">Sign in</button><a href="#about">About</a></header>
+<main>
+  <p>Welcome aboard. This page has a form.</p>
+  <label for="email">Email</label> <input id="email" type="email">
+  <label for="pw">Password</label> <input id="pw" type="password">
+  <button id="go" style="border-radius: 14px">Continue</button>
+</main>
+</body></html>"##;
+
+    struct Page {
+        view: Retained<WKWebView>,
+    }
+
+    fn spin(secs: f64) {
+        // SAFETY: the main thread's run loop, from the main thread.
+        unsafe { NSRunLoop::currentRunLoop().runMode_beforeDate(NSDefaultRunLoopMode, &NSDate::dateWithTimeIntervalSinceNow(secs)) };
+    }
+
+    impl Page {
+        fn load(mtm: MainThreadMarker, html: &str) -> Page {
+            let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(900.0, 700.0));
+            // SAFETY: plain WebKit calls on the main thread with valid arguments.
+            let view = unsafe {
+                let config = WKWebViewConfiguration::new(mtm);
+                let view = WKWebView::initWithFrame_configuration(mtm.alloc(), frame, &config);
+                view.loadHTMLString_baseURL(&NSString::from_str(html), NSURL::URLWithString(&NSString::from_str("https://fixture.test/")).as_deref());
+                view
+            };
+            let page = Page { view };
+            let start = Instant::now();
+            // SAFETY: as above.
+            while unsafe { page.view.isLoading() } || page.eval("document.readyState") != "complete" {
+                assert!(start.elapsed() < Duration::from_secs(20), "the fixture never finished loading");
+                spin(0.02);
+            }
+            page
+        }
+
+        /// Runs `expr` with the page helpers, wrapped as `agent::wrap` does, and returns its value.
+        fn eval(&self, expr: &str) -> Value {
+            let js = format!("JSON.stringify((function(){{try{{{PAGE_JS}\nreturn ({expr});}}catch(e){{return {{__error: String(e && e.message || e)}};}}}})())");
+            let out: Rc<RefCell<Option<Result<String, String>>>> = Rc::default();
+            let slot = out.clone();
+            let done = RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+                // SAFETY: WebKit hands back a live object (or null) for the duration of the call.
+                let text = unsafe { value.as_ref() }.and_then(|v| v.downcast_ref::<NSString>()).map(|s| s.to_string());
+                let err = unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string());
+                *slot.borrow_mut() = Some(match (text, err) {
+                    (Some(t), _) => Ok(t),
+                    (None, Some(e)) => Err(e),
+                    (None, None) => Ok("null".into()),
+                });
+            });
+            // SAFETY: main thread; the block outlives the call (WebKit retains it).
+            unsafe { self.view.evaluateJavaScript_completionHandler(&NSString::from_str(&js), Some(&done)) };
+            let start = Instant::now();
+            loop {
+                if let Some(r) = out.borrow_mut().take() {
+                    let v: Value = serde_json::from_str(&r.unwrap_or_else(|e| panic!("{expr}: {e}"))).unwrap();
+                    assert!(v.get("__error").is_none(), "{expr} threw: {}", v["__error"]);
+                    return v;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{expr} never answered");
+                spin(0.01);
+            }
+        }
+    }
+
+    fn check(what: &str, ok: bool) {
+        assert!(ok, "FAILED: {what}");
+        println!("ok - {what}");
+    }
+
+    pub fn run() {
+        let mtm = MainThreadMarker::new().expect("runs on the main thread");
+        let page = Page::load(mtm, FIXTURE);
+        page.eval("(document.getElementById('pw').value = 'hunter2', 0)");
+
+        let before = page.eval("snapshot()");
+        let signin = page.eval("window.__vbEls.findIndex((e) => e.id === 'signin')").as_i64().unwrap();
+        let go = page.eval("window.__vbEls.findIndex((e) => e.id === 'go')").as_i64().unwrap();
+        check("the fixture lists its controls", signin >= 0 && go >= 0 && before["elements"].as_array().unwrap().len() >= 5);
+
+        let wait = page.eval(&format!("aim({signin})")).as_i64().unwrap();
+        check("aiming waits for the glide (200 to 320 ms, or 120 ms with Reduce Motion)", (200..=320).contains(&wait) || wait == 120);
+        check("the overlay is in the page", page.eval("document.querySelectorAll('vb-assistant').length") == 1);
+        check("the glow is on", page.eval("window.__vbHands.glow.classList.contains('on')") == true);
+
+        let during = page.eval("snapshot()");
+        check("the snapshot lists the same elements with the cursor over one", during["elements"] == before["elements"]);
+        check("the snapshot reads the same text", during["text"] == before["text"]);
+        check("the snapshot never mentions the overlay", !during.to_string().to_lowercase().contains("vb-assistant"));
+        let shown = during.to_string();
+        check("a password stays out of the snapshot", shown.contains(r#"input[password] \"Password\" filled"#) && !shown.contains("hunter2"));
+
+        let hit = |sel: &str| page.eval(&format!("(() => {{ const b = document.querySelector('{sel}'); const r = b.getBoundingClientRect(); return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === b; }})()"));
+        check("a click under the cursor lands on the page's button", hit("#signin") == true);
+        check("a click inside the ring lands on the page's button", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0 && hit("#go") == true);
+        // clientWidth/Height, not innerWidth/Height: with a mouse plugged in (CI) macOS shows a fixed
+        // scroll bar, and a point on it hits no element at all.
+        let (w, h) = ("document.documentElement.clientWidth", "document.documentElement.clientHeight");
+        for (x, y) in [("1".to_owned(), "1".to_owned()), (format!("{w} - 2"), format!("{h} / 2")), (format!("{w} / 2"), format!("{h} - 2"))] {
+            check(&format!("a click on the glowing edge ({x}, {y}) reaches the page"), page.eval(&format!("document.elementFromPoint({x}, {y}).tagName !== 'VB-ASSISTANT'")) == true);
+        }
+        check("the page's stylesheet can't make the overlay clickable", page.eval("getComputedStyle(document.querySelector('vb-assistant')).pointerEvents") == "none");
+
+        let changed = page.eval("window.__vbLastChange");
+        page.eval(&format!("aim({signin})"));
+        spin(0.4);
+        check("moving the cursor isn't a DOM change to the page", page.eval("window.__vbLastChange") == changed);
+
+        check("the assistant's own click doesn't count as you taking over", page.eval(&format!("click({signin})")) == r#"clicked "Sign in""#);
+        page.eval("(document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true })), 0)");
+        check("nor does a key event the page's script makes", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0);
+
+        // A real click (isTrusted) can't be made from script; the live run covers it. Its effect:
+        page.eval("(window.__vbHands.tookOver = true, 0)");
+        check("after you take over, the next action is refused", page.eval(&format!("aim({go})")) == -1);
+        check("and the agent can see it between steps", page.eval("tookOver()") == true);
+        check("release puts the hands down", page.eval("window.__vbRelease()") == "released" && page.eval("window.__vbHands.glow.classList.contains('on')") == false);
+        check("and forgets you took over", page.eval("tookOver()") == false);
+        check("and the next request starts fresh", page.eval(&format!("aim({go})")).as_i64().unwrap() > 0);
+        page.eval("release()");
+        check("the page still has one overlay", page.eval("document.querySelectorAll('vb-assistant').length") == 1);
+
+        // A framework re-rendering <html> drops the overlay after you took over.
+        page.eval(&format!("aim({go})"));
+        page.eval("(window.__vbHands.tookOver = true, document.querySelector('vb-assistant').remove(), 0)");
+        check("you taking over outlives the page dropping the overlay", page.eval(&format!("aim({go})")) == -1);
+        page.eval("release()");
+
+        // A page that broke the animation APIs still gets its click and its text: first animate()
+        // alone (so the glide and the press do call it), then matchMedia too.
+        let email = page.eval("window.__vbEls.findIndex((e) => e.id === 'email')").as_i64().unwrap();
+        for (broken, setup) in [
+            ("animate", "(Element.prototype.animate = () => { throw new Error('nope'); }, window.matchMedia = () => ({ matches: false }), 0)"),
+            ("animate and matchMedia", "(window.matchMedia = undefined, 0)"),
+        ] {
+            page.eval(setup);
+            check(&format!("aiming still answers when the page broke {broken}"), page.eval(&format!("aim({go})")).as_i64().unwrap() >= 0);
+            check("the click still lands there", page.eval(&format!("click({go})")) == r#"clicked "Continue""#);
+            check("and so does typing", page.eval(&format!("typeText({email}, 'a@b.c', false)")) == "Email: a@b.c");
+            page.eval("release()");
+        }
+
+        // A strict style CSP (no 'unsafe-inline') blocks <style> elements, the overlay's included.
+        let strict = FIXTURE.replace(r#"<meta charset="utf-8">"#, r#"<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="style-src 'nonce-abc'">"#);
+        let csp = Page::load(mtm, &strict);
+        let first = csp.eval("snapshot().elements.length");
+        check("the CSP page lists its controls", first.as_i64().unwrap() >= 5);
+        csp.eval("aim(0)");
+        check("under a strict CSP the cursor stays cursor-sized", csp.eval("window.__vbHands.cursor.getBoundingClientRect().width <= 30") == true);
+        check("and the edge still glows", csp.eval("getComputedStyle(window.__vbHands.glow).boxShadow !== 'none'") == true);
+        check("and the page's elements are all still there", csp.eval("snapshot().elements.length") == first);
+        println!("page.js: all checks passed");
+    }
+}
