@@ -649,12 +649,8 @@ fn main() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(8));
                 // By now a helper that installed this version has seen it confirm and left, so the
-                // bundle may take the new name. Not during an update the user already started.
-                shared.ui(|ui, _| {
-                    if ui.update_state != ui::UpdateState::Working {
-                        updater::adopt_name();
-                    }
-                });
+                // bundle may take the new name.
+                updater::adopt_name();
                 loop {
                     shared.ui(|ui, _| {
                         if ui.prefs.auto_update {

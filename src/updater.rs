@@ -141,7 +141,8 @@ pub fn install_target(executable: &Path) -> Result<PathBuf, String> {
 }
 
 /// Where this process's bundle lives now: the path [`adopt_name`] renamed it to, else the enclosing
-/// .app of the executable. macOS keeps reporting the launch path after a rename.
+/// .app of the executable. After a rename `current_exe` fails (std canonicalizes the launch path,
+/// which no longer exists), so after startup this is the only way to the bundle.
 pub fn current_target() -> Result<PathBuf, String> {
     match RENAMED.get() {
         Some(bundle) => Ok(bundle.clone()),
@@ -153,18 +154,17 @@ static RENAMED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Where a bundle should move to become `Hail.app`, if it should. Only a bundle still called
 /// `Voice Browser.app` moves, never a name the user picked, and never onto an existing `Hail.app`.
-/// Never while the stage exists: from the swap until the helper deletes the stage, the helper may
-/// still move the bundle at `target` back out to restore the previous version, so the bundle must
-/// stay where the helper put it. Once the stage is gone the helper has finished.
-fn adopted_name(bundle: &Path, stage_exists: bool, hail_exists: bool) -> Option<PathBuf> {
+/// Never while someone else holds the stage (`staged`): from the swap until the helper deletes the
+/// stage, the helper may still move the bundle at `target` back out to restore the previous
+/// version, and a download in progress will hand the helper this path, so the bundle must stay put.
+fn adopted_name(bundle: &Path, staged: bool, hail_exists: bool) -> Option<PathBuf> {
     let dir = bundle.parent()?;
-    (bundle.file_name()? == LEGACY_APP && !stage_exists && !hail_exists).then(|| dir.join(APP))
+    (bundle.file_name()? == LEGACY_APP && !staged && !hail_exists).then(|| dir.join(APP))
 }
 
 /// Renames this process's bundle from `Voice Browser.app` to `Hail.app` (see [`adopted_name`]).
-/// The UI calls it once, a few seconds after startup, after [`confirm_start`] and while no update
-/// of its own is running. A folder this user can't write to keeps the old name: the rename fails
-/// and nothing changes.
+/// The UI calls it once, a few seconds after startup, after [`confirm_start`]. A folder this user
+/// can't write to keeps the old name: taking the lock fails and nothing changes.
 pub fn adopt_name() {
     let Ok(bundle) = current_target() else { return };
     if let Some(renamed) = adopt_in(&bundle) {
@@ -175,8 +175,15 @@ pub fn adopt_name() {
 
 fn adopt_in(bundle: &Path) -> Option<PathBuf> {
     let stage = stage_dir(bundle).ok()?;
-    let renamed = adopted_name(bundle, stage.exists(), bundle.with_file_name(APP).exists())?;
-    fs::rename(bundle, &renamed).ok().map(|()| renamed)
+    // The stage is also the install lock (see [`prepare`]): while this holds it, no helper and no
+    // download can start on the old path. Already taken means an update is in flight: next launch.
+    let locked = fs::create_dir(&stage).is_ok();
+    let renamed = adopted_name(bundle, !locked, bundle.with_file_name(APP).exists())
+        .filter(|renamed| fs::rename(bundle, renamed).is_ok());
+    if locked {
+        let _ = fs::remove_dir(&stage);
+    }
+    renamed
 }
 
 fn stage_dir(target: &Path) -> Result<PathBuf, String> {
@@ -241,20 +248,22 @@ pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
     if asset.size == 0 || asset.size >= 512 * 1024 * 1024 {
         return Err("Invalid update size".into());
     }
-    // Refuse before downloading anything if this app can't tell a genuine update from a forged one.
-    let signature = Command::new("/usr/bin/codesign")
-        .args(["-d", "-r-"])
-        .arg(target)
-        .output()
-        .map_err(|e| format!("Could not run codesign: {e}"))?;
-    let requirement = designated_requirement(&format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&signature.stdout),
-        String::from_utf8_lossy(&signature.stderr)
-    ))?;
+    // Lock first, so `target` can't be renamed (see [`adopt_name`]) between reading its signature
+    // and the helper swapping it.
     let stage = stage_dir(target)?;
     fs::create_dir(&stage).map_err(|_| "Update already staged, or installation is not writable")?;
     let result = (|| {
+        // Refuse before downloading anything if this app can't tell a genuine update from a forged one.
+        let signature = Command::new("/usr/bin/codesign")
+            .args(["-d", "-r-"])
+            .arg(target)
+            .output()
+            .map_err(|e| format!("Could not run codesign: {e}"))?;
+        let requirement = designated_requirement(&format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&signature.stdout),
+            String::from_utf8_lossy(&signature.stderr)
+        ))?;
         let path = stage.join("download");
         let mut response = get(&format!("{API}/releases/assets/{}", asset.id), token().as_deref())
             .header("Accept", "application/octet-stream")
@@ -407,7 +416,7 @@ pub fn rolled_back(notice: &Path, current: &str) -> Option<String> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod verify_tests {
-    use super::{agent, verify_app, verify_digest};
+    use super::{Asset, Release, agent, prepare, verify_app, verify_digest};
     use std::{fs, path::PathBuf, process::Command};
 
     fn scratch(name: &str) -> PathBuf {
@@ -444,6 +453,29 @@ mod verify_tests {
         let requirement = r#"identifier "dev.voicebrowser.test.genuine""#;
         assert!(verify_app(&genuine, requirement).is_ok());
         assert_eq!(verify_app(&other, requirement).unwrap_err(), "Update is not signed by the same identity as this app");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_legacy_folder_name_keeps_the_signature_valid() {
+        // Releases ship the same signed Hail.app as "Voice Browser.app" for installs from before the rename.
+        let dir = scratch("legacy");
+        let signed = app(&dir, "dev.voicebrowser.test.genuine");
+        let legacy = dir.join("Voice Browser.app");
+        fs::rename(&signed, &legacy).unwrap();
+        assert!(verify_app(&legacy, r#"identifier "dev.voicebrowser.test.genuine""#).is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_update_for_a_bundle_that_moved_away_fails_and_frees_the_lock() {
+        // The bundle was renamed after this process computed its path: refuse before downloading.
+        let dir = scratch("moved");
+        let gone = dir.join("Voice Browser.app");
+        let asset = Asset { id: 1, name: super::ASSET.into(), digest: Some(format!("sha256:{}", "0".repeat(64))), size: 1 };
+        let release = Release { tag_name: "v9.9.9".into(), draft: false, prerelease: false, assets: vec![asset] };
+        assert!(prepare(&release, &gone).is_err());
+        assert!(!dir.join(super::STAGE).exists(), "the next update can stage");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -578,6 +610,18 @@ mod tests {
         let (dir, bundle) = legacy_install("done");
         assert_eq!(adopt_in(&bundle), Some(dir.join(APP)));
         assert!(!bundle.exists() && dir.join(APP).join("Contents/MacOS").exists());
+        assert!(!dir.join(STAGE).exists(), "the lock is released, so updates can stage");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_existing_hail_app_is_never_replaced() {
+        let (dir, bundle) = legacy_install("taken");
+        fs::create_dir_all(dir.join(APP).join("Contents")).unwrap();
+        fs::write(dir.join(APP).join("Contents/mine"), "").unwrap();
+        assert_eq!(adopt_in(&bundle), None);
+        assert!(bundle.exists() && dir.join(APP).join("Contents/mine").exists());
+        assert!(!dir.join(STAGE).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
