@@ -28,9 +28,14 @@
   .tile .l { font-size: 28px; font-weight: 600; color: var(--text-2); width: 100%; height: 100%; display: grid; place-items: center; }
   .name { font-size: 11px; max-width: 84px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .card { max-width: 560px; margin: 0 auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
-  .orb { width: 32px; height: 32px; border-radius: 10px; flex: none; display: grid; place-items: center; color: #fff;
-    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent)); }
-  .orb svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  /* Skipper, the assistant's captain (src/mascot.rs draws the same figure in the window). */
+  .skipper { width: 64px; height: 64px; flex: none; filter: drop-shadow(0 2px 9px rgba(75,92,255,.38)); }
+  .skipper svg { width: 100%; height: 100%; overflow: visible; }
+  .skipper .fig { animation: sk-bob 3.6s ease-in-out infinite; }
+  .skipper .eyes { transform-box: fill-box; transform-origin: center; animation: sk-blink 4.31s linear infinite; }
+  @keyframes sk-bob { 50% { transform: translateY(-1.4px); animation-timing-function: ease-in-out; } }
+  @keyframes sk-blink { 0%, 92.8% { transform: scaleY(1); } 95.6%, 96.3% { transform: scaleY(.13); } 100% { transform: scaleY(1); } }
+  @media (prefers-reduced-motion: reduce) { .skipper .fig, .skipper .eyes { animation: none; } }
   .card h3 { font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
   .card p { color: var(--text-2); font-size: 12px; }
   .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
@@ -44,7 +49,35 @@
 <main>
   <section>
     <div class="card">
-      <div class="orb"><svg viewBox="0 0 24 24"><path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/></svg></div>
+      <div class="skipper" role="img" aria-label="Skipper, ready"><svg viewBox="0 0 64 64">
+        <defs>
+          <linearGradient id="sk-sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9fe8ff"/><stop offset=".55" stop-color="#4f8dff"/><stop offset="1" stop-color="#6a4cf5"/></linearGradient>
+          <radialGradient id="sk-gloss" cx=".36" cy=".2" r=".46"><stop offset="0" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+          <clipPath id="sk-ball"><circle cx="32" cy="38" r="23"/></clipPath>
+        </defs>
+        <g class="fig">
+          <circle cx="32" cy="38" r="23" fill="url(#sk-sky)"/>
+          <g clip-path="url(#sk-ball)"><g transform="translate(9 15)">
+            <path d="M0 34.5C8 32.5 14 30.5 23 31.5 31 32.5 37 35.5 46 33.5V46H0Z" fill="#4a2cd0"/>
+            <path d="M0 34.5C8 32.5 14 30.5 23 31.5 31 32.5 37 35.5 46 33.5" fill="none" stroke="#ff7ad6" stroke-width="1.6" stroke-linecap="round"/>
+          </g></g>
+          <circle cx="32" cy="38" r="23" fill="url(#sk-gloss)"/>
+          <circle cx="32" cy="38" r="22.6" fill="none" stroke="#fff" stroke-opacity=".4" stroke-width=".8"/>
+          <g class="eyes" fill="#1b1250">
+            <rect x="21.7" y="31.75" width="5.6" height="10.5" rx="2.8"/><rect x="36.7" y="31.75" width="5.6" height="10.5" rx="2.8"/>
+            <circle cx="25.5" cy="34.15" r=".9" fill="#fff" fill-opacity=".92"/><circle cx="40.5" cy="34.15" r=".9" fill="#fff" fill-opacity=".92"/>
+          </g>
+          <g fill="#ff8ac4" fill-opacity=".72"><rect x="16.4" y="43" width="7" height="3.6" rx="1.8"/><rect x="40.6" y="43" width="7" height="3.6" rx="1.8"/></g>
+          <g transform="translate(13 1)">
+            <path d="M3 11C2.5 5 11 2 19 2S35.5 5 35 11C34.8 13.8 31.5 16 29 16H9C6.5 16 3.2 13.8 3 11Z" fill="#f4f6fb"/>
+            <path d="M4.2 13C8 15 30 15 33.8 13 33 15 31 16 29 16H9C7 16 5 15 4.2 13Z" fill="#d9def0"/>
+            <path d="M8.6 15.2H29.4C30.3 15.2 30.8 15.9 30.8 16.8V19.6H7.2V16.8C7.2 15.9 7.7 15.2 8.6 15.2Z" fill="#2b227a"/>
+            <path d="M6.4 19H31.6C31.6 22.4 26.4 25 19 25S6.4 22.4 6.4 19Z" fill="#1b1250"/>
+            <path d="M10 20.6C14 22.6 24 22.6 28 20.6" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width=".9" stroke-linecap="round"/>
+            <circle cx="19" cy="10.6" r="2.6" fill="#ff7ad6"/><circle cx="19" cy="10.6" r=".8" fill="#fff"/>
+          </g>
+        </g>
+      </svg></div>
       <h3>Where to?</h3>
       <div class="chips">
         <a class="chip" href="vb://command/?q=Open%20YouTube">Open YouTube</a>
