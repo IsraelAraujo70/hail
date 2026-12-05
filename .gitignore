@@ -1,0 +1,4 @@
+/target
+/dist
+*.mp4
+/examples/stock-entry/entries.jsonl
