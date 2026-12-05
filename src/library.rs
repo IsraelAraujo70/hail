@@ -152,6 +152,24 @@ impl Library {
         }
     }
 
+    /// The hosts the start page would show, so an import can fetch their icons.
+    pub fn frequent_hosts(&self, limit: usize) -> Vec<String> {
+        self.frequent(limit).iter().filter_map(|v| v["url"].as_str().map(|u| host(u).to_owned())).collect()
+    }
+
+    /// Icons imported from another browser, for sites that don't have one of their own here yet.
+    pub fn import_icons(&mut self, icons: HashMap<String, String>) -> usize {
+        let mut added = 0;
+        for (h, icon) in icons {
+            if !self.icons.contains_key(&h) {
+                self.icons.insert(h, icon);
+                added += 1;
+            }
+        }
+        self.dirty |= added > 0;
+        added
+    }
+
     pub fn set_icon(&mut self, url: &str, icon: &str) {
         if remembered(url) && remembered(icon) && self.icons.get(host(url)).map(String::as_str) != Some(icon) {
             self.icons.insert(host(url).to_owned(), icon.to_owned());

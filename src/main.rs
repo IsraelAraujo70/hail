@@ -440,6 +440,22 @@ fn child(window: &Window, builder: WebViewBuilder) -> wry::Result<WebView> {
     builder.build_as_child(window)
 }
 
+/// Rounds a webview's corners (0 for square), like the content area of a Tahoe window between its
+/// floating sidebar and inspector.
+#[cfg(target_os = "macos")]
+fn round_corners(view: &WebView, radius: f64) {
+    use wry::WebViewExtMacOS;
+    let wk = view.webview();
+    wk.setWantsLayer(true);
+    if let Some(layer) = wk.layer() {
+        layer.setCornerRadius(radius);
+        layer.setMasksToBounds(radius > 0.0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn round_corners(_: &WebView, _: f64) {}
+
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w, h).into() }
 }
@@ -505,6 +521,8 @@ struct App {
     hud_size: Option<(u32, u32)>,
     /// The address field's frame in the window: x, y, width, height.
     addr: [i32; 4],
+    /// The page sits between floating panels, so its corners round to match them.
+    framed: bool,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -543,6 +561,7 @@ impl App {
         let r = self.content_rect();
         for t in &self.tabs {
             let _ = t.view.set_bounds(r);
+            round_corners(&t.view, if self.framed { 12.0 } else { 0.0 });
         }
         self.place_hud();
     }
@@ -563,6 +582,10 @@ impl App {
 
     fn hud_ipc(&mut self, body: &str) {
         let msg: Value = serde_json::from_str(body).unwrap_or_default();
+        if msg["type"] == "open" && !self.config().panel {
+            self.set_pref("panel", &json!(true));
+            return;
+        }
         if msg["type"] == "cancel" {
             self.shared.cancel.store(true, Ordering::Relaxed);
             self.shared.log("note", "Stopped.");
@@ -621,6 +644,7 @@ impl App {
         self.next_id += 1;
         match self.tab_view(id, &url) {
             Ok(view) => {
+                round_corners(&view, if self.framed { 12.0 } else { 0.0 });
                 self.tabs.push(Tab { id, view, url, title: String::new(), loading: true, icon: String::new(), login: false, zoom: 1.0 });
                 self.select(self.tabs.len() - 1);
                 if focus_url {
@@ -1047,6 +1071,11 @@ impl App {
                         let visits = h.into_iter().map(|v| library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect();
                         let n = library.lock().unwrap().import_history(visits);
                         done.push(plural(n, "history item", "history items"));
+                        // Chrome's cached icons for the sites the start page will show.
+                        let hosts = library.lock().unwrap().frequent_hosts(40);
+                        if let Ok(icons) = chrome::favicons(&profile, &hosts) {
+                            library.lock().unwrap().import_icons(icons);
+                        }
                     }
                     Err(e) => failed.push(format!("history ({e})")),
                 }
@@ -1153,6 +1182,7 @@ impl App {
             "insets" => {
                 let n = |k: &str| msg[k].as_u64().unwrap_or(0) as u32;
                 self.insets = [n("top"), n("left"), n("right"), n("bottom")];
+                self.framed = msg["framed"].as_bool() == Some(true);
                 if let Some(a) = msg["addr"].as_array() {
                     let v = |i: usize| a.get(i).and_then(Value::as_i64).unwrap_or(0) as i32;
                     self.addr = [v(0), v(1), v(2), v(3)];
@@ -1521,6 +1551,7 @@ fn main() -> wry::Result<()> {
         hud: hud_view,
         hud_size: None,
         addr: [200, 8, 600, 36],
+        framed: false,
         tabs: Vec::new(),
         active: 0,
         next_id: 1,

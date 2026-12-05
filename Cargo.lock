@@ -1655,6 +1655,7 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
+ "objc2-quartz-core",
 ]
 
 [[package]]
@@ -2828,6 +2829,8 @@ dependencies = [
  "global-hotkey",
  "gtk",
  "muda",
+ "objc2-app-kit",
+ "objc2-quartz-core",
  "pbkdf2",
  "security-framework",
  "serde",

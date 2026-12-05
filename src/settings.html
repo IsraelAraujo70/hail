@@ -120,14 +120,14 @@
         <button class="choice" data-v="side"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="16" fill="#e9ebef"/><circle cx="9" cy="8" r="2.6" fill="#ff5f57"/><circle cx="17" cy="8" r="2.6" fill="#febc2e"/><circle cx="25" cy="8" r="2.6" fill="#28c840"/><rect x="50" y="4" width="70" height="8" rx="4" fill="#fff"/><rect x="0" y="16" width="38" height="84" fill="#e3e6eb"/><rect x="5" y="22" width="28" height="7" rx="2" fill="#fff"/><rect x="5" y="33" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="5" y="44" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="38" y="16" width="122" height="84" fill="#f6f7f9"/><rect x="62" y="40" width="74" height="6" rx="3" fill="#dfe2e7"/><rect x="62" y="52" width="54" height="6" rx="3" fill="#dfe2e7"/></svg></span>Tabs in Sidebar</button>
       </div>
     </div>
-    <p class="note">In the sidebar, tabs collapse to a strip of site icons; expand it with the sidebar button or ⇧⌘L. New tabs open the Start Page, with your Favorites and the sites you visit most.</p>
+    <p class="note">The sidebar button (⇧⌘L) folds the sidebar into a strip of site icons and back. New tabs open the Start Page, with your Favorites and the sites you visit most.</p>
   </section>
 
   <section class="pane" id="appearance">
     <h4>Theme</h4>
     <div class="group">
       <div class="choices" id="theme">
-        <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="50" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="40" height="5" rx="2.5" fill="#e5e5ea"/><rect x="90" y="42" width="46" height="5" rx="2.5" fill="#48484a"/><rect x="90" y="53" width="36" height="5" rx="2.5" fill="#48484a"/></svg></span>Auto</button>
+        <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="50" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="40" height="5" rx="2.5" fill="#e5e5ea"/><rect x="90" y="42" width="46" height="5" rx="2.5" fill="#48484a"/><rect x="90" y="53" width="36" height="5" rx="2.5" fill="#48484a"/></svg></span>Automatic</button>
         <button class="choice" data-v="light"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#f2f2f7"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a7aff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#e5e5ea"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#e5e5ea"/></svg></span>Light</button>
         <button class="choice" data-v="dark"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#1c1c1e"/><rect x="14" y="16" width="132" height="70" rx="7" fill="#3a3a3c"/><rect x="24" y="28" width="60" height="6" rx="3" fill="#0a84ff"/><rect x="24" y="42" width="100" height="5" rx="2.5" fill="#48484a"/><rect x="24" y="53" width="80" height="5" rx="2.5" fill="#48484a"/></svg></span>Dark</button>
       </div>
@@ -151,11 +151,11 @@
   <section class="pane" id="assistant">
     <h4>Display</h4>
     <div class="group">
-      <div class="row"><div class="lbl">Show the assistant as<small>The status line floats over the top of the page while it works; the panel lets you type and read the whole conversation.</small></div>
+      <div class="row"><div class="lbl">Show the assistant as<small>Floating status takes the place of the address bar while you talk and it works; the panel lets you type and read the whole conversation.</small></div>
         <div class="seg" id="panel"><button data-v="false">Floating status</button><button data-v="true">Side panel</button></div></div>
       <div class="row"><div class="lbl">Speak answers out loud</div><button class="switch" id="speak"></button></div>
     </div>
-    <h4>Model</h4>
+    <h4>Intelligence</h4>
     <div class="group">
       <div class="row"><div class="lbl">Model<small id="modelinfo"></small></div><select class="field" id="modelpick"></select></div>
       <div class="row" id="customrow"><div class="lbl">Model ID<small>Any OpenRouter model that supports tool calling.</small></div><input class="field" id="model" spellcheck="false" placeholder="provider/model"></div>

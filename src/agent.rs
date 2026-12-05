@@ -247,7 +247,13 @@ impl Agent {
                 };
                 browser.status(&format!("Opening {url}"), "busy");
                 browser.navigate(&url);
-                format!("opened {}", url.split("://").nth(1).unwrap_or(&url).trim_end_matches('/'))
+                // What a person would say: the site, and the section when it's a jump within a page.
+                let rest = url.split("://").nth(1).unwrap_or(&url);
+                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.");
+                match url.split_once('#') {
+                    Some((_, frag)) if !frag.is_empty() => format!("opened {host}, “{}” section", frag.replace(['_', '-'], " ")),
+                    _ => format!("opened {host}"),
+                }
             }
             "click" => js(format!("click({})", int("index"))),
             "type_text" => js(format!(

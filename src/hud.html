@@ -6,10 +6,10 @@
 <style>
   /* The voice HUD: a small capsule that floats over the top of the page while you talk and the
      assistant works, then fades away. Sized by the app to fit the capsule exactly. */
-  :root { --accent: AccentColor; --bg: rgba(250,250,252,.97); --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.62); --edge: rgba(0,0,0,.08);
+  :root { --accent: AccentColor; --bg: #f6f6f8; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.62); --edge: rgba(0,0,0,.08);
     --red: #ff3b30; --green: #28cd41; --yellow: #ffcc00; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: rgba(40,40,43,.97); --text: rgba(255,255,255,.92); --text-2: rgba(235,235,245,.58); --edge: rgba(255,255,255,.12);
+    :root { --bg: #2c2c2f; --text: rgba(255,255,255,.92); --text-2: rgba(235,235,245,.58); --edge: rgba(255,255,255,.12);
       --red: #ff453a; --green: #32d74b; --yellow: #ffd60a; }
   }
   * { box-sizing: border-box; margin: 0; }
@@ -35,7 +35,8 @@
   #text { display: flex; flex-direction: column; min-width: 0; text-align: center; }
   #heard { color: var(--text-2); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #heard:empty { display: none; }
-  #main { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-weight: 500; }
+  #main { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  #cap { cursor: pointer; }
   body.error .ico { color: var(--red); }
   body.done .ico { color: var(--green); }
   body.ask #cap { box-shadow: 0 0 0 1.5px var(--yellow), 0 3px 10px rgba(0,0,0,.2); }
@@ -58,7 +59,10 @@ let hideTimer, shown = false, heard = '';
 function show(kind, main, ms) {
   clearTimeout(hideTimer);
   document.body.className = kind;
-  $('#heard').textContent = heard && kind !== 'listening' ? '“' + heard + '”' : '';
+  // One line, the height of the address field: the answer, or what was heard while it works.
+  $('#heard').textContent = '';
+  $('#cap').title = main;
+  if (kind === 'busy' && heard) main = heard;
   $('#main').textContent = main;
   $('#ico').innerHTML = kind === 'busy' ? '<i class="spin"></i>' : `<svg viewBox="0 0 24 24">${ICON[{ error: 'warn', done: 'check', ask: 'ask', said: 'sparkles' }[kind] || 'mic']}</svg>`;
   // Measured right away: a hidden webview gets no animation frames, so rAF would never fire.
@@ -91,7 +95,9 @@ window.ui = {
     }
   },
 };
-document.getElementById('x').addEventListener('click', () => { send({ type: 'cancel' }); hide(); });
+document.getElementById('x').addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'cancel' }); hide(); });
+// Long answers are cut to one line here; a click opens the full conversation.
+document.getElementById('cap').addEventListener('click', () => { send({ type: 'open' }); hide(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { send({ type: 'cancel' }); hide(); } });
 send({ type: 'ready' });
 </script>

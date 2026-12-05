@@ -224,6 +224,51 @@ fn parse_bookmarks(raw: &str) -> Result<Vec<Bookmark>, String> {
     Ok(out)
 }
 
+/// The largest icon Chrome cached for each of `hosts` (a page on that host, www. ignored), as PNG
+/// `data:` URLs, so imported sites show their own icon before they are opened here.
+pub fn favicons(p: &Profile, hosts: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+    favicons_at(&profile_dir(p)?.join("Favicons"), hosts)
+}
+
+fn favicons_at(db: &Path, hosts: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+    use std::collections::HashMap;
+    let wanted: std::collections::HashSet<&str> = hosts.iter().map(String::as_str).collect();
+    let host_of = |url: &str| url::Url::parse(url).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_owned());
+    // First the icon each host's pages map to, then that icon's biggest bitmap.
+    let mut icon_of: HashMap<String, i64> = HashMap::new();
+    for r in query(db, "SELECT page_url, icon_id FROM icon_mapping")? {
+        if let Some(h) = host_of(&text(&r, "page_url")).filter(|h| wanted.contains(h.as_str())) {
+            icon_of.entry(h).or_insert_with(|| int(&r, "icon_id"));
+        }
+    }
+    if icon_of.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = icon_of.values().map(i64::to_string).collect();
+    let rows = query(db, &format!("SELECT icon_id, width, hex(image_data) AS png FROM favicon_bitmaps WHERE icon_id IN ({}) ORDER BY width DESC", ids.join(",")))?;
+    let mut png_of: HashMap<i64, String> = HashMap::new();
+    for r in rows {
+        let png = from_hex(&text(&r, "png"));
+        // Only real PNGs (the magic number) become data URLs.
+        if png.starts_with(b"\x89PNG") {
+            png_of.entry(int(&r, "icon_id")).or_insert_with(|| format!("data:image/png;base64,{}", base64(&png)));
+        }
+    }
+    Ok(icon_of.into_iter().filter_map(|(h, id)| Some((h, png_of.get(&id)?.clone()))).collect())
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
 pub fn history(p: &Profile, limit: usize) -> Result<Vec<Visit>, String> {
     history_at(&profile_dir(p)?.join("History"), limit)
 }
@@ -435,6 +480,25 @@ pub fn report(with_secrets: bool) {
 mod tests {
     use super::*;
     use aes::cipher::{BlockEncryptMut, KeyIvInit};
+
+    #[test]
+    fn imported_favicons_become_png_data_urls_per_host() {
+        let dir = TempDir::new().unwrap();
+        let png = "89504E470D0A1A0A0000000D49484452";
+        let db = make_db(
+            &dir,
+            "Favicons",
+            &format!(
+                "CREATE TABLE icon_mapping(id INTEGER PRIMARY KEY, page_url TEXT, icon_id INTEGER);
+                 CREATE TABLE favicon_bitmaps(id INTEGER PRIMARY KEY, icon_id INTEGER, image_data BLOB, width INTEGER);
+                 INSERT INTO icon_mapping(page_url, icon_id) VALUES ('https://www.instagram.com/', 1), ('https://other.test/', 2);
+                 INSERT INTO favicon_bitmaps(icon_id, image_data, width) VALUES (1, X'{png}', 16), (1, X'{png}00', 32), (2, X'00', 32);"
+            ),
+        );
+        let icons = favicons_at(&db, &["instagram.com".to_owned(), "missing.test".to_owned()]).unwrap();
+        assert_eq!(icons.len(), 1);
+        assert!(icons["instagram.com"].starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
 
     #[test]
     fn domain_cookies_keep_their_leading_dot_for_webkit() {

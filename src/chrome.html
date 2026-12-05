@@ -125,9 +125,9 @@
   body[data-mic=idle] #mic .ico.on, body[data-mic=live] #mic .ico.on, body[data-mic=speaking] #mic .ico.on { display: block; }
   body[data-mic=off] #mic, body[data-mic=idle] #mic { color: var(--text); }
   body[data-mic=live] #mic { color: var(--accent); opacity: 1; }
-  body[data-mic=speaking] #mic { color: #fff; background: var(--accent); opacity: 1; }
+  body[data-mic=speaking] #mic { color: var(--accent); background: color-mix(in srgb, var(--accent) 20%, transparent); opacity: 1; }
   body[data-mic=error] #mic { color: var(--red); }
-  body.layout-side #newtab, body.layout-side #actions .div.nt { display: none; }
+
 
   #update { display: none; height: 28px; padding: 0 12px; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 12px; align-items: center; }
   body.update #update { display: flex; }
@@ -136,7 +136,7 @@
   #tabstrip { height: 36px; display: none; align-items: center; gap: 0; padding: 0 8px 6px 10px; }
   body.layout-top.many #tabstrip { display: flex; }
   .tab { flex: 1 1 0; min-width: 0; height: 28px; border-radius: 7px; display: flex; align-items: center; justify-content: center; gap: 6px;
-    padding: 0 26px; position: relative; color: var(--text-2); font-size: 12px; transition: background .12s; }
+    padding: 0 26px; position: relative; color: color-mix(in srgb, var(--text) 74%, transparent); font-size: 12px; transition: background .12s; }
   .tab::before { content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 1px; background: var(--sep); }
   .tab:first-child::before, .tab.active::before, .tab.after::before, .tab:hover::before, .tab:hover + .tab::before { display: none; }
   .tab:hover:not(.active) { background: var(--hover); }
@@ -169,7 +169,7 @@
   body.rail .sb-title { display: none; }
   .vtab, .sb-row { height: 32px; border-radius: 8px; display: flex; align-items: center; gap: 9px; padding: 0 8px 0 10px; color: var(--text); position: relative; }
   .vtab:hover, .sb-row:hover { background: var(--hover); }
-  .vtab.active { background: color-mix(in srgb, var(--accent) 17%, transparent); color: var(--accent); }
+  .vtab.active { background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--text); font-weight: 500; }
   .vtab .t, .sb-row .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .vtab .x { width: 20px; height: 20px; border-radius: 5px; display: grid; place-items: center; opacity: 0; color: var(--text-2); }
   .vtab:hover .x { opacity: 1; }
@@ -191,6 +191,8 @@
 
   /* ── Content hole (the page view sits here) ───────────── */
   #content { min-width: 0; min-height: 0; }
+  body.framed #content { margin: 0 var(--gap) var(--gap) var(--gap); }
+  body.framed.panel-open #content { margin-right: 0; }
 
   /* ── Assistant panel ──────────────────────────────────── */
   #panel { display: none; width: calc(var(--panel-w) + var(--gap)); padding: 0 var(--gap) var(--gap) var(--gap); }
@@ -288,9 +290,9 @@
     <button id="update" data-act="installUpdate">Restart to Update</button>
     <div class="group" id="actions">
       <button class="btn" id="mic" title="Microphone"><span class="ico off"></span><span class="ico on"></span></button>
-      <span class="div nt"></span><button class="btn" id="newtab" title="New Tab (⌘T)" data-act="newTab"></button>
       <span class="div"></span><button class="btn" id="assist" title="Assistant (⇧⌘A)" data-act="panel"></button>
     </div>
+    <div class="group solo" id="ntgroup"><button class="btn" id="newtab" title="New Tab (⌘T)" data-act="newTab"></button></div>
   </header>
 
   <nav id="tabstrip"></nav>
@@ -532,6 +534,7 @@ function render() {
   b.classList.toggle('rail', side && !p.sidebar);
   b.classList.toggle('sidebar-open', side || !!p.sidebar);
   b.classList.toggle('panel-open', !!p.panel);
+  b.classList.toggle('framed', side || !!p.sidebar || !!p.panel);
   $('#sbtoggle').style.display = p.sidebar ? 'none' : '';
   $('#sbtoggle .btn').title = side ? (p.sidebar ? 'Collapse sidebar' : 'Expand sidebar') : 'Show sidebar';
   $$('.rail-only').forEach((e) => { e.style.display = side && !p.sidebar ? '' : 'none'; });
@@ -546,7 +549,7 @@ function reportInsets() {
   const r = $('#content').getBoundingClientRect();
   const a = $('#addr').getBoundingClientRect();
   const insets = { top: Math.round(r.top), left: Math.round(r.left), right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom),
-    addr: [Math.round(a.left), Math.round(a.top), Math.round(a.width), Math.round(a.height)] };
+    addr: [Math.round(a.left), Math.round(a.top), Math.round(a.width), Math.round(a.height)], framed: document.body.classList.contains('framed') };
   const key = JSON.stringify(insets);
   if (key !== lastInsets) { lastInsets = key; send({ type: 'insets', ...insets }); }
 }
