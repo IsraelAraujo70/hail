@@ -350,6 +350,7 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
         };
         agent.instructions = config.instructions.clone();
+        agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::Relaxed);
         shared.working.store(true, Ordering::Relaxed);
         let outcome = agent.run(&command, &page, &shared.cancel);

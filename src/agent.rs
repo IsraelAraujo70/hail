@@ -103,6 +103,8 @@ pub struct Agent {
     pub model: String,
     /// The user's own notes about their sites, added to the system prompt.
     pub instructions: String,
+    /// Glide its cursor onto each element before acting (Settings → Assistant); off, it acts at once.
+    pub show_cursor: bool,
     /// Short log of earlier requests so "go back to that" or "the next one" has context.
     recent: Vec<String>,
 }
@@ -120,7 +122,7 @@ pub enum Outcome {
 
 impl Agent {
     pub fn new(client: Box<dyn ChatProvider>, model: String) -> Self {
-        Self { client, model, instructions: String::new(), recent: Vec::new() }
+        Self { client, model, instructions: String::new(), show_cursor: true, recent: Vec::new() }
     }
 
     fn page_state(browser: &dyn Browser) -> String {
@@ -201,7 +203,7 @@ impl Agent {
                     if !matches!(name, "say" | "ask" | "done" | "ignore") {
                         browser.acting(true);
                         held = true;
-                        let at = matches!(name, "click" | "type_text").then(|| args["index"].as_i64().unwrap_or(-1));
+                        let at = (self.show_cursor && matches!(name, "click" | "type_text")).then(|| args["index"].as_i64().unwrap_or(-1));
                         if !take_hold(browser, at) {
                             break 'turns Outcome::TakenOver;
                         }
@@ -507,9 +509,22 @@ mod tests {
     }
 
     fn run(aim: i64, finish: bool, grab: Grab) -> (Outcome, Vec<String>) {
+        run_with(aim, finish, grab, true)
+    }
+
+    fn run_with(aim: i64, finish: bool, grab: Grab, show_cursor: bool) -> (Outcome, Vec<String>) {
         let page = Page { aim, grab, log: RefCell::default() };
-        let outcome = Agent::new(Box::new(ClickFirst { finish }), "m".into()).run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
+        let mut agent = Agent::new(Box::new(ClickFirst { finish }), "m".into());
+        agent.show_cursor = show_cursor;
+        let outcome = agent.run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
         (outcome, page.log.into_inner())
+    }
+
+    #[test]
+    fn with_the_cursor_off_it_clicks_at_once_and_still_holds_the_page() {
+        let (outcome, log) = run_with(0, true, Grab::Never, false);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Clicked \"Sign in\""));
+        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim()", "click(0)", "hands_off"], "the glow, no glide");
     }
 
     #[test]

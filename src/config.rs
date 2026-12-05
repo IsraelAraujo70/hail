@@ -48,6 +48,9 @@ pub struct Config {
     pub panel: bool,
     /// Speak answers out loud.
     pub speak: bool,
+    /// The assistant's cursor glides to each element before it clicks or types (about a quarter
+    /// second each); off, it acts at once and only the page's glow shows it has the page.
+    pub show_cursor: bool,
     pub auto_update: bool,
 }
 
@@ -69,6 +72,7 @@ impl Default for Config {
             hotkey: "alt+Space".into(),
             panel: false,
             speak: true,
+            show_cursor: true,
             auto_update: true,
         }
     }
@@ -198,6 +202,7 @@ impl Config {
             "sidebar" if b.is_some() => self.sidebar = b.unwrap(),
             "panel" if b.is_some() => self.panel = b.unwrap(),
             "speak" if b.is_some() => self.speak = b.unwrap(),
+            "show_cursor" if b.is_some() => self.show_cursor = b.unwrap(),
             "auto_update" if b.is_some() => self.auto_update = b.unwrap(),
             _ => {}
         }

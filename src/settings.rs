@@ -570,6 +570,16 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
             let v = !ui.prefs.speak;
             ui.set_pref("speak", json!(v), tx);
         })),
+        setting(
+            t,
+            "show-cursor",
+            "Show its cursor",
+            Some("Its cursor glides to each button or field before it acts, so you can follow along. Turn it off to save about a quarter second per click."),
+            switch(t, "show-cursor-switch", ui.prefs.show_cursor, |ui, tx| {
+                let v = !ui.prefs.show_cursor;
+                ui.set_pref("show_cursor", json!(v), tx);
+            }),
+        ),
     ];
     let notes = text_input(&ui.settings.notes, font(size::BODY, 400.0).lh(18.0))
         .key("notes")
