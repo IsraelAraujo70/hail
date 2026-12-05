@@ -4,7 +4,7 @@
 
 A web browser you drive with your voice. Put in an OpenRouter key, then just talk: "open YouTube", "search for flights to Lisbon", "scroll down", "open the second result", "what is this page about?", "go back".
 
-It's a small native app (Rust, using the Mac's own WebKit), not Electron: about 10 MB and it opens instantly. It looks and behaves like a Mac app: Safari-style toolbar, tabs on top or in a sidebar, a Settings window, light and dark themes, and an assistant panel you can type into.
+It's a small native Mac app, not Electron: Rust, with its own window drawn by [Rune](https://github.com/anomalyco/rune) on the GPU and each page in the Mac's own WebKit. It looks and behaves like a Mac app: Safari-style toolbar, tabs on top or in a sidebar, a Settings window, light and dark themes, and an assistant panel you can type into.
 
 ## Install (macOS)
 
@@ -70,7 +70,7 @@ mic ─► voice detection ─► speech to text ─► model picks actions ─�
 - Voice detection runs locally and learns the room's noise, so only your speech is sent.
 - Each request reads the page (the visible buttons, links and fields plus the visible text) and sends it with what you said. The model answers with tool calls (`navigate`, `click`, `type_text`, `scroll`, `say`…); most requests finish in a single call.
 - The model request asks OpenRouter for the fastest provider right now (`provider.sort = throughput`). Measured: ~0.6–1 s to transcribe, ~0.5 s for the model to act.
-- The window is one transparent webview drawing the toolbar, tabs, sidebar and assistant panel over native vibrancy, with each tab's webview placed in the space it leaves for the page.
+- The window is a Rune view (toolbar, tabs, sidebar, assistant panel, voice HUD) over the system's sidebar vibrancy, with each tab's WebKit view laid over the hole it leaves for the page (`src/web.rs` keeps those views on the UI thread). The address suggestions open in a small panel above the page. Settings is a second Rune window over the same state. Colors and type sizes live in `src/theme.rs`, where a test holds every text color to WCAG contrast minimums in light and dark.
 - Settings live in `~/Library/Application Support/voice-browser/config.json` (readable only by you), history and favorites in `library.json` next to it, saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` in the environment overrides the saved OpenRouter key.
 
 ## Providers
@@ -88,9 +88,10 @@ cargo test
 cargo run -- --simulate tests/fixtures/*.wav   # feeds recorded commands instead of the mic, then quits
 cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session
 scripts/bundle-macos.sh        # builds dist/Voice Browser.app (universal) on a Mac
+target/debug/voice-browser --rune --snap out.png --scene side-panel   # draws the window headless (debug builds; scenes in src/ui.rs)
 ```
 
-On Linux it needs `libwebkit2gtk-4.1-dev` and `libgtk-3-dev`. If the window takes ~25 s to appear on a headless box, start it with `DBUS_SESSION_BUS_ADDRESS=disabled:`.
+macOS only. (It used to compile on Linux, but the page never sat in the right place there.) The toolchain is pinned in `rust-toolchain.toml` to the one Rune needs; `VOICE_BROWSER_BACKGROUND=1` opens the window without taking focus from the app you're in (a `--simulate` run always does).
 
 ## Releases and auto-update
 

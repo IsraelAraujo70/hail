@@ -567,6 +567,7 @@ fn main() {
         min_size: Some((640.0, 420.0)),
         families: ("system-ui", "ui-monospace"),
         poll: Some(ui::poll),
+        on_key: Some(ui::on_key),
         scenes: ui::SCENES,
         ..AppSpec::new("Voice Browser", (1320.0, 860.0), Ui::headless, ui::view)
     };

@@ -986,6 +986,15 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Keys nothing else took: Escape stops the assistant while the HUD shows.
+pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.key == Key::Escape && ui.hud != Hud::Hidden {
+        ui.cancel();
+        return true;
+    }
+    false
+}
+
 pub fn is_start(url: &str) -> bool {
     url.is_empty() || url.starts_with("vb:") || url == "about:blank"
 }
@@ -1136,13 +1145,6 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .w_full()
         .h_full()
         .window_fill(&t, cx.system_reduced_transparency())
-        .on_key(|ui: &mut Ui, ev: &KeyEvent, _: &mut Tx| {
-            if ev.key == Key::Escape && ui.hud != Hud::Hidden {
-                ui.cancel();
-                return true;
-            }
-            false
-        })
         .child(main.grow(1.0).min_w(0.0));
     if panel {
         root = root.child(assistant(ui, &t));
@@ -1929,6 +1931,7 @@ mod tests {
     fn rt(ui: Ui) -> rune::Runtime<Ui> {
         let mut rt = rune::Runtime::new(ui, view, (1320.0, 860.0), rune::Env::new(true, 1.0));
         rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
         rt.frame(0.0);
         rt
     }
@@ -2035,6 +2038,46 @@ mod tests {
         for k in ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "thinking", "pmic"] {
             assert!(r.find(k).is_some(), "{k}");
         }
+    }
+
+    #[test]
+    fn the_hud_stops_the_assistant_from_its_close_button_and_escape() {
+        let answer = || Hud::Answer { kind: Kind::Ask, text: "Which one?".into(), until: None };
+        let mut ui = Ui::headless();
+        ui.hud = answer();
+        let mut r = rt(ui);
+        r.click("hud-x");
+        r.frame(0.1);
+        assert_eq!(r.state.hud, Hud::Hidden);
+        assert!(r.state.shared.cancel.load(Ordering::Relaxed));
+        assert_eq!(r.state.log.last().map(|e| (e.role, e.text.as_str())), Some((Role::Note, "Stopped.")));
+
+        let mut ui = Ui::headless();
+        ui.hud = answer();
+        let mut r = rt(ui);
+        r.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        r.frame(0.1);
+        assert_eq!(r.state.hud, Hud::Hidden);
+        assert!(r.state.shared.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn push_to_talk_listens_while_the_mic_button_is_held() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "push".into();
+        ui.set_mode();
+        let mut r = rt(ui);
+        let (x, y) = r.find("mic").unwrap();
+        r.pointer_down(x, y);
+        r.frame(0.1);
+        assert!(r.state.holding && r.state.shared.mic.holding.load(Ordering::Relaxed));
+        assert_eq!(r.state.mic_look(), MicLook::Speaking);
+        assert_eq!(r.state.hud, Hud::Listening);
+        r.pointer_up(x, y);
+        r.frame(0.2);
+        // The release keeps recording 250 ms, then flushes the utterance.
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(!r.state.shared.mic.holding.load(Ordering::Relaxed) && r.state.shared.mic.flush.load(Ordering::Relaxed));
     }
 
     #[test]
