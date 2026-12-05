@@ -177,6 +177,7 @@ pub struct Ui {
     next_entry: u64,
     pub busy: bool,
     pub composer: TextEdit,
+    composer_focus: bool,
     // Page and app.
     pub icons: HashMap<String, Favicon>,
     pub update: Option<updater::Release>,
@@ -220,6 +221,7 @@ impl Ui {
             next_entry: 1,
             busy: false,
             composer: TextEdit::new(""),
+            composer_focus: false,
             icons: HashMap::new(),
             update: None,
             update_state: UpdateState::Idle,
@@ -976,8 +978,8 @@ fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Send
     }
 }
 
-/// Frame hook: hides an answer whose time is up, and notices when a click on the page took the
-/// keyboard from the address field (Rune never sees that click).
+/// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
+/// a Rune field (Rune never sees a click on the page).
 pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Hud::Answer { until: Some(u), .. } = ui.hud
@@ -986,9 +988,14 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
         ui.hide_hud();
         changed = true;
     }
-    if ui.addr_focus {
+    // The page can also take the keys itself (the assistant focusing a link); a Rune field that
+    // still looked focused would then lose Space and Return to the page.
+    if ui.addr_focus || ui.composer_focus {
         if web::page_has_focus() {
-            ui.end_address();
+            if ui.addr_focus {
+                ui.end_address();
+            }
+            ui.composer_focus = false;
             tx.blur();
             changed = true;
         } else {
@@ -1721,7 +1728,8 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
                 .placeholder("Ask, or tell it what to do", t.text2)
                 .on_edit(|ui: &mut Ui| &mut ui.composer)
                 // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
-                .on_focus_change(|_: &mut Ui, focused, _| {
+                .on_focus_change(|ui: &mut Ui, focused, _| {
+                    ui.composer_focus = focused;
                     if focused {
                         web::focus_chrome();
                     }
