@@ -26,12 +26,16 @@
   #status.busy { color: var(--accent); }
   #status.said { color: var(--text); }
   #status.error { color: var(--hot); }
-  #setup { position: fixed; inset: 0; background: var(--bg); display: none; align-items: center; gap: 8px; padding: 0 12px; }
+  #status.ask { color: #111; background: #fbbf24; padding: 2px 10px; border-radius: 10px; font-weight: 700; flex: 0 1 auto; margin-left: auto; }
+  #setup { position: fixed; inset: 0; background: var(--bg); display: none; flex-direction: column; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
   body.setup #setup { display: flex; }
-  #setup input { flex: 1; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 0 12px; font: inherit; outline: none; user-select: text; }
-  #setup input:focus { border-color: var(--accent); }
-  #setup .save { width: auto; padding: 0 14px; height: 30px; background: var(--accent); color: #fff; font-weight: 600; border-radius: 8px; }
-  #setup small { color: var(--dim); }
+  #setup .line { display: flex; gap: 8px; align-items: center; }
+  #setup h2 { font-size: 14px; font-weight: 700; flex: 1; }
+  #setup label { color: var(--dim); font-size: 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+  #setup input, #setup textarea { height: 32px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--text); padding: 0 12px; font: inherit; outline: none; user-select: text; -webkit-user-select: text; }
+  #setup textarea { height: 96px; padding: 8px 12px; resize: none; }
+  #setup input:focus, #setup textarea:focus { border-color: var(--accent); }
+  #setup .save { width: auto; padding: 0 16px; height: 32px; background: var(--accent); color: #fff; font-weight: 600; border-radius: 8px; }
 </style>
 </head>
 <body data-mic="off">
@@ -48,21 +52,37 @@
     <span id="status">Say “stop listening” to pause, “start listening” to resume.</span>
   </div>
   <div id="setup">
-    <input id="key" type="password" spellcheck="false" placeholder="OpenRouter API key (sk-or-…)">
-    <input id="model" spellcheck="false" style="max-width:260px" placeholder="Model">
-    <button class="save" onclick="saveSetup()">Save</button>
-    <button title="Close" onclick="document.body.classList.remove('setup')"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    <div class="line">
+      <h2>Settings</h2>
+      <button title="Close" onclick="closeSetup()"><svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+    </div>
+    <div class="line">
+      <label>OpenRouter API key<input id="key" type="password" spellcheck="false" placeholder="sk-or-… (leave empty to keep the saved one)"></label>
+      <label style="max-width:300px">Model<input id="model" spellcheck="false"></label>
+    </div>
+    <label>Notes for the assistant (optional): how your sites work, e.g. “On the stock form, ‘next’ means Save &amp; next.”
+      <textarea id="notes" spellcheck="false"></textarea></label>
+    <div class="line" style="justify-content:flex-end"><button class="save" onclick="saveSetup()">Save</button></div>
   </div>
 <script>
   const $ = (id) => document.getElementById(id);
   const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
   $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') { send({ type: 'navigate', url: $('url').value }); $('url').blur(); } });
   $('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveSetup(); });
-  function openSetup() { document.body.classList.add('setup'); $('key').focus(); }
-  function saveSetup() {
-    send({ type: 'setup', key: $('key').value.trim(), model: $('model').value.trim() });
-    $('key').value = '';
+  function openSetup() {
+    if (document.body.classList.contains('setup')) return;
+    document.body.classList.add('setup');
+    send({ type: 'settings', open: true });
+    $('key').focus();
+  }
+  function closeSetup() {
     document.body.classList.remove('setup');
+    send({ type: 'settings', open: false });
+  }
+  function saveSetup() {
+    send({ type: 'setup', key: $('key').value.trim(), model: $('model').value.trim(), instructions: $('notes').value });
+    $('key').value = '';
+    closeSetup();
   }
   const labels = { live: 'Listening', speaking: 'Hearing you', off: 'Paused', error: 'No mic' };
   window.ui = {
@@ -73,6 +93,7 @@
       if (s.heard !== undefined) { $('heard').innerHTML = ''; if (s.heard) { const b = document.createElement('b'); b.textContent = '“' + s.heard + '”'; $('heard').append('Heard ', b); } }
       if (s.status !== undefined) { $('status').textContent = s.status; $('status').className = s.kind || ''; }
       if (s.model !== undefined) $('model').value = s.model;
+      if (s.instructions !== undefined) $('notes').value = s.instructions;
       if (s.needsKey) openSetup();
     },
   };

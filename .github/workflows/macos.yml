@@ -37,6 +37,13 @@ jobs:
           cat e2e/run.log
           grep -c '^\[agent\] "' e2e/run.log | grep -qx 6
 
+      - name: Fill the stock-entry form by voice on this Mac
+        if: env.OPENROUTER_API_KEY != ''
+        run: |
+          mkdir -p e2e
+          (for i in $(seq 1 25); do sleep 4; screencapture -x "e2e/stock-$(printf %02d $i).png" || true; done) &
+          scripts/e2e-stock.sh "dist/Voice Browser.app/Contents/MacOS/voice-browser" | tee e2e/stock.log
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

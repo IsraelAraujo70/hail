@@ -28,6 +28,20 @@ It's always listening. Speak normally, then pause: when you stop talking it acts
 | "stop" / "cancel" | stops what it's doing |
 | "stop listening" / "start listening" | pauses and resumes (also the mic button) |
 
+### Filling forms by voice
+
+Dictate fields by name, one or several per sentence; "next" saves:
+
+> "Title code F A N" → searches the title dropdown and shows FAN1…FAN4, then waits: *"Which Fantastic Four?"*
+> "Fantastic Four 1998" (or "fan two") → picks FAN2
+> "Issue number twelve" · "grade nine point eight" · "price twenty five dollars"
+> "Issue forty two, grade nine point four, price eighteen dollars fifty" (all at once works too)
+> "Next" → clicks Save & next
+
+When a partial code matches several titles it never guesses: it asks and leaves the list open until you name one. Spoken numbers become digits. Searchable dropdowns (select2) and plain dropdowns both work. If your site uses its own words (say "next" should click "Commit row"), write that under **Notes for the assistant** in settings.
+
+`examples/stock-entry/` is a stand-in stock-entry form (select2 title search against a server, issue, grade, price) for trying this out: `python3 examples/stock-entry/server.py 8765`, then `cargo run -- --url http://127.0.0.1:8765/`. `tests/fixtures/stock/*.wav` replays a three-comic session against it.
+
 Background talk it can tell isn't meant for it gets ignored. It never types passwords or card numbers; it asks you to do that part.
 
 ## How it works
@@ -49,6 +63,7 @@ mic ─► voice detection ─► speech to text ─► model picks actions ─�
 cargo run                      # needs a mic
 cargo test
 cargo run -- --simulate tests/fixtures/*.wav   # feeds recorded commands instead of the mic, then quits
+cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session
 scripts/bundle-macos.sh        # builds dist/Voice Browser.app (universal) on a Mac
 ```
 

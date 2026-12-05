@@ -24,7 +24,14 @@ Rules:
 - Questions about the page (\"what does it say\", \"summarize this\", \"read the first headline\"): answer with say, in one or two short spoken sentences, no markdown.
 - If you cannot do it, say so briefly with say.
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
-- Never enter passwords or payment details; ask the user to do that part with say.";
+- Never enter passwords or payment details; ask the user to do that part with say.
+
+Forms (data entry by voice):
+- The user dictates fields, one or several per sentence, usually as field name + value: \"issue number twelve\", \"grade nine point eight, price twenty five\". Match each field by its label and fill it with type_text; several fields in one sentence means several type_text calls in the same response, all with finish=true.
+- Convert spoken numbers to digits: \"twelve\" → 12, \"nine point eight\" → 9.8, \"twenty five dollars\" → 25, a price of \"eighteen fifty\" → 18.50.
+- Dropdowns (kind dropdown): type_text the value said; it picks the matching option.
+- Searchable dropdowns (kind dropdown-search): type_text the code or words said, with finish=false, then read the results. Spelled letters are one code (\"F A N\" → FAN, \"fan two\" → FAN2). Click a result only when what they said identifies exactly one: the full code (FAN2) or words only that result has. A partial code or a name several results share (\"FAN\", \"ASM\", \"Fantastic Four\") is ambiguous: never guess, call ask and leave the list open. Their next words name the option, by title or by code, and you click it. A wrong pick is a wrong inventory record.
+- \"next\", \"save\", \"save and next\", \"submit\": click the form's save/submit button with finish=true.";
 
 pub fn tools() -> Value {
     // Every action says whether it completes the request, so simple requests take one model call.
@@ -43,7 +50,7 @@ pub fn tools() -> Value {
     json!([
         action("navigate", "Open a URL in the current tab.", json!({"url": {"type": "string"}}), &["url"]),
         action("click", "Click an element by index.", json!({"index": {"type": "integer"}}), &["index"]),
-        action("type_text", "Replace the text of an input by index; submit=true presses Enter.",
+        action("type_text", "Fill a field by index: text inputs get the text; dropdowns choose the matching option; searchable dropdowns open and search for the text. submit=true presses Enter.",
           json!({"index": {"type": "integer"}, "text": {"type": "string"}, "submit": {"type": "boolean"}}), &["index", "text"]),
         action("press_key", "Press a key on the focused element.",
           json!({"key": {"type": "string", "enum": ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Backspace", " "]}}), &["key"]),
@@ -52,6 +59,8 @@ pub fn tools() -> Value {
         action("go_forward", "Browser forward.", json!({}), &[]),
         action("reload", "Reload the page.", json!({}), &[]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
+        end("ask", "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
+          json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}), &["question"]),
         end("done", "The request is complete (use when the last page state shows it's done).", json!({"summary": {"type": "string", "description": "a few words shown on screen"}}), &["summary"]),
         end("ignore", "The speech was not a request for the browser.", json!({}), &[]),
     ])
@@ -73,6 +82,8 @@ pub trait Browser {
 pub struct Agent {
     pub client: Client,
     pub model: String,
+    /// The user's own notes about their sites, added to the system prompt.
+    pub instructions: String,
     /// Short log of earlier requests so "go back to that" or "the next one" has context.
     recent: Vec<String>,
 }
@@ -80,6 +91,7 @@ pub struct Agent {
 pub enum Outcome {
     Done(String),
     Said(String),
+    Asked(String),
     Ignored,
     Cancelled,
     Failed(String),
@@ -87,7 +99,7 @@ pub enum Outcome {
 
 impl Agent {
     pub fn new(client: Client, model: String) -> Self {
-        Self { client, model, recent: Vec::new() }
+        Self { client, model, instructions: String::new(), recent: Vec::new() }
     }
 
     fn page_state(browser: &dyn Browser) -> String {
@@ -95,13 +107,15 @@ impl Agent {
             Ok(v) => v,
             Err(e) => return format!("(could not read the page: {e})"),
         };
+        let notes = snap["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
         let els = snap["elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         format!(
-            "URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}\nVisible text:\n{}",
+            "URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
             snap["url"].as_str().unwrap_or(""),
             snap["title"].as_str().unwrap_or(""),
             snap["scroll"].as_str().unwrap_or(""),
             if els.is_empty() { "(none)" } else { &els },
+            if notes.is_empty() { String::new() } else { format!("\nOpen dropdown says: {notes}") },
             snap["text"].as_str().unwrap_or(""),
         )
     }
@@ -112,8 +126,13 @@ impl Agent {
         // The previous request may have finished on a navigation that's still loading.
         browser.wait_if_loading();
         let history = if self.recent.is_empty() { String::new() } else { format!("Earlier requests:\n{}\n\n", self.recent.join("\n")) };
+        let system = if self.instructions.trim().is_empty() {
+            SYSTEM.to_owned()
+        } else {
+            format!("{SYSTEM}\n\nThe user's notes about their sites (follow them):\n{}", self.instructions.trim())
+        };
         let mut messages = vec![
-            json!({"role": "system", "content": SYSTEM}),
+            json!({"role": "system", "content": system}),
             json!({"role": "user", "content": format!("{history}Current page:\n{}\n\nUser said: \"{command}\"", Self::page_state(browser))}),
         ];
         let mut actions: Vec<String> = Vec::new();
@@ -137,6 +156,7 @@ impl Agent {
                 }
                 let mut finish = None;
                 let mut acted = false;
+                let mut finished_by: Vec<String> = Vec::new();
                 for call in &calls {
                     if cancel.load(Ordering::Relaxed) {
                         break 'turns Outcome::Cancelled;
@@ -144,14 +164,17 @@ impl Agent {
                     let name = call["function"]["name"].as_str().unwrap_or("");
                     let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
                     let result = self.act(name, &args, browser, &mut finish);
-                    if args["finish"].as_bool() == Some(true) && finish.is_none() && !result.starts_with("error") {
-                        finish = Some(Outcome::Done(capitalize(&result)));
+                    if args["finish"].as_bool() == Some(true) && !result.starts_with("error") {
+                        finished_by.push(result.clone());
                     }
-                    if !matches!(name, "say" | "done" | "ignore") {
+                    if !matches!(name, "say" | "ask" | "done" | "ignore") {
                         acted = true;
                         actions.push(format!("{name}({args})"));
                     }
                     messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
+                }
+                if finish.is_none() && !finished_by.is_empty() {
+                    finish = Some(Outcome::Done(capitalize(&finished_by.join(" · "))));
                 }
                 if let Some(f) = finish {
                     break 'turns f;
@@ -167,6 +190,7 @@ impl Agent {
         let what = match &outcome {
             Outcome::Done(s) => s.clone(),
             Outcome::Said(s) => format!("said: {s}"),
+            Outcome::Asked(q) => format!("asked the user: {q} (waiting for their answer)"),
             Outcome::Ignored => return outcome,
             Outcome::Cancelled => "cancelled".into(),
             Outcome::Failed(e) => format!("failed: {e}"),
@@ -211,6 +235,12 @@ impl Agent {
                 browser.speak(&t);
                 *finish = Some(Outcome::Said(t));
                 "spoken".into()
+            }
+            "ask" => {
+                let q = text("question");
+                browser.status(&q, "ask");
+                *finish = Some(Outcome::Asked(q));
+                "waiting for the user".into()
             }
             "done" => {
                 if finish.is_none() {

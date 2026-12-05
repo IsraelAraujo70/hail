@@ -27,6 +27,8 @@ use audio::AudioEvent;
 use openrouter::Client;
 
 const BAR_HEIGHT: u32 = 72;
+/// The bar grows to this while settings are open.
+const BAR_HEIGHT_SETTINGS: u32 = 300;
 const HOME: &str = "https://www.google.com";
 
 enum UserEvent {
@@ -44,6 +46,9 @@ struct Config {
     key: String,
     #[serde(default)]
     model: String,
+    /// Notes for the assistant about the user's sites, e.g. what "next" means on their form.
+    #[serde(default)]
+    instructions: String,
 }
 
 impl Config {
@@ -119,18 +124,23 @@ impl Browser for PageHandle {
 
     fn settle(&self) {
         let start = Instant::now();
-        std::thread::sleep(Duration::from_millis(300));
+        // Give a click that navigates time to report the load starting.
+        std::thread::sleep(Duration::from_millis(150));
         while start.elapsed() < Duration::from_secs(6) {
-            let ready = self.eval("document.readyState").ok();
-            let ready = ready.as_ref().and_then(Value::as_str).unwrap_or("loading");
+            let st = self.eval("pageState()").unwrap_or_default();
+            let ready = st["ready"].as_str().unwrap_or("loading");
+            let searching = st["searching"].as_bool().unwrap_or(false);
+            let quiet = st["quietMs"].as_u64().unwrap_or(0) >= 250;
             let loading = self.0.loading.load(Ordering::Relaxed);
-            // Don't wait on ads and trackers: an interactive document is good enough after a moment.
-            if (!loading && ready == "complete") || (ready != "loading" && start.elapsed() > Duration::from_millis(1500)) {
+            // Settled: loaded, no dropdown still searching, and the DOM still for a moment. Pages that
+            // never stop animating (or waiting on ads) get through once the document is interactive.
+            if (ready == "complete" && !loading && !searching && quiet)
+                || (ready != "loading" && !searching && start.elapsed() > Duration::from_secs(2))
+            {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(80));
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
 
     fn wait_if_loading(&self) {
@@ -243,10 +253,11 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             }
             slot => slot.insert(Agent::new(Client::new(config.key.clone()), config.model.clone())),
         };
+        agent.instructions = config.instructions.clone();
         shared.cancel.store(false, Ordering::Relaxed);
         match agent.run(&command, &page, &shared.cancel) {
             Outcome::Done(s) => page.status(&s, ""),
-            Outcome::Said(_) => {}
+            Outcome::Said(_) | Outcome::Asked(_) => {}
             Outcome::Ignored => page.status("", ""),
             Outcome::Cancelled => page.status("Cancelled.", ""),
             Outcome::Failed(e) => page.status(&e, "error"),
@@ -280,23 +291,35 @@ fn simulate(files: Vec<String>, audio_tx: Sender<AudioEvent>, idle: Receiver<()>
     });
 }
 
-fn bounds(width: u32, height: u32, bar: bool) -> Rect {
+fn layout(window: &tao::window::Window, bar: &WebView, page: &WebView, bar_height: u32) {
+    let s = window.inner_size().to_logical::<u32>(window.scale_factor());
+    let _ = bar.set_bounds(bounds(s.width, s.height, bar_height, true));
+    let _ = page.set_bounds(bounds(s.width, s.height, bar_height, false));
+}
+
+fn bounds(width: u32, height: u32, bar_height: u32, bar: bool) -> Rect {
     if bar {
-        Rect { position: LogicalPosition::new(0, 0).into(), size: LogicalSize::new(width, BAR_HEIGHT).into() }
+        Rect { position: LogicalPosition::new(0, 0).into(), size: LogicalSize::new(width, bar_height).into() }
     } else {
         Rect {
-            position: LogicalPosition::new(0, BAR_HEIGHT).into(),
-            size: LogicalSize::new(width, height.saturating_sub(BAR_HEIGHT)).into(),
+            position: LogicalPosition::new(0, bar_height).into(),
+            size: LogicalSize::new(width, height.saturating_sub(bar_height)).into(),
         }
     }
 }
 
 fn main() -> wry::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let simulated: Vec<String> = match args.first().map(String::as_str) {
-        Some("--simulate") => args[1..].to_vec(),
-        _ => Vec::new(),
-    };
+    let mut home = HOME.to_owned();
+    let mut simulated: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--url" => home = agent::normalize_url(&it.next().expect("--url needs a URL")),
+            "--simulate" => simulated.extend(it.by_ref()),
+            other => home = agent::normalize_url(other),
+        }
+    }
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -355,15 +378,15 @@ fn main() -> wry::Result<()> {
     let p = proxy.clone();
     let bar = build(
         WebViewBuilder::new()
-            .with_bounds(bounds(size.width, size.height, true))
+            .with_bounds(bounds(size.width, size.height, BAR_HEIGHT, true))
             .with_html(include_str!("bar.html"))
             .with_ipc_handler(move |req| drop(p.send_event(UserEvent::BarIpc(req.into_body())))),
     )?;
     let (p1, p2) = (proxy.clone(), proxy.clone());
     let page = build(
         WebViewBuilder::new()
-            .with_bounds(bounds(size.width, size.height, false))
-            .with_url(HOME)
+            .with_bounds(bounds(size.width, size.height, BAR_HEIGHT, false))
+            .with_url(&home)
             .with_devtools(cfg!(debug_assertions))
             .with_on_page_load_handler(move |ev, url| {
                 drop(p1.send_event(UserEvent::PageLoad { url, finished: matches!(ev, PageLoadEvent::Finished) }))
@@ -394,6 +417,8 @@ fn main() -> wry::Result<()> {
         std::thread::spawn(move || agent_thread(s, cmd_rx, idle_tx));
     }
 
+    let mut bar_height = BAR_HEIGHT;
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _ = &audio_tx;
@@ -401,11 +426,7 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } | Event::UserEvent(UserEvent::Quit) => {
                 *control_flow = ControlFlow::Exit
             }
-            Event::WindowEvent { event: WindowEvent::Resized(s), .. } => {
-                let s = s.to_logical::<u32>(window.scale_factor());
-                let _ = bar.set_bounds(bounds(s.width, s.height, true));
-                let _ = page.set_bounds(bounds(s.width, s.height, false));
-            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. } => layout(&window, &bar, &page, bar_height),
             Event::UserEvent(UserEvent::Bar(v)) => {
                 let _ = bar.evaluate_script(&format!("window.ui && ui.update({v})"));
             }
@@ -429,7 +450,7 @@ fn main() -> wry::Result<()> {
                     "ready" => {
                         let c = shared.config.lock().unwrap().clone();
                         let mic = if mic_error.is_some() { "error" } else { "live" };
-                        let mut state = json!({"mic": mic, "model": c.model, "url": page.url().unwrap_or_default()});
+                        let mut state = json!({"mic": mic, "model": c.model, "instructions": c.instructions, "url": page.url().unwrap_or_default()});
                         if let Some(e) = &mic_error {
                             state["status"] = json!(format!("Microphone unavailable: {e}"));
                             state["kind"] = json!("error");
@@ -438,6 +459,10 @@ fn main() -> wry::Result<()> {
                             state["needsKey"] = json!(true);
                         }
                         shared.bar(state);
+                    }
+                    "settings" => {
+                        bar_height = if msg["open"].as_bool() == Some(true) { BAR_HEIGHT_SETTINGS } else { BAR_HEIGHT };
+                        layout(&window, &bar, &page, bar_height);
                     }
                     "navigate" => {
                         let url = agent::normalize_url(msg["url"].as_str().unwrap_or(""));
@@ -462,6 +487,9 @@ fn main() -> wry::Result<()> {
                         }
                         if let Some(m) = msg["model"].as_str().filter(|m| !m.is_empty()) {
                             c.model = m.to_owned();
+                        }
+                        if let Some(n) = msg["instructions"].as_str() {
+                            c.instructions = n.trim().to_owned();
                         }
                         let saved = c.save();
                         let status = match saved {

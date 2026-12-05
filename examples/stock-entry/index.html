@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stock entry</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/select2/4.1.0-rc.0/css/select2.min.css">
+<style>
+  body { font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; background: #f4f5f7; color: #1d2330; margin: 0; }
+  header { background: #1d2330; color: #fff; padding: 14px 28px; font-weight: 600; }
+  main { max-width: 720px; margin: 28px auto; padding: 0 20px; }
+  .card { background: #fff; border-radius: 10px; padding: 24px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  h1 { font-size: 20px; margin: 0 0 18px; }
+  .field { margin-bottom: 16px; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; font-size: 14px; }
+  input, select { width: 100%; box-sizing: border-box; height: 38px; border: 1px solid #c9ced8; border-radius: 6px; padding: 0 10px; font: inherit; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
+  .select2-container .select2-selection--single { height: 38px; border-color: #c9ced8; }
+  .select2-container--default .select2-selection--single .select2-selection__rendered { line-height: 36px; }
+  .select2-container--default .select2-selection--single .select2-selection__arrow { height: 36px; }
+  .actions { display: flex; gap: 10px; margin-top: 8px; }
+  button { height: 40px; padding: 0 18px; border-radius: 6px; border: 1px solid #c9ced8; background: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  button.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  #msg { margin-top: 12px; min-height: 20px; font-weight: 600; }
+  #msg.ok { color: #15803d; } #msg.err { color: #b91c1c; }
+  table { width: 100%; border-collapse: collapse; margin-top: 24px; background: #fff; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid #eef0f3; font-size: 14px; }
+  th { background: #fafbfc; }
+</style>
+</head>
+<body>
+<header>Comic Stock · Inventory</header>
+<main>
+  <div class="card">
+    <h1>New stock entry <span id="count" style="color:#8b93a3;font-weight:500"></span></h1>
+    <form id="entry" autocomplete="off">
+      <div class="field">
+        <label for="title">Title code</label>
+        <select id="title" name="title"></select>
+      </div>
+      <div class="row">
+        <div class="field"><label for="issue">Issue number</label><input id="issue" name="issue" inputmode="numeric"></div>
+        <div class="field"><label for="grade">Grade</label>
+          <select id="grade" name="grade">
+            <option value="">Choose…</option>
+            <option>10.0</option><option>9.9</option><option>9.8</option><option>9.6</option><option>9.4</option>
+            <option>9.2</option><option>9.0</option><option>8.5</option><option>8.0</option><option>7.5</option>
+            <option>7.0</option><option>6.5</option><option>6.0</option><option>5.0</option><option>4.0</option>
+            <option>3.0</option><option>2.0</option><option>1.0</option>
+          </select>
+        </div>
+        <div class="field"><label for="price">Price ($)</label><input id="price" name="price" type="number" step="0.01" min="0"></div>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">Save &amp; next</button>
+        <button type="button" id="clear">Clear</button>
+      </div>
+      <div id="msg"></div>
+    </form>
+  </div>
+  <table>
+    <thead><tr><th>Title</th><th>Issue</th><th>Grade</th><th>Price</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="4" style="color:#8b93a3">Nothing entered yet.</td></tr></tbody>
+  </table>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/select2/4.1.0-rc.0/js/select2.min.js"></script>
+<script>
+  $('#title').select2({
+    placeholder: 'Search by code or title',
+    width: '100%',
+    minimumInputLength: 1,
+    ajax: { url: '/api/titles', delay: 200, data: (p) => ({ q: p.term }), processResults: (d) => d },
+  });
+  async function refresh() {
+    const rows = await (await fetch('/api/entries')).json();
+    $('#count').text(rows.length ? '· ' + rows.length + ' saved' : '');
+    if (!rows.length) return;
+    $('#rows').empty();
+    for (const r of rows.slice().reverse()) {
+      $('#rows').append($('<tr>').append($('<td>').text(r.titleText), $('<td>').text(r.issue), $('<td>').text(r.grade), $('<td>').text('$' + Number(r.price).toFixed(2))));
+    }
+  }
+  function reset() {
+    $('#title').val(null).trigger('change');
+    $('#entry')[0].reset();
+  }
+  $('#clear').on('click', reset);
+  $('#entry').on('submit', async (e) => {
+    e.preventDefault();
+    const data = $('#title').select2('data')[0];
+    const entry = { title: $('#title').val(), titleText: data ? data.text : '', issue: $('#issue').val(), grade: $('#grade').val(), price: $('#price').val() };
+    const res = await fetch('/api/entries', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(entry) });
+    const body = await res.json();
+    if (!res.ok) { $('#msg').attr('class', 'err').text('Not saved: ' + body.error); return; }
+    $('#msg').attr('class', 'ok').text('Saved ' + entry.titleText + ' #' + entry.issue + '. Ready for the next one.');
+    reset();
+    refresh();
+  });
+  refresh();
+</script>
+</body>
+</html>
