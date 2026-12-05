@@ -673,9 +673,11 @@ impl Ui {
     pub fn set_speaking(&mut self, on: bool, _tx: &mut Tx) {
         self.vad_speaking = on;
         if on && self.shared.listening.load(Ordering::Relaxed) {
+            // A new request: what was heard for the last one no longer applies.
+            self.heard.clear();
             self.hud_listening();
         } else if self.hud == Hud::Listening {
-            self.hud = Hud::Hidden;
+            self.hide_hud();
         }
     }
 
@@ -1333,6 +1335,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
             row()
                 .key("addr-idle")
                 .grow(1.0)
+                .min_w(0.0)
                 .h_full()
                 .center()
                 .gap(6.0)
@@ -1402,7 +1405,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         .hover(t.hover)
         .on_press(|ui: &mut Ui| ui.cancel())
         .child(glyph(&icons::CLOSE, 11.0, t.text2));
-    let mut cap = row().key("hud").grow(1.0).h_full().center_y().gap(9.0).pl(14.0).pr(8.0);
+    let mut cap = row().key("hud").grow(1.0).min_w(0.0).h_full().center_y().gap(9.0).pl(14.0).pr(8.0);
     match &ui.hud {
         Hud::Listening => {
             let l = (ui.level * 30.0).min(1.0);
@@ -1450,7 +1453,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         Hud::Hidden => {}
     }
     if let Hud::Answer { kind: Kind::Ask, .. } = ui.hud {
-        return el().key("hud-ring").grow(1.0).h_full().radius(18.0).border(1.5, t.yellow).child(cap);
+        return row().key("hud-ring").grow(1.0).min_w(0.0).h_full().radius(18.0).border(1.5, t.yellow).child(cap);
     }
     cap
 }
@@ -1966,6 +1969,21 @@ mod tests {
         ui.prefs.panel = true;
         let r = rt(ui);
         assert!(r.find("hud").is_none() && r.find("p-sheet").is_some());
+    }
+
+    #[test]
+    fn a_long_answer_stays_inside_the_address_field() {
+        let mut ui = Ui::headless();
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "It's the Wikipedia article on Alberto Santos-Dumont, the Brazilian aeronaut and inventor. It covers his life, his airships and the 14-bis.".repeat(2), until: None };
+        let mut r = rt(ui);
+        r.frame(0.5);
+        let els = r.elements();
+        let field = els.iter().find(|e| e.key.as_deref() == Some("addr")).unwrap().rect;
+        let inside: Vec<_> = els.iter().filter(|e| e.path.contains("hud")).collect();
+        assert!(!inside.is_empty());
+        for e in inside {
+            assert!(e.rect[0] + e.rect[2] <= field[0] + field[2] + 0.5, "{} {:?} overflows the field {field:?}", e.path, e.rect);
+        }
     }
 
     #[test]
