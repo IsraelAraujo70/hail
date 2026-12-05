@@ -1128,8 +1128,8 @@ mod tests {
     #[test]
     fn an_import_says_what_came_over_and_what_did_not_in_each_language() {
         use crate::i18n::apply;
-        let (done, failed) = (vec![tr_n("import.favorites.one", "import.favorites.other", 1), tr_n("import.history_items.one", "import.history_items.other", 1200)], vec![tr_with("import.fail_passwords", &[("error", &"denied")])]);
         apply("en");
+        let (done, failed) = (vec![tr_n("import.favorites.one", "import.favorites.other", 1), tr_n("import.history_items.one", "import.history_items.other", 1200)], vec![tr_with("import.fail_passwords", &[("error", &"denied")])]);
         assert_eq!(import_summary(&done, &[]), "Imported 1 favorite, 1,200 history items.");
         assert_eq!(import_summary(&[], &[]), "Nothing to import.");
         assert_eq!(import_summary(&done, &failed), "Imported 1 favorite, 1,200 history items. Couldn't import passwords (denied).");

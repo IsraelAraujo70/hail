@@ -114,3 +114,28 @@ pub fn registry_json() -> Value {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the registry shows people is `tkey`'d catalog keys: a plain English string (or a typo)
+    /// there would come out of `tr` unchanged, in both languages.
+    #[test]
+    fn everything_the_registry_shows_is_a_catalog_key_in_both_languages() {
+        let shown = |p: &Provider| {
+            let models = p.chat.iter().flat_map(|c| c.models).chain(p.speech.iter().flat_map(|s| s.models)).map(|m| m.note);
+            let settings = p.settings.iter().flat_map(|s| [s.label, s.help]);
+            models.chain(settings).collect::<Vec<_>>()
+        };
+        for lang in ["en", "pt"] {
+            crate::i18n::apply(lang);
+            for p in REGISTRY {
+                for key in shown(p) {
+                    assert_ne!(tr(key), key, "{} shows {key:?}, which isn't in the {lang} catalog", p.id);
+                }
+            }
+        }
+        crate::i18n::apply("en");
+    }
+}

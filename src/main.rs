@@ -242,7 +242,7 @@ fn local_command(text: &str) -> Option<Local> {
     let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
     match t.trim() {
         "stop listening" | "pause listening" | "stop listening please" | "go to sleep" | "mute" => Some(Local::Pause),
-        "parar de ouvir" | "pare de ouvir" | "pausar" | "pausar a escuta" | "silenciar" | "dormir" => Some(Local::Pause),
+        "parar de ouvir" | "pare de ouvir" | "pausar a escuta" | "pausar escuta" | "silenciar" | "dormir" => Some(Local::Pause),
         "start listening" | "resume listening" | "wake up" | "unmute" => Some(Local::Resume),
         "voltar a ouvir" | "volte a ouvir" | "comecar a ouvir" | "começar a ouvir" | "continuar ouvindo" | "acordar" | "ativar o som" => Some(Local::Resume),
         "stop" | "cancel" | "never mind" | "nevermind" | "wait stop" => Some(Local::Cancel),

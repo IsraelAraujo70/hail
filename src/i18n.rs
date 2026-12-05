@@ -84,8 +84,12 @@ mod current_lang {
             // Before the first `apply` (the command-line flags): the system's language.
             _ => {
                 let lang = super::resolve("auto", &rune::system_languages());
-                set(lang);
-                lang
+                // An explicit `apply` that got in first wins over this default.
+                match CURRENT.compare_exchange(UNSET, lang as u8, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => lang,
+                    Err(1) => Lang::Pt,
+                    Err(_) => Lang::En,
+                }
             }
         }
     }
@@ -147,10 +151,25 @@ pub const fn tkey(key: &'static str) -> &'static str {
 
 /// `tr` with each `{name}` in the text replaced by its value.
 pub fn tr_with(key: &'static str, args: &[(&str, &dyn Display)]) -> String {
-    let mut out = tr(key).to_owned();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), &value.to_string());
+    // One pass over the text, so a value that happens to contain "{name}" is left as it is.
+    let text = tr(key);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        match tail.find('}').and_then(|end| args.iter().find(|(name, _)| *name == &tail[1..end]).map(|(_, v)| (end, v))) {
+            Some((end, value)) => {
+                out.push_str(&value.to_string());
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -299,6 +318,12 @@ mod tests {
         assert_eq!(tr("menu.new_tab"), "Nova Aba");
         assert_eq!(tr_with("menu.tab_n", &[("n", &3)]), "Aba 3");
         assert_eq!(thousands(), '.');
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_placeholder_is_left_alone() {
+        apply("en");
+        assert_eq!(tr_with("hotkey.invalid", &[("shortcut", &"{error}"), ("error", &"nope")]), "“{error}” isn't a shortcut: nope");
     }
 
     #[test]
