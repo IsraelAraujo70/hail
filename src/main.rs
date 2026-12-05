@@ -50,6 +50,8 @@ pub struct Shared {
     pub listening: AtomicBool,
     pub mic: Arc<audio::Control>,
     pub cancel: Arc<AtomicBool>,
+    /// The agent is working on a request.
+    pub working: AtomicBool,
     pub loading: AtomicBool,
     /// Title and URL of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<(String, String)>, usize)>,
@@ -338,7 +340,10 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
         };
         agent.instructions = config.instructions.clone();
         shared.cancel.store(false, Ordering::Relaxed);
-        match agent.run(&command, &page, &shared.cancel) {
+        shared.working.store(true, Ordering::Relaxed);
+        let outcome = agent.run(&command, &page, &shared.cancel);
+        shared.working.store(false, Ordering::Relaxed);
+        match outcome {
             Outcome::Done(s) => {
                 shared.status(&s, Kind::Done);
                 shared.log(Role::Done, &s);
@@ -550,6 +555,7 @@ fn main() {
         listening: AtomicBool::new(true),
         mic: Arc::new(audio::Control::default()),
         cancel: Arc::new(AtomicBool::new(false)),
+        working: AtomicBool::new(false),
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
         login_origins: Mutex::new(Default::default()),
@@ -584,17 +590,11 @@ fn main() {
     let suggest = app.overlay(ui::suggest_overlay(), ui::Suggest::new(handle.clone()));
 
     let init_shared = shared.clone();
-    let mut stream = None;
-    let mut mic_error = None;
     if simulating {
         // SAFETY: set before any other thread starts.
         unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
         simulate(simulated, audio_tx.clone(), idle_rx, shared.clone());
     } else if !headless {
-        match audio::start(audio_tx.clone(), shared.mic.clone()) {
-            Ok(s) => stream = Some(s),
-            Err(e) => mic_error = Some(e),
-        }
         refresh_logins(&shared);
     }
     {
@@ -603,15 +603,22 @@ fn main() {
         let s = shared.clone();
         std::thread::spawn(move || agent_thread(s, cmd_rx, idle_tx));
     }
-    // The stream must stay on this thread (cpal streams aren't Send): park it in the UI thread's registry.
-    web::keep_stream(stream);
-    let _audio_tx = audio_tx;
-    app = app.init(move || Ui::new(init_shared, simulating, mic_error, suggest));
+    app = app.init(move || Ui::new(init_shared, simulating, suggest));
     app.on_window(move |window| {
         web::attach(window);
+        // The mic opens once the window is up (it takes a moment); the stream stays on this thread
+        // (cpal streams aren't Send), in the UI thread's registry.
+        let mut mic_error = None;
+        if !simulating && !headless {
+            match audio::start(audio_tx.clone(), shared.mic.clone()) {
+                Ok(s) => web::keep_stream(Some(s)),
+                Err(e) => mic_error = Some(e),
+            }
+        }
         let urls = urls.clone();
         if let Some(app) = shared.app.get() {
             app.update(move |ui, tx| {
+                ui.mic_error = mic_error;
                 for u in urls {
                     ui.open_tab(Some(u), false, tx);
                 }

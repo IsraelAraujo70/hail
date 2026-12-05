@@ -88,7 +88,10 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
         // Start-page chips are links to vb://command/?q=…: run them instead of navigating.
         .with_navigation_handler(move |url| match crate::command_link(&url) {
             Some(text) => {
-                crate::request(&s2, &text, false);
+                // The assistant clicking a chip (it reads the start page too) would ask itself again.
+                if !s2.working.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::request(&s2, &text, false);
+                }
                 false
             }
             None => true,

@@ -368,7 +368,7 @@ fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, s
 // ── The window ───────────────────────────────────────────────────────────────
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let t = Theme::new(cx.system_dark(), &ui.prefs.accent, cx.accent());
+    let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
     let s = &ui.settings;
     let mut bar = row().key("bar").w_full().h(56.0).center().gap(2.0).window_drag();
     for (p, name, ic) in PANES {
@@ -533,8 +533,8 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
             .px(10.0)
             .radius(5.0)
             .center()
-            .fill(if on { if t.dark { rgb(99, 99, 102) } else { Color::WHITE } } else { Color::TRANSPARENT })
-            .shadow(if on { 0.5 } else { 0.0 }, if on { 1.5 } else { 0.0 }, t.shadow.alpha(if on { 0.2 } else { 0.0 }))
+            .fill(if on { if t.dark { rgb(108, 108, 112) } else { Color::WHITE } } else { Color::TRANSPARENT })
+            .shadow(if on { 0.5 } else { 0.0 }, if on { 2.0 } else { 0.0 }, Color::BLACK.alpha(if on { 0.25 } else { 0.0 }))
             .on_press_tx(move |ui: &mut Ui, tx| ui.set_pref("panel", json!(v), tx))
             .child(text(title).font(font(size::BODY, 400.0)).color(t.text))
     };
@@ -582,7 +582,6 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
     let s = &ui.settings;
     let i = b.index();
     let (provider_id, model) = b.current(&ui.prefs);
-    let offers: Vec<&Provider> = providers::REGISTRY.iter().filter(|p| b.models(p).is_some()).collect();
     let Some(provider) = providers::get(provider_id) else { return Vec::new() };
     let prefix = ["a", "v"][i];
     let pick_provider = popup(t, &format!("{prefix}-prov"), provider.name, move |ui, tx| {
@@ -597,9 +596,7 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
         });
     });
     let mut rows = Vec::new();
-    if offers.len() > 1 || b == Backend::Speech {
-        rows.push(setting(t, &format!("{prefix}-prov-row"), "Provider", None, pick_provider));
-    }
+    rows.push(setting(t, &format!("{prefix}-prov-row"), "Provider", None, pick_provider));
     let models = b.models(provider).unwrap_or(&[]);
     let known = models.iter().find(|m| m.id == model && !s.custom[i]);
     let pick_model = popup(t, &format!("{prefix}-pick"), known.map_or("Other…", |m| m.name), move |ui, tx| {

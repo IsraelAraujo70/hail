@@ -106,7 +106,7 @@ for (const [id, all] of [['favorites', DATA.favorites], ['frequent', DATA.freque
   // One tile per site name: "Google" twice is noise.
   const list = all.filter((s) => { const n = pretty(s.title, s.url); return !seen.has(n) && seen.add(n); });
   const sec = document.getElementById(id);
-  if (list.length < (id === 'favorites' ? 2 : 1)) { sec.style.display = 'none'; continue; }
+  if (!list.length) { sec.style.display = 'none'; continue; }
   sec.querySelector('.grid').innerHTML = list.map(tile).join('');
 }
 

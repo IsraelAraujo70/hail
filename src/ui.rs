@@ -186,8 +186,8 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(shared: Arc<Shared>, simulating: bool, mic_error: Option<String>, suggest: OverlayHandle<Suggest>) -> Self {
-        let mut ui = Ui { simulating, mic_error, suggest: Some(suggest), tabs: Vec::new(), next_id: 1, ..Ui::with_shared(shared) };
+    pub fn new(shared: Arc<Shared>, simulating: bool, suggest: OverlayHandle<Suggest>) -> Self {
+        let mut ui = Ui { simulating, suggest: Some(suggest), tabs: Vec::new(), next_id: 1, ..Ui::with_shared(shared) };
         ui.refresh_favorites();
         ui
     }
@@ -237,6 +237,7 @@ impl Ui {
             listening: true.into(),
             mic: Default::default(),
             cancel: Default::default(),
+            working: false.into(),
             loading: false.into(),
             tabs: Default::default(),
             login_origins: Default::default(),
@@ -282,9 +283,11 @@ impl Ui {
         self.active = index;
         let id = self.tabs[index].id;
         web::show(id);
-        if !self.addr_focus {
-            web::focus_page(id);
+        // Like Safari, switching tabs leaves the address field for the new tab's page.
+        if self.addr_focus {
+            self.end_address();
         }
+        web::focus_page(id);
         self.shared.loading.store(self.tabs[index].loading, Ordering::Relaxed);
         self.sync_tabs();
     }
@@ -357,29 +360,40 @@ impl Ui {
         }
         if finished {
             self.shared.library.lock().unwrap().visit(&url, &t.title);
-            // The page's icon, and whether it has a login form we hold a password for. Icons honor
-            // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons are
-            // skipped for a raster one (this draws PNG, ICO, JPEG, GIF, WebP and BMP).
-            let js = agent::wrap(
-                "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: loginForm().hasPassword}; })()",
-            );
-            let app = self.shared.app.get().cloned();
-            web::with(id, move |v| {
-                v.evaluate_script_with_callback(&js, move |r| {
-                    let v: Value = serde_json::from_str(&r).unwrap_or_default();
-                    let v = match &v {
-                        Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
-                        _ => v,
-                    };
-                    let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
-                    let login = v["login"].as_bool().unwrap_or(false);
-                    if let Some(app) = &app {
-                        app.update(move |ui, _| ui.page_info(id, icon, touch, login));
-                    }
-                })
+            self.query_page_info(id);
+            // Sites that pick their icon by script (GitHub's dark-mode favicon) settle a moment later.
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                shared.ui(move |ui, _| ui.query_page_info(id));
             });
         }
         self.sync_tabs();
+    }
+
+    /// Asks the page for its icon and whether it has a login form we hold a password for.
+    fn query_page_info(&self, id: u64) {
+        // The page's icon, and whether it has a login form we hold a password for. Icons honor
+        // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons are
+        // skipped for a raster one (this draws PNG, ICO, JPEG, GIF, WebP and BMP).
+        let js = agent::wrap(
+            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: loginForm().hasPassword}; })()",
+        );
+        let app = self.shared.app.get().cloned();
+        web::with(id, move |v| {
+            v.evaluate_script_with_callback(&js, move |r| {
+                let v: Value = serde_json::from_str(&r).unwrap_or_default();
+                let v = match &v {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                    _ => v,
+                };
+                let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
+                let login = v["login"].as_bool().unwrap_or(false);
+                if let Some(app) = &app {
+                    app.update(move |ui, _| ui.page_info(id, icon, touch, login));
+                }
+            })
+        });
     }
 
     pub fn page_title(&mut self, id: u64, title: String) {
@@ -1086,7 +1100,7 @@ fn divider(t: &Theme) -> El {
 }
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let t = Theme::new(cx.system_dark(), &ui.prefs.accent, cx.accent());
+    let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
     let p = &ui.prefs;
     let side = p.layout == "side";
     let rail = side && !p.sidebar;
@@ -1107,16 +1121,15 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         content
     });
 
-    let mut body = row().key("body").grow(1.0).min_h(0.0).w_full();
+    let mut pages = row().key("pages").grow(1.0).min_h(0.0).w_full();
     if sidebar_open {
-        body = body.child(sidebar(ui, &t, rail));
+        pages = pages.child(sidebar(ui, &t, rail));
     }
-    body = body.child(middle);
-    if panel {
-        body = body.child(assistant(ui, &t));
-    }
-
-    let mut root = col()
+    pages = pages.child(middle);
+    // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it.
+    let main = if rail { col().key("main").grow(1.0).min_w(0.0).h_full().child(toolbar(ui, &t, false, panel)).child(pages) } else { pages.h_full() };
+    // The assistant panel runs the window's full height, beside everything else.
+    let mut root = row()
         .key("root")
         .w_full()
         .h_full()
@@ -1127,12 +1140,12 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 return true;
             }
             false
-        });
-    if rail {
-        // Rail: the toolbar spans the window and the strip of site icons sits under it.
-        root = root.child(toolbar(ui, &t, false, panel));
+        })
+        .child(main.grow(1.0).min_w(0.0));
+    if panel {
+        root = root.child(assistant(ui, &t));
     }
-    root.child(body)
+    root
 }
 
 // ── Toolbar ──────────────────────────────────────────────────────────────────
