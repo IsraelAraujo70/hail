@@ -2,6 +2,7 @@
 //! Settings (a centered title, a row of pane icons, grouped rows with macOS control metrics) and
 //! sized to the pane it shows.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rune::{Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
@@ -9,6 +10,8 @@ use serde_json::json;
 
 use crate::theme::{ACCENTS, Theme, WindowFill, icons, size};
 use crate::ui::{UpdateState, Ui, font, glyph, label};
+use crate::config::Config;
+use crate::providers::{self, Provider};
 use crate::{chrome, library, vault};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,14 +36,50 @@ const PANES: [(Pane, &str, &Icon); 7] = [
     (Pane::Updates, "Updates", &icons::RELOAD),
 ];
 
-/// Curated models (checked to support tool calling on OpenRouter); "Other…" takes any ID.
-pub const MODELS: [(&str, &str, &str); 5] = [
-    ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "Fastest. The default."),
-    ("anthropic/claude-haiku-5.5", "Claude Haiku 5.5", "Fast and careful."),
-    ("openai/gpt-5.6-luna-pro", "GPT-5.6 Luna Pro", "Fast, good at forms."),
-    ("google/gemini-4-hydrogen", "Gemini 4 Hydrogen", "Balanced."),
-    ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5", "Smartest. Slower and pricier."),
-];
+/// The two things a provider can do for the app: drive the browser (chat with tools) or turn
+/// speech into text. Each has its own provider, model and Settings group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Chat,
+    Speech,
+}
+
+impl Backend {
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn provider_pref(self) -> &'static str {
+        match self {
+            Backend::Chat => "agent_provider",
+            Backend::Speech => "voice_provider",
+        }
+    }
+    fn model_pref(self) -> &'static str {
+        match self {
+            Backend::Chat => "model",
+            Backend::Speech => "voice_model",
+        }
+    }
+    /// The provider and model the config picks for this side.
+    fn current(self, c: &Config) -> (&str, &str) {
+        match self {
+            Backend::Chat => (&c.agent_provider, &c.model),
+            Backend::Speech => (&c.voice_provider, &c.voice_model),
+        }
+    }
+    fn models(self, p: &Provider) -> Option<&'static [providers::Model]> {
+        match self {
+            Backend::Chat => p.chat.as_ref().map(|c| c.models),
+            Backend::Speech => p.speech.as_ref().map(|c| c.models),
+        }
+    }
+    fn custom_help(self) -> &'static str {
+        match self {
+            Backend::Chat => "Any model of this provider that supports tool calling.",
+            Backend::Speech => "Any speech model this provider offers.",
+        }
+    }
+}
 
 const IMPORTS: [(&str, &str); 4] = [
     ("bookmarks", "Bookmarks"),
@@ -64,10 +103,13 @@ pub struct SettingsUi {
     pub import_status: Option<(bool, String)>,
     pub recording: bool,
     pub hotkey_error: Option<String>,
-    pub custom_model: bool,
-    pub model: TextEdit,
-    pub key: TextEdit,
-    pub changing_key: bool,
+    /// Per backend: "Other…" picked, and the typed model ID.
+    pub custom: [bool; 2],
+    pub model_ids: [TextEdit; 2],
+    /// Provider settings being typed ("provider.setting" → field), and which saved ones the user
+    /// chose to change.
+    pub creds: HashMap<String, TextEdit>,
+    pub changing: HashSet<String>,
     pub notes: TextEdit,
     pub icon: Option<Pixels>,
 }
@@ -79,10 +121,14 @@ impl SettingsUi {
         self.profile = 0;
         self.import = [true; 4];
         self.import_status = None;
-        self.custom_model = !MODELS.iter().any(|m| m.0 == prefs.model);
-        self.model = TextEdit::new(prefs.model.clone());
-        self.key = TextEdit::new("");
-        self.changing_key = false;
+        for b in [Backend::Chat, Backend::Speech] {
+            let (provider, model) = b.current(prefs);
+            let listed = providers::get(provider).and_then(|p| b.models(p)).is_some_and(|ms| ms.iter().any(|m| m.id == model));
+            self.custom[b.index()] = !listed;
+            self.model_ids[b.index()] = TextEdit::new(model);
+        }
+        self.creds.clear();
+        self.changing.clear();
         self.notes = TextEdit::new(prefs.instructions.clone());
         self.search = TextEdit::new("");
         if self.icon.is_none() {
@@ -466,11 +512,16 @@ fn voice(ui: &Ui, t: &Theme) -> El {
                 })
                 .child(text(if s.recording { "Type shortcut…".to_owned() } else { crate::hotkey_label(&ui.prefs.hotkey) }).font(font(size::BODY, 500.0)).color(if s.recording { t.accent } else { t.text })),
         ));
-    col().child(heading(t, "Microphone")).child(group(t, "g-mic", rows)).child(el().h(12.0)).child(group(t, "g-shortcut", vec![shortcut_row]))
+    col()
+        .child(heading(t, "Microphone"))
+        .child(group(t, "g-mic", rows))
+        .child(el().h(12.0))
+        .child(group(t, "g-shortcut", vec![shortcut_row]))
+        .child(heading(t, "Speech to text"))
+        .child(group(t, "g-speech", backend_rows(ui, t, Backend::Speech)))
 }
 
 fn assistant(ui: &Ui, t: &Theme) -> El {
-    let s = &ui.settings;
     let panel = ui.prefs.panel;
     let seg = |v: bool, title: &'static str| {
         let on = panel == v;
@@ -487,7 +538,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
             .on_press_tx(move |ui: &mut Ui, tx| ui.set_pref("panel", json!(v), tx))
             .child(text(title).font(font(size::BODY, 400.0)).color(t.text))
     };
-    let segmented = row().key("panel-seg").padding(2.0).radius(7.0).fill(t.ctl).gap(0.0).child(seg(false, "Floating status")).child(seg(true, "Side panel"));
+    let segmented = row().key("panel-seg").padding(2.0).radius(7.0).fill(t.ctl).child(seg(false, "Floating status")).child(seg(true, "Side panel"));
     let display = vec![
         setting(t, "show-as", "Show the assistant as", Some("Floating status takes the place of the address bar while you talk and it works; the panel lets you type and read the whole conversation."), segmented),
         setting(t, "speak", "Speak answers out loud", None, switch(t, "speak-switch", ui.prefs.speak, |ui, tx| {
@@ -495,67 +546,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
             ui.set_pref("speak", json!(v), tx);
         })),
     ];
-    let known = MODELS.iter().find(|m| m.0 == ui.prefs.model && !s.custom_model);
-    let current = known.map_or("Other…", |m| m.1);
-    let picker = popup(t, "modelpick", current, |ui, tx| {
-        let selected = if ui.settings.custom_model { String::new() } else { ui.prefs.model.clone() };
-        let mut items: Vec<(String, String)> = MODELS.iter().map(|m| (m.0.to_owned(), m.1.to_owned())).collect();
-        items.push((String::new(), "Other…".into()));
-        let menu = PopupMenu::picker(items, &selected);
-        tx.popup_menu(menu, "modelpick", |ui: &mut Ui, picked, tx| match picked {
-            Some("") => {
-                ui.settings.custom_model = true;
-                tx.focus_when_shown("model-id", true);
-            }
-            Some(id) => {
-                ui.settings.custom_model = false;
-                ui.settings.model = TextEdit::new(id);
-                ui.set_pref("model", json!(id), tx);
-            }
-            None => {}
-        });
-    });
-    let mut intel = vec![setting(t, "model", "Model", Some(known.map_or("Not on the list: enter its ID below.", |m| m.2)), picker)];
-    if known.is_none() {
-        intel.push(setting(
-            t,
-            "model-row",
-            "Model ID",
-            Some("Any OpenRouter model that supports tool calling."),
-            field(t, &s.model, "model-id", "provider/model", 260.0)
-                .on_edit(|ui: &mut Ui| &mut ui.settings.model)
-                .on_submit(|ui: &mut Ui, tx| commit_model(ui, tx))
-                .on_focus_change(|ui: &mut Ui, focused, tx| {
-                    if !focused {
-                        commit_model(ui, tx);
-                    }
-                }),
-        ));
-    }
-    let has_key = !ui.prefs.key.is_empty();
-    let key_control = if has_key && !s.changing_key {
-        row()
-            .key("key-saved")
-            .gap(10.0)
-            .center_y()
-            .child(label("•••••••• Saved", size::BODY, t.text2))
-            .child(push_button(t, "keychange", "Change…", false, |ui, tx| {
-                ui.settings.changing_key = true;
-                tx.focus_when_shown("key", true);
-            }))
-    } else {
-        field(t, &s.key, "key", "sk-or-…", 260.0)
-            .secure()
-            .on_edit(|ui: &mut Ui| &mut ui.settings.key)
-            .on_submit(|ui: &mut Ui, tx| commit_key(ui, tx))
-            .on_focus_change(|ui: &mut Ui, focused, tx| {
-                if !focused {
-                    commit_key(ui, tx);
-                }
-            })
-    };
-    intel.push(setting(t, "key-row", "OpenRouter key", Some(if has_key { "Stored only on this Mac." } else { "Required. Get one at openrouter.ai/keys." }), key_control));
-    let notes = text_input(&s.notes, font(size::BODY, 400.0).lh(18.0))
+    let notes = text_input(&ui.settings.notes, font(size::BODY, 400.0).lh(18.0))
         .key("notes")
         .label("Notes for the assistant")
         .w_full()
@@ -579,26 +570,121 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .child(heading(t, "Display"))
         .child(group(t, "g-display", display))
         .child(heading(t, "Intelligence"))
-        .child(group(t, "g-intel", intel))
+        .child(group(t, "g-intel", backend_rows(ui, t, Backend::Chat)))
         .child(heading(t, "Notes for the assistant"))
         .child(notes)
         .child(note(t, "Notes are added to every request, so the assistant follows your own words for your own sites."))
 }
 
-fn commit_model(ui: &mut Ui, tx: &mut Tx) {
-    let v = ui.settings.model.text.trim().to_owned();
-    if v != ui.prefs.model {
-        ui.set_pref("model", json!(v), tx);
+/// A backend's rows, drawn from the provider registry: the provider, its model (curated list plus
+/// "Other…" for any ID) and what the provider needs from the user (a key, saved or to type).
+fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
+    let s = &ui.settings;
+    let i = b.index();
+    let (provider_id, model) = b.current(&ui.prefs);
+    let offers: Vec<&Provider> = providers::REGISTRY.iter().filter(|p| b.models(p).is_some()).collect();
+    let Some(provider) = providers::get(provider_id) else { return Vec::new() };
+    let prefix = ["a", "v"][i];
+    let pick_provider = popup(t, &format!("{prefix}-prov"), provider.name, move |ui, tx| {
+        let items: Vec<(String, String)> = providers::REGISTRY.iter().filter(|p| b.models(p).is_some()).map(|p| (p.id.to_owned(), p.name.to_owned())).collect();
+        let menu = PopupMenu::picker(items, b.current(&ui.prefs).0);
+        tx.popup_menu(menu, format!("{prefix}-prov"), move |ui: &mut Ui, picked, tx| {
+            if let Some(id) = picked {
+                ui.settings.custom[b.index()] = false;
+                ui.set_pref(b.provider_pref(), json!(id), tx);
+                ui.settings.model_ids[b.index()] = TextEdit::new(b.current(&ui.prefs).1);
+            }
+        });
+    });
+    let mut rows = Vec::new();
+    if offers.len() > 1 || b == Backend::Speech {
+        rows.push(setting(t, &format!("{prefix}-prov-row"), "Provider", None, pick_provider));
+    }
+    let models = b.models(provider).unwrap_or(&[]);
+    let known = models.iter().find(|m| m.id == model && !s.custom[i]);
+    let pick_model = popup(t, &format!("{prefix}-pick"), known.map_or("Other…", |m| m.name), move |ui, tx| {
+        let (pid, model) = b.current(&ui.prefs);
+        let models = providers::get(pid).and_then(|p| b.models(p)).unwrap_or(&[]);
+        let mut items: Vec<(String, String)> = models.iter().map(|m| (m.id.to_owned(), m.name.to_owned())).collect();
+        items.push((String::new(), "Other…".into()));
+        let selected = if ui.settings.custom[b.index()] { String::new() } else { model.to_owned() };
+        tx.popup_menu(PopupMenu::picker(items, &selected), format!("{prefix}-pick"), move |ui: &mut Ui, picked, tx| match picked {
+            Some("") => {
+                ui.settings.custom[b.index()] = true;
+                tx.focus_when_shown(format!("{prefix}-model"), true);
+            }
+            Some(id) => {
+                ui.settings.custom[b.index()] = false;
+                ui.settings.model_ids[b.index()] = TextEdit::new(id);
+                ui.set_pref(b.model_pref(), json!(id), tx);
+            }
+            None => {}
+        });
+    });
+    rows.push(setting(t, &format!("{prefix}-model-row"), "Model", Some(known.map_or("Not on the list: enter its ID below.", |m| m.note)), pick_model));
+    if known.is_none() {
+        rows.push(setting(
+            t,
+            &format!("{prefix}-custom-row"),
+            "Model ID",
+            Some(b.custom_help()),
+            field(t, &s.model_ids[i], &format!("{prefix}-model"), "provider/model", 260.0)
+                .on_edit(move |ui: &mut Ui| &mut ui.settings.model_ids[b.index()])
+                .on_submit(move |ui: &mut Ui, tx| commit_model(ui, b, tx))
+                .on_focus_change(move |ui: &mut Ui, focused, tx| {
+                    if !focused {
+                        commit_model(ui, b, tx);
+                    }
+                }),
+        ));
+    }
+    for setting_def in provider.settings {
+        let id = format!("{}.{}", provider.id, setting_def.name);
+        let filled = !ui.prefs.setting(provider.id, setting_def.name).is_empty();
+        let key = format!("{prefix}-cred-{}", setting_def.name);
+        let control = if filled && !s.changing.contains(&id) {
+            let id2 = id.clone();
+            let key2 = key.clone();
+            row().key(format!("{key}-saved")).gap(10.0).center_y().child(label("•••••••• Saved", size::BODY, t.text2)).child(push_button(t, &format!("{key}-change"), "Change…", false, move |ui, tx| {
+                ui.settings.changing.insert(id2.clone());
+                tx.focus_when_shown(key2.clone(), true);
+            }))
+        } else {
+            let empty = TextEdit::new("");
+            let edit = s.creds.get(&id).unwrap_or(&empty);
+            let (id_edit, id_submit, id_blur) = (id.clone(), id.clone(), id.clone());
+            field(t, edit, &key, setting_def.placeholder, 260.0)
+                .secure()
+                .on_edit(move |ui: &mut Ui| ui.settings.creds.entry(id_edit.clone()).or_insert_with(|| TextEdit::new("")))
+                .on_submit(move |ui: &mut Ui, tx| commit_cred(ui, &id_submit, tx))
+                .on_focus_change(move |ui: &mut Ui, focused, tx| {
+                    if !focused {
+                        commit_cred(ui, &id_blur, tx);
+                    }
+                })
+        };
+        rows.push(setting(t, &format!("{key}-row"), setting_def.label, Some(if filled { "Stored only on this Mac." } else { setting_def.help }), control));
+    }
+    rows
+}
+
+fn commit_model(ui: &mut Ui, b: Backend, tx: &mut Tx) {
+    let v = ui.settings.model_ids[b.index()].text.trim().to_owned();
+    if v != b.current(&ui.prefs).1 {
+        ui.set_pref(b.model_pref(), json!(v), tx);
     }
 }
 
-fn commit_key(ui: &mut Ui, tx: &mut Tx) {
-    let v = ui.settings.key.text.trim().to_owned();
-    if !v.is_empty() {
-        ui.settings.key = TextEdit::new("");
-        ui.settings.changing_key = false;
-        ui.set_pref("key", json!(v), tx);
+/// Saves a typed provider setting ("provider.setting"); an empty field changes nothing.
+fn commit_cred(ui: &mut Ui, id: &str, tx: &mut Tx) {
+    let Some((provider, name)) = id.split_once('.') else { return };
+    let v = ui.settings.creds.get(id).map(|e| e.text.trim().to_owned()).unwrap_or_default();
+    if v.is_empty() {
+        return;
     }
+    ui.settings.creds.remove(id);
+    ui.settings.changing.remove(id);
+    ui.set_pref("provider_setting", json!({"provider": provider, "name": name, "value": v}), tx);
 }
 
 fn passwords(ui: &Ui, t: &Theme) -> El {

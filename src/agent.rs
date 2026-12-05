@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::openrouter::Client;
+use crate::providers::ChatProvider;
 
 const PAGE_JS: &str = include_str!("page.js");
 const MAX_STEPS: usize = 10;
@@ -95,7 +95,7 @@ pub trait Browser {
 }
 
 pub struct Agent {
-    pub client: Client,
+    pub client: Box<dyn ChatProvider>,
     pub model: String,
     /// The user's own notes about their sites, added to the system prompt.
     pub instructions: String,
@@ -113,7 +113,7 @@ pub enum Outcome {
 }
 
 impl Agent {
-    pub fn new(client: Client, model: String) -> Self {
+    pub fn new(client: Box<dyn ChatProvider>, model: String) -> Self {
         Self { client, model, instructions: String::new(), recent: Vec::new() }
     }
 

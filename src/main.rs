@@ -14,7 +14,7 @@ mod audio;
 mod chrome;
 mod config;
 mod library;
-mod openrouter;
+mod providers;
 mod settings;
 mod theme;
 mod ui;
@@ -35,7 +35,6 @@ use agent::{Agent, Browser, Outcome};
 use audio::AudioEvent;
 use config::Config;
 use library::Library;
-use openrouter::Client;
 use ui::{Kind, Role, Ui};
 
 pub const START: &str = "vb://start/";
@@ -283,15 +282,20 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
             AudioEvent::Level(l) => shared.ui(move |ui, _| ui.set_level(l)),
             AudioEvent::Speaking(on) => shared.ui(move |ui, tx| ui.set_speaking(on, tx)),
             AudioEvent::Utterance(samples) => {
-                let key = shared.config.lock().unwrap().key.clone();
-                if key.is_empty() {
-                    shared.status("Add your OpenRouter key in Settings to start.", Kind::Error);
-                    shared.ui(|ui, tx| ui.open_settings(Some(settings::Pane::Assistant), tx));
-                    continue;
-                }
+                let config = shared.config();
+                let speech = match providers::speech_provider(&config) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        shared.status(&e, Kind::Error);
+                        // Credentials live in the Voice pane unless the assistant's provider is the same one.
+                        let pane = if config.voice_provider == config.agent_provider { settings::Pane::Assistant } else { settings::Pane::Voice };
+                        shared.ui(move |ui, tx| ui.open_settings(Some(pane), tx));
+                        continue;
+                    }
+                };
                 shared.status("Transcribing…", Kind::Busy);
                 let t0 = Instant::now();
-                let text = match Client::new(key).transcribe(&audio::wav(&samples)) {
+                let text = match speech.transcribe(&audio::wav(&samples)) {
                     Ok(t) => t,
                     Err(e) => {
                         shared.status(&e, Kind::Error);
@@ -312,15 +316,25 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
 
 fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()>) {
     let page = PageHandle(shared.clone());
-    let mut agent: Option<Agent> = None;
+    // The provider id goes with the agent: switching provider starts fresh, like switching model.
+    let mut agent: Option<(String, Agent)> = None;
     for command in commands {
         let config = shared.config();
+        let client = match providers::chat_provider(&config) {
+            Ok(c) => c,
+            Err(e) => {
+                shared.status(&e, Kind::Error);
+                shared.log(Role::Error, &e);
+                let _ = idle.send(());
+                continue;
+            }
+        };
         let agent = match &mut agent {
-            Some(a) if a.model == config.model => {
-                a.client = Client::new(config.key.clone());
+            Some((provider, a)) if *provider == config.agent_provider && a.model == config.model => {
+                a.client = client;
                 a
             }
-            slot => slot.insert(Agent::new(Client::new(config.key.clone()), config.model.clone())),
+            slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
         };
         agent.instructions = config.instructions.clone();
         shared.cancel.store(false, Ordering::Relaxed);
@@ -605,7 +619,7 @@ fn main() {
                 ui.set_mode();
                 ui.register_hotkey();
                 updater::confirm_current_start();
-                if ui.prefs.key.is_empty() && !ui.simulating {
+                if providers::chat_provider(&ui.prefs).is_err() && !ui.simulating {
                     ui.open_settings(Some(settings::Pane::Assistant), tx);
                 }
             });

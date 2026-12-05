@@ -767,7 +767,7 @@ impl Ui {
             "hotkey" => {
                 self.register_hotkey();
             }
-            "key" => self.set_status("Key saved. Just talk.".into(), Kind::Done, tx),
+            "provider_setting" => self.set_status("Saved. Just talk.".into(), Kind::Done, tx),
             _ => {}
         }
     }
