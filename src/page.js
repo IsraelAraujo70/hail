@@ -69,6 +69,9 @@ function describe(el) {
     const opt = el.selectedOptions[0];
     extra += opt && opt.value ? ' value="' + clean(opt.text, 40) + '"' : ' empty';
     extra += ' options: ' + clean([...el.options].filter((o) => o.value).map((o) => o.text).join(' | '), 160);
+  } else if (el.type === 'password' || el.__vbSecret) {
+    // A password never reaches the model, not even after the page turns the field into plain text.
+    extra += el.value ? ' filled' : ' empty';
   } else if ('value' in el && tag !== 'button' && type !== 'submit' && type !== 'checkbox' && type !== 'radio') {
     extra += el.value ? ' value="' + clean(el.value, 40) + '"' : (tag === 'input' || tag === 'textarea' ? ' empty' : '');
   }
@@ -252,6 +255,7 @@ function fillLogin(username, password, origin) {
   const user = before.reverse().find((el) => /^(text|email|tel|search|url)?$/i.test(el.type || ''));
   if (user && username) { user.focus(); setValue(user, username); }
   pw.focus();
+  pw.__vbSecret = true;
   setValue(pw, password);
   return user && username ? 'filled login' : 'filled password only';
 }

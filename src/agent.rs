@@ -242,7 +242,9 @@ impl Agent {
         };
         match name {
             "navigate" => {
-                let url = normalize_url(&text("url"));
+                let Some(url) = web_url(&text("url")) else {
+                    return "error: only web pages (http or https) can be opened".into();
+                };
                 browser.status(&format!("Opening {url}"), "busy");
                 browser.navigate(&url);
                 format!("opened {}", url.split("://").nth(1).unwrap_or(&url).trim_end_matches('/'))
@@ -260,7 +262,13 @@ impl Agent {
             "go_forward" => js("(history.forward(), 'went forward')".into()),
             "reload" => js("(location.reload(), 'reloading')".into()),
             "new_tab" => {
-                let url = args["url"].as_str().filter(|u| !u.trim().is_empty()).map(normalize_url);
+                let url = match args["url"].as_str().filter(|u| !u.trim().is_empty()) {
+                    Some(u) => match web_url(u) {
+                        Some(u) => Some(u),
+                        None => return "error: only web pages (http or https) can be opened".into(),
+                    },
+                    None => None,
+                };
                 browser.new_tab(url.as_deref());
                 match url {
                     Some(u) => format!("opened {} in a new tab", u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/')),
@@ -324,6 +332,15 @@ pub fn wrap(expr: &str) -> String {
     format!("(function(){{try{{{PAGE_JS}\nreturn ({expr});}}catch(e){{return {{__error: String(e && e.message || e)}};}}}})()")
 }
 
+/// A URL the model, or a page asking for a new window, may open: web pages and the start page only.
+/// `file://`, `javascript:` and the like would let a page's text steer the agent into reading local
+/// files or running script. What the user types in the address bar is not limited.
+pub fn web_url(input: &str) -> Option<String> {
+    let url = normalize_url(input);
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://") || lower == "vb://start/").then_some(url)
+}
+
 pub fn normalize_url(input: &str) -> String {
     let s = input.trim();
     if s.contains("://") || s.starts_with("about:") {
@@ -343,6 +360,17 @@ pub fn normalize_url(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::normalize_url;
+
+    #[test]
+    fn the_model_can_only_open_web_pages() {
+        use super::web_url;
+        assert_eq!(web_url("news.ycombinator.com").as_deref(), Some("https://news.ycombinator.com"));
+        assert_eq!(web_url("vb://start/").as_deref(), Some("vb://start/"));
+        assert_eq!(web_url("file:///Users/me/.ssh/config"), None);
+        assert_eq!(web_url("FILE:///etc/passwd"), None);
+        assert_eq!(web_url("javascript:alert(1)"), Some("https://www.google.com/search?q=javascript%3Aalert%281%29".into()));
+        assert_eq!(web_url("vb://command/?q=x"), None);
+    }
 
     #[test]
     fn urls_and_searches() {

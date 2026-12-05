@@ -185,7 +185,15 @@ impl Browser for PageHandle {
         #[cfg(target_os = "macos")]
         {
             self.0.mic.muted.store(true, Ordering::Relaxed);
-            let _ = std::process::Command::new("say").arg(text).status();
+            // Text goes in on stdin: as an argument, text starting with "-" would be read as an option
+            // (`-o path` overwrites a file).
+            if let Ok(mut child) = std::process::Command::new("say").stdin(std::process::Stdio::piped()).spawn() {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
             std::thread::sleep(Duration::from_millis(200));
             self.0.mic.muted.store(false, Ordering::Relaxed);
         }
@@ -565,9 +573,11 @@ impl App {
                     }
                     None => true,
                 })
-                // Links that ask for a new window open in a new tab.
+                // Links that ask for a new window open in a new tab (web pages only).
                 .with_new_window_req_handler(move |url, _| {
-                    drop(p3.send_event(UserEvent::NewTab(Some(url))));
+                    if let Some(url) = agent::web_url(&url) {
+                        drop(p3.send_event(UserEvent::NewTab(Some(url))));
+                    }
                     NewWindowResponse::Deny
                 }),
         )
@@ -867,6 +877,9 @@ impl App {
                     .with_bounds(rect(0, 0, size.width, size.height))
                     .with_transparent(true)
                     .with_html(include_str!("settings.html"))
+            // This page can message the app: it must never load anything else (a dropped link, a redirect).
+            .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
+            .with_drag_drop_handler(|_| true)
                     .with_ipc_handler(move |req| drop(p.send_event(UserEvent::SettingsIpc(req.into_body())))),
             );
             match view {
@@ -1043,8 +1056,13 @@ impl App {
         });
     }
 
-    /// Reads the password for the active tab's site off the UI thread, then fills it there.
+    /// Reads the password for the active tab's site off the UI thread, then fills it there. The page
+    /// itself checks it is still on that origin when the password arrives (see `fillLogin`).
     fn fill_login(&self, reply: Sender<String>) {
+        if self.active().loading {
+            let _ = reply.send("error: the page is still loading; try again once it has loaded".into());
+            return;
+        }
         let (tab, url) = (self.active().id, self.active().url.clone());
         let proxy = self.shared.proxy.clone();
         std::thread::spawn(move || match vault::for_url(&url).into_iter().next() {
@@ -1414,6 +1432,9 @@ fn main() -> wry::Result<()> {
             .with_bounds(rect(0, 0, size.width, size.height))
             .with_transparent(true)
             .with_html(include_str!("chrome.html"))
+            // This page can message the app: it must never load anything else (a dropped link, a redirect).
+            .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
+            .with_drag_drop_handler(|_| true)
             .with_ipc_handler(move |req| drop(p.send_event(UserEvent::ChromeIpc(req.into_body())))),
     )?;
 
@@ -1425,6 +1446,9 @@ fn main() -> wry::Result<()> {
             .with_transparent(true)
             .with_visible(false)
             .with_html(include_str!("hud.html"))
+            // This page can message the app: it must never load anything else (a dropped link, a redirect).
+            .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
+            .with_drag_drop_handler(|_| true)
             .with_ipc_handler(move |req| drop(p.send_event(UserEvent::HudIpc(req.into_body())))),
     )?;
 
@@ -1530,6 +1554,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::Navigate(url)) => {
                 app.shared.loading.store(true, Ordering::Relaxed);
+                app.tabs[app.active].loading = true;
                 let _ = app.active().view.load_url(&url);
             }
             Event::UserEvent(UserEvent::NewTab(url)) => app.open_tab(url, false),

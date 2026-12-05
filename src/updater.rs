@@ -160,6 +160,26 @@ fn run(cmd: &mut Command, failure: &str) -> Result<(), String> {
     }
 }
 
+/// The downloaded file must hash to the SHA-256 GitHub published for the asset.
+fn verify_digest(path: &Path, digest: &str) -> Result<(), String> {
+    let sum = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(path).output().map_err(|e| e.to_string())?;
+    if sum.status.success() && String::from_utf8_lossy(&sum.stdout).split_whitespace().next() == Some(digest) {
+        Ok(())
+    } else {
+        Err("Update checksum mismatch".into())
+    }
+}
+
+/// The new app must have a valid signature that also satisfies `requirement`, the running app's
+/// designated requirement: only a build signed by the same identity may replace it.
+fn verify_app(app: &Path, requirement: &str) -> Result<(), String> {
+    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), "Invalid app signature")?;
+    run(
+        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(format!("-R={requirement}")).arg(app),
+        "Update is not signed by the same identity as this app",
+    )
+}
+
 /// Downloads beside the installation, verifies GitHub's SHA-256 and that the new app is signed by the
 /// same identity as the running one. A unique staging directory also acts as the install lock; failed
 /// attempts clean it.
@@ -200,17 +220,9 @@ pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
             return Err("Incomplete update download".to_owned());
         }
         file.sync_all().map_err(|e| e.to_string())?;
-        let sum = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&path).output().map_err(|e| e.to_string())?;
-        if !(sum.status.success() && String::from_utf8_lossy(&sum.stdout).split_whitespace().next() == Some(digest)) {
-            return Err("Update checksum mismatch".into());
-        }
+        verify_digest(&path, digest)?;
         run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&path).arg(&stage), "Could not extract update")?;
-        let app = stage.join(APP);
-        run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app), "Invalid app signature")?;
-        run(
-            Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(format!("-R={requirement}")).arg(&app),
-            "Update is not signed by the same identity as this app",
-        )?;
+        verify_app(&stage.join(APP), &requirement)?;
         fs::remove_file(path).map_err(|e| e.to_string())?;
         Ok(stage.clone())
     })();
@@ -345,6 +357,54 @@ pub fn rolled_back(notice: &Path, current: &str) -> Option<String> {
         _ => false,
     };
     newer.then(|| tag.to_owned())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod verify_tests {
+    use super::{agent, verify_app, verify_digest};
+    use std::{fs, path::PathBuf, process::Command};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vb-verify-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_download_must_match_the_published_digest() {
+        let file = scratch("digest").join("download");
+        fs::write(&file, "hello").unwrap();
+        assert!(verify_digest(&file, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824").is_ok());
+        assert!(verify_digest(&file, &"0".repeat(64)).is_err());
+    }
+
+    /// A tiny bundle signed ad hoc under `identifier`.
+    fn app(dir: &PathBuf, identifier: &str) -> PathBuf {
+        let app = dir.join(format!("{identifier}.app"));
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/MacOS/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(app.join("Contents/Info.plist"), format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>run</string><key>CFBundleIdentifier</key><string>{identifier}</string></dict></plist>"#)).unwrap();
+        assert!(Command::new("chmod").arg("+x").arg(app.join("Contents/MacOS/run")).status().unwrap().success());
+        assert!(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-", "-i", identifier]).arg(&app).status().unwrap().success());
+        app
+    }
+
+    #[test]
+    fn an_update_must_satisfy_the_running_apps_requirement() {
+        let dir = scratch("sign");
+        let genuine = app(&dir, "dev.voicebrowser.test.genuine");
+        let other = app(&dir, "dev.voicebrowser.test.other");
+        let requirement = r#"identifier "dev.voicebrowser.test.genuine""#;
+        assert!(verify_app(&genuine, requirement).is_ok());
+        assert_eq!(verify_app(&other, requirement).unwrap_err(), "Update is not signed by the same identity as this app");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_token_never_follows_a_redirect() {
+        assert_eq!(agent().config().redirect_auth_headers(), ureq::config::RedirectAuthHeaders::Never);
+    }
 }
 
 #[cfg(test)]
