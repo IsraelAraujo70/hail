@@ -13,6 +13,7 @@ mod agent;
 mod audio;
 mod chrome;
 mod config;
+mod history;
 mod library;
 mod mascot;
 mod media;
@@ -60,6 +61,8 @@ pub struct Shared {
     pub tabs: Mutex<(Vec<(String, String)>, usize)>,
     /// Origins with a saved password (no passwords), so page loads never touch the Keychain.
     pub login_origins: Mutex<HashSet<String>>,
+    /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
+    pub memory: Arc<Mutex<memory::Store>>,
     pub commands: Sender<String>,
     pub app: OnceLock<AppHandle<Ui>>,
 }
@@ -274,6 +277,10 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
         }
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
+            // "Cancel" answers a skill waiting for a yes, too.
+            if let Some(dropped) = shared.memory.lock().unwrap().answer(false) {
+                shared.log(Role::Note, &dropped);
+            }
             shared.ui(move |ui, tx| {
                 web::release_all();
                 ui.heard = heard;
@@ -352,6 +359,7 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
         };
         agent.instructions = config.instructions.clone();
+        agent.memory = shared.memory.clone();
         agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::Relaxed);
         shared.working.store(true, Ordering::Relaxed);
@@ -595,6 +603,8 @@ fn main() {
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
         login_origins: Mutex::new(Default::default()),
+        // A simulated run (tests, CI) keeps its conversations and memories to itself.
+        memory: Arc::new(Mutex::new(if simulating { memory::Store::default() } else { memory::Store::open(&config::dir()) })),
         commands: cmd_tx,
         app: OnceLock::new(),
     });

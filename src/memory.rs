@@ -25,6 +25,8 @@ const RECENT: usize = 8;
 const MEMORY_CHARS: usize = 300;
 /// A conversation keeps its newest lines, like the panel.
 const SESSION_LINES: usize = 500;
+/// The steps a request took, as the agent's log of earlier requests shows them.
+pub const STEPS_CHARS: usize = 400;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -77,19 +79,30 @@ impl Session {
     pub fn recent(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (i, l) in self.lines.iter().enumerate().filter(|(_, l)| l.role == "user") {
-            let reply = self.lines[i + 1..].iter().take_while(|r| r.role != "user").find(|r| r.role != "step");
-            let what = match reply {
+            let answer: Vec<&Line> = self.lines[i + 1..].iter().take_while(|r| r.role != "user").collect();
+            let steps: Vec<&str> = answer.iter().filter(|r| r.role == "step").map(|r| r.text.as_str()).collect();
+            let what = match answer.iter().find(|r| r.role != "step") {
                 Some(r) if r.role == "said" => format!("said: {}", r.text),
                 Some(r) if r.role == "ask" => format!("asked the user: {} (waiting for their answer)", r.text),
                 Some(r) if r.role == "error" => format!("failed: {}", r.text),
                 Some(r) => r.text.clone(),
                 None => "no answer".into(),
             };
-            out.push(format!("- \"{}\" → {what}", l.text));
+            out.push(format!("- \"{}\" → {}{what}", l.text, steps_prefix(&steps)));
         }
         let skip = out.len().saturating_sub(RECENT);
         out.split_off(skip)
     }
+}
+
+/// "Typed 12 into Issue · Clicked Save → ", what a request did before its last line, kept short.
+pub fn steps_prefix(steps: &[&str]) -> String {
+    if steps.is_empty() {
+        return String::new();
+    }
+    let all = steps.join(" · ");
+    let short: String = all.chars().take(STEPS_CHARS).collect();
+    format!("{}{} → ", short, if short.len() < all.len() { "…" } else { "" })
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -149,6 +162,11 @@ impl Skill {
         (!skill.name.is_empty()).then_some(skill)
     }
 
+    /// Name, when and steps trimmed and checked for secrets and length; the site cut down to its host.
+    fn checked(self) -> Result<Skill, String> {
+        Ok(Skill { name: checked(&self.name, 60)?, when: checked(&self.when, 300)?, site: host_of(&self.site), steps: checked(&self.steps, 4000)?, enabled: self.enabled })
+    }
+
     /// For this site: unscoped, or scoped to this host or a parent domain of it.
     fn for_site(&self, host: &str) -> bool {
         self.site.is_empty() || host == self.site || host.ends_with(&format!(".{}", self.site))
@@ -159,6 +177,34 @@ impl Skill {
         let said = words(command);
         let name = words(&self.name);
         !name.is_empty() && name.iter().all(|w| said.contains(w))
+    }
+}
+
+/// "https://www.Stock.example.com/new?x" → "stock.example.com"; a bare host stays as it is.
+pub fn host_of(url: &str) -> String {
+    let rest = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.trim_start_matches("www.").to_lowercase()
+}
+
+/// Your answer to "Save the skill …?": Some(true) for a yes, Some(false) for a no, None when the
+/// words are another request. Decided here, never by the model, so only you can confirm.
+pub fn confirmation(text: &str) -> Option<bool> {
+    // A short answer made only of these words; the first one says which way it goes.
+    const YES: [&str; 10] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "save", "delete"];
+    const NO: [&str; 6] = ["no", "nope", "nah", "don", "dont", "cancel"];
+    const FILLER: [&str; 14] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "thank", "you", "keep", "not", "never", "mind"];
+    let w = words(text);
+    let first = w.first()?.as_str();
+    if w.len() > 5 || !w.iter().all(|x| YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str())) {
+        return None;
+    }
+    if YES.contains(&first) && !w.iter().any(|x| NO.contains(&x.as_str()) || x == "not") {
+        Some(true)
+    } else if NO.contains(&first) {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -202,10 +248,14 @@ impl Store {
         Store { dir: Some(dir.to_owned()), sessions, memories, skills, ..Store::default() }
     }
 
+    /// The folder it keeps its files in (None in memory only).
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     fn write(&self, rel: &str, contents: &str) {
         let Some(dir) = &self.dir else { return };
         let path = dir.join(rel);
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Err(e) = write_private(&path, contents) {
             eprintln!("[memory] couldn't save {rel}: {e}");
         }
@@ -244,10 +294,12 @@ impl Store {
         self.sessions.iter().find(|s| s.id == id)
     }
 
-    /// The next line starts a new conversation, and the agent forgets the earlier requests.
+    /// The next line starts a new conversation, and the agent forgets the earlier requests (and
+    /// any skill change still waiting for a yes).
     pub fn new_conversation(&mut self) {
         self.current = None;
         self.resume = Some(Vec::new());
+        self.pending = None;
     }
 
     /// New lines go to this conversation again, and the agent picks up its requests.
@@ -296,7 +348,7 @@ impl Store {
     }
 
     pub fn forget(&mut self, id: u64) -> Result<String, String> {
-        let i = self.memories.iter().position(|m| m.id == id).ok_or(format!("there is no memory {id}"))?;
+        let i = self.memories.iter().position(|m| m.id == id).ok_or(format!("error: there is no memory {id}"))?;
         let m = self.memories.remove(i);
         self.save_memories();
         Ok(format!("forgot: {}", m.text))
@@ -308,7 +360,7 @@ impl Store {
             return self.forget(id).map(|_| ());
         }
         let text = checked(text, MEMORY_CHARS)?;
-        let m = self.memories.iter_mut().find(|m| m.id == id).ok_or("that memory is gone")?;
+        let m = self.memories.iter_mut().find(|m| m.id == id).ok_or("error: that memory is gone")?;
         m.text = text;
         self.save_memories();
         Ok(())
@@ -322,7 +374,8 @@ impl Store {
 
     /// Checks a skill from the model and holds it until you say yes; returns the question to ask.
     pub fn propose_save(&mut self, skill: Skill) -> Result<String, String> {
-        let skill = Skill { name: checked(&skill.name, 60)?, when: checked(&skill.when, 300)?, site: skill.site.trim().to_owned(), steps: checked(&skill.steps, 4000)?, enabled: true };
+        let skill = Skill { enabled: true, ..skill }.checked()?;
+        self.same_file(&skill.name, &skill.name)?;
         let verb = if self.skill(&skill.name).is_some() { "Update" } else { "Save" };
         let site = if skill.site.is_empty() { String::new() } else { format!(" (on {})", skill.site) };
         let q = format!("{verb} the skill “{}”{site}? Use it for: {}. Steps: {} — say yes to save it, or no.", skill.name, skill.when, skill.steps.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -331,7 +384,7 @@ impl Store {
     }
 
     pub fn propose_delete(&mut self, name: &str) -> Result<String, String> {
-        let skill = self.skill(name).ok_or(format!("there is no skill “{name}”"))?;
+        let skill = self.skill(name).ok_or(format!("error: there is no skill “{name}”"))?;
         let q = format!("Delete the skill “{}”? Say yes to delete it, or no.", skill.name);
         self.pending = Some(Pending::Delete(skill.name.clone()));
         Ok(q)
@@ -379,12 +432,30 @@ impl Store {
 
     /// Settings: you edit a skill directly (no confirmation; same secret rules).
     pub fn edit_skill(&mut self, old: &str, skill: Skill) -> Result<(), String> {
-        let skill = Skill { name: checked(&skill.name, 60)?, when: checked(&skill.when, 300)?, site: skill.site.trim().to_owned(), steps: checked(&skill.steps, 4000)?, ..skill };
+        let skill = skill.checked()?;
         if !skill.name.eq_ignore_ascii_case(old) && self.skill(&skill.name).is_some() {
-            return Err(format!("there is already a skill “{}”", skill.name));
+            return Err(format!("error: there is already a skill “{}”", skill.name));
         }
+        self.same_file(&skill.name, old)?;
         self.put_skill(Some(old), skill);
         Ok(())
+    }
+
+    /// Two names that make the same file ("Register comic", "register-comic") would overwrite
+    /// each other's file; `replacing` is the skill this one takes the place of.
+    fn same_file(&self, name: &str, replacing: &str) -> Result<(), String> {
+        let file = Skill { name: name.into(), when: String::new(), site: String::new(), steps: String::new(), enabled: true }.file_name();
+        match self.skills.iter().find(|s| s.file_name() == file && !s.name.eq_ignore_ascii_case(replacing)) {
+            Some(s) => Err(format!("error: that name is too close to the skill “{}”; pick another", s.name)),
+            None => Ok(()),
+        }
+    }
+
+    /// Settings: turns a skill on or off.
+    pub fn set_skill_enabled(&mut self, name: &str, enabled: bool) {
+        if let Some(s) = self.skill(name).cloned() {
+            self.put_skill(None, Skill { enabled, ..s });
+        }
     }
 
     pub fn delete_skill(&mut self, name: &str) {
@@ -419,10 +490,10 @@ impl Store {
     /// `use_skill`: the steps of a skill the model picked.
     pub fn use_skill(&self, name: &str, host: &str) -> Result<String, String> {
         match self.skill(name) {
-            Some(s) if !s.enabled => Err(format!("the skill “{}” is turned off", s.name)),
-            Some(s) if !s.for_site(host) => Err(format!("the skill “{}” is for {}", s.name, s.site)),
+            Some(s) if !s.enabled => Err(format!("error: the skill “{}” is turned off", s.name)),
+            Some(s) if !s.for_site(host) => Err(format!("error: the skill “{}” is for {}", s.name, s.site)),
             Some(s) => Ok(format!("Skill \"{}\" steps:\n{}", s.name, s.steps)),
-            None => Err(format!("there is no skill “{name}”")),
+            None => Err(format!("error: there is no skill “{name}”")),
         }
     }
 
@@ -439,14 +510,24 @@ impl Store {
     }
 }
 
+/// Writes a file only you can read, whole or not at all: a crash mid-write leaves the old file.
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    std::fs::write(path, contents)?;
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(parent)?;
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    let mut f = file.open(&tmp)?;
+    f.write_all(contents.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Trims text for the store, refusing secrets and overlong text.
@@ -576,12 +657,13 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     }
     // One-time codes and PINs: a 3–8 digit number in a sentence about codes.
     let digits = |w: &str| (3..=8).contains(&w.len()) && w.bytes().all(|c| c.is_ascii_digit());
-    let about_codes = lower.iter().any(|w| CODE_WORDS.iter().any(|c| w == c || w.starts_with(&format!("{c}-")))) || text.to_lowercase().contains("one time");
+    // "CVV: 123" and "Security code: 4821" are how a filled field reads in the conversation.
+    let bare = |w: &str| w.trim_end_matches(':').to_owned();
+    let plain = |k: usize| PLAIN_CODES.contains(&lower[k].as_str());
+    let about_codes = lower.iter().map(|w| bare(w)).any(|w| CODE_WORDS.iter().any(|c| w == *c || w.starts_with(&format!("{c}-")))) || text.to_lowercase().contains("one time");
     for (k, w) in lower.iter().enumerate() {
-        let code_is = k >= 2
-            && lower[k - 1..k].iter().all(|x| marker(x))
-            && lower[k - 2].starts_with("code")
-            && !(k >= 3 && PLAIN_CODES.contains(&lower[k - 3].as_str()));
+        let code_is = (k >= 2 && marker(&lower[k - 1]) && lower[k - 2].starts_with("code") && !(k >= 3 && plain(k - 3)))
+            || (k >= 1 && lower[k - 1].ends_with(':') && bare(&lower[k - 1]) == "code" && !(k >= 2 && plain(k - 2)));
         if digits(w) && (about_codes || code_is) {
             out.push((ws[k].0, ws[k].1, "a one-time code"));
         }
@@ -728,6 +810,9 @@ mod tests {
             ("my PIN is 4921", "a one-time code"),
             ("the code is 773311", "a one-time code"),
             ("my key is sk-or-v1-abcdef0123456789abcdef", "a key or token"),
+            ("CVV: 123", "a one-time code"),
+            ("Security code: 4821", "a one-time code"),
+            ("Password: correct horse", "a password"),
         ];
         let mut s = Store::default();
         for (text, what) in refused {
@@ -745,6 +830,8 @@ mod tests {
             "my zip code is 90210",
             "price 1200 dollars, issue 300",
             "the model is deepseek/deepseek-v4.1-flash",
+            "Zip code: 90210",
+            "Issue: 300",
         ] {
             assert_eq!(secret(fine), None, "{fine}");
         }
@@ -761,7 +848,7 @@ mod tests {
     fn continuing_hands_the_requests_back_to_the_agent() {
         let mut s = Store::default();
         s.record("user", "open hacker news", true, "");
-        s.record("step", "Typed", false, "");
+        s.record("step", "Typed “hacker news” into Search", false, "");
         s.record("done", "Opened news.ycombinator.com", false, "");
         s.record("user", "what is this page about?", true, "");
         s.record("said", "A tech news site.", false, "");
@@ -775,7 +862,7 @@ mod tests {
         assert_eq!(
             s.take_resume().unwrap(),
             [
-                "- \"open hacker news\" → Opened news.ycombinator.com",
+                "- \"open hacker news\" → Typed “hacker news” into Search → Opened news.ycombinator.com",
                 "- \"what is this page about?\" → said: A tech news site.",
                 "- \"title code fan\" → asked the user: Which Fantastic Four? (waiting for their answer)",
             ]
@@ -822,6 +909,55 @@ mod tests {
         assert_eq!(md, "---\nname: register comic\nwhen: adding a comic to the stock form\nsite: 127.0.0.1:8765\n---\n1. Title code, issue, grade, price come in that order.\n2. Fill each field, then click Save & next.\n");
         assert_eq!(Skill::from_markdown(&md), Some(comic()));
         assert_eq!(Skill::from_markdown("no front matter"), None);
+    }
+
+    #[test]
+    fn only_a_short_yes_or_no_answers_a_skill_question() {
+        for yes in ["yes", "Yes.", "yeah, save it", "ok", "sure, go ahead", "confirm", "yes please", "delete it"] {
+            assert_eq!(confirmation(yes), Some(true), "{yes}");
+        }
+        for no in ["no", "No thanks", "don't", "don't save it", "nope", "cancel", "no, keep it"] {
+            assert_eq!(confirmation(no), Some(false), "{no}");
+        }
+        for other in ["", "open hacker news", "yes and open youtube", "save this as a skill", "register comic FAN2 12", "ok google search the weather in lisbon", "sure not"] {
+            assert_eq!(confirmation(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_skill_is_scoped_to_a_host_and_names_cannot_share_a_file() {
+        let mut s = Store::default();
+        s.propose_save(Skill { site: "https://www.Stock.example.com/new?x=1".into(), ..comic() }).unwrap();
+        s.answer(true);
+        assert_eq!(s.skills[0].site, "stock.example.com");
+        assert!(s.use_skill("register comic", "stock.example.com").is_ok());
+        assert!(s.use_skill("register comic", "eu.stock.example.com").is_ok(), "subdomains too");
+        assert!(s.use_skill("register comic", "example.com").is_err());
+        assert!(s.propose_save(Skill { name: "Register-Comic!".into(), ..comic() }).is_err(), "same file as “register comic”");
+        assert!(s.edit_skill("register comic", Skill { name: "Register Comic".into(), ..comic() }).is_ok(), "renaming itself is fine");
+    }
+
+    #[test]
+    fn a_new_conversation_drops_a_skill_waiting_for_a_yes() {
+        let mut s = Store::default();
+        s.propose_save(comic()).unwrap();
+        s.new_conversation();
+        assert!(!s.has_pending());
+        assert_eq!(s.answer(true), None);
+        assert!(s.skills.is_empty());
+    }
+
+    #[test]
+    fn turning_a_skill_off_survives_a_relaunch() {
+        let dir = scratch("toggle");
+        let mut s = Store::open(&dir);
+        s.propose_save(comic()).unwrap();
+        s.answer(true);
+        s.set_skill_enabled("Register Comic", false);
+        let again = Store::open(&dir);
+        assert!(!again.skills[0].enabled);
+        assert!(std::fs::read_to_string(dir.join("skills/register-comic.md")).unwrap().contains("enabled: false"));
+        assert!(!dir.join("skills/register-comic.tmp").exists(), "no half-written file left behind");
     }
 
     #[test]

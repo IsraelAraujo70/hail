@@ -20,6 +20,7 @@ use rune::{
 use serde_json::{Value, json};
 
 use crate::config::{Config, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
+use crate::history::History;
 use crate::mascot::{self, Mood};
 use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
@@ -69,6 +70,18 @@ pub enum Role {
 }
 
 impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Step => "step",
+            Role::Done => "done",
+            Role::Said => "said",
+            Role::Ask => "ask",
+            Role::Error => "error",
+            Role::Note => "note",
+        }
+    }
+
     pub fn parse(role: &str) -> Role {
         match role {
             "user" => Role::User,
@@ -190,6 +203,8 @@ pub struct Ui {
     pub flash: Option<(Mood, f64)>,
     pub composer: TextEdit,
     composer_focus: bool,
+    /// Past conversations, in the panel.
+    pub history: History,
     // Page and app.
     pub icons: HashMap<String, Favicon>,
     pub update: Option<updater::Release>,
@@ -238,6 +253,7 @@ impl Ui {
             flash: None,
             composer: TextEdit::new(""),
             composer_focus: false,
+            history: History::default(),
             icons: HashMap::new(),
             update: None,
             update_state: UpdateState::Idle,
@@ -259,6 +275,7 @@ impl Ui {
             loading: false.into(),
             tabs: Default::default(),
             login_origins: Default::default(),
+            memory: Default::default(),
             commands,
             app: Default::default(),
         }))
@@ -867,11 +884,30 @@ impl Ui {
         self.hide_hud();
     }
 
+    /// Adds a line to the conversation, and to its saved copy (`memory::Store::record`). A request
+    /// brings the panel back from the history to the live conversation.
     pub fn add_log(&mut self, role: Role, text: String, voice: bool) {
+        if role == Role::User {
+            let site = self.active_tab().filter(|t| !is_start(&t.url)).map(|t| host_of(&t.url)).unwrap_or_default();
+            self.shared.memory.lock().unwrap().record(role.name(), &text, voice, &site);
+            self.history = History::default();
+        } else {
+            self.shared.memory.lock().unwrap().record(role.name(), &text, voice, "");
+        }
         self.log.push(Entry { id: self.next_entry, role, text, voice });
         self.next_entry += 1;
         if self.log.len() > 200 {
             self.log.remove(0);
+        }
+    }
+
+    /// Shows these lines as the conversation (a continued one), without saving them again.
+    pub fn set_log(&mut self, entries: Vec<Entry>) {
+        self.log.clear();
+        for mut e in entries.into_iter().rev().take(200).rev() {
+            e.id = self.next_entry;
+            self.next_entry += 1;
+            self.log.push(e);
         }
     }
 
@@ -1921,7 +1957,11 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
         .window_drag()
         .child(mascot::skipper("head", ui.mood(), ui.level, 32.0))
         .child(col().grow(1.0).min_w(0.0).child(text("Assistant").font(font(13.0, 600.0)).color(t.text)).child(label(looking, size::CAPTION, t.text2).truncate()))
-        .child(tool_button(t, "clear", &icons::COMPOSE, "New conversation", |ui, _| ui.log.clear()))
+        .child(tool_button(t, "history", &icons::CLOCK, "Past conversations", |ui, _| {
+            let open = !ui.history.open;
+            ui.show_history(open);
+        }))
+        .child(tool_button(t, "clear", &icons::COMPOSE, "New conversation", |ui, _| ui.new_conversation()))
         .child(tool_button(t, "pclose", &icons::CLOSE, "Close", |ui, tx| ui.toggle_panel(tx)));
 
     let mut log = col().key("log").w_full().gap(14.0).px(14.0).pt(14.0).pb(6.0);
@@ -1931,10 +1971,30 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
     for e in &ui.log {
         log = log.child(entry(t, e));
     }
+    // A skill waiting for your yes: answer by voice, typing, or these.
+    if ui.log.last().is_some_and(|e| e.role == Role::Ask) && ui.shared.memory.lock().unwrap().has_pending() {
+        let button = |key: &str, title: &'static str, answer: &'static str, primary: bool| {
+            el().key(key)
+                .role("button")
+                .label(title)
+                .h(26.0)
+                .px(12.0)
+                .radius(13.0)
+                .center()
+                .fill(if primary { t.accent } else { t.hover })
+                .on_press(move |ui: &mut Ui| crate::request(&ui.shared, answer, false))
+                .child(text(title).font(font(size::SMALL, 500.0)).color(if primary { t.on_accent } else { t.text }))
+        };
+        log = log.child(row().key("confirm").gap(6.0).child(button("confirm-yes", "Yes", "yes", true)).child(button("confirm-no", "No", "no", false)));
+    }
     if ui.busy {
         log = log.child(text("Thinking…").key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
     }
-    let scroller = col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log);
+    let scroller = if ui.history.open {
+        crate::history::panel(ui, t)
+    } else {
+        col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log)
+    };
 
     let can_send = !ui.composer.text.trim().is_empty();
     let composer = row()
@@ -2028,7 +2088,7 @@ fn empty_state(ui: &Ui, t: &Theme) -> El {
         .child(col().key("chips").gap(6.0).items_center().child(row().gap(6.0).child(chip("Summarize this page")).child(chip("Scroll down"))).child(chip("Open Hacker News")))
 }
 
-fn entry(t: &Theme, e: &Entry) -> El {
+pub fn entry(t: &Theme, e: &Entry) -> El {
     let key = format!("m{}", e.id);
     match e.role {
         Role::User => {
@@ -2221,9 +2281,19 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.panel = true;
         ui.flash = Some((Mood::Error, f64::MAX));
     }),
+    // Past conversations in the panel: the list, and one opened to read.
+    ("panel-history", |ui| {
+        crate::history::demo(ui);
+        ui.show_history(true);
+    }),
+    ("panel-reading", |ui| {
+        let id = crate::history::demo(ui);
+        ui.show_history(true);
+        ui.history.reading = Some(id);
+    }),
 ];
 
-fn demo_tabs(ui: &mut Ui) {
+pub fn demo_tabs(ui: &mut Ui) {
     ui.tabs = vec![
         Tab { id: 1, url: "https://en.wikipedia.org/wiki/Lisbon".into(), title: "Lisbon - Wikipedia".into(), zoom: 1.0, ..Tab::default() },
         Tab { id: 2, url: "https://news.ycombinator.com/".into(), title: "Hacker News".into(), zoom: 1.0, ..Tab::default() },
