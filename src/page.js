@@ -241,9 +241,10 @@ function visiblePassword() {
   return [...document.querySelectorAll('input[type=password]')].find((el) => !el.disabled && visible(el));
 }
 
-// Fills the visible password field and the username/email field before it in the same form.
-// The result never contains the password.
-function fillLogin(username, password) {
+// Fills the visible password field and the username/email field before it in the same form, only
+// while the page is still on the origin the password was saved for. The result never contains the password.
+function fillLogin(username, password, origin) {
+  if (location.origin !== origin) throw new Error('the page changed site before the password was filled');
   const pw = visiblePassword();
   if (!pw) throw new Error('no password field on this page');
   const scope = pw.form || document;

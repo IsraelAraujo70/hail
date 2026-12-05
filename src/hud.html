@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  /* The voice HUD: a small capsule that floats over the top of the page while you talk and the
+     assistant works, then fades away. Sized by the app to fit the capsule exactly. */
+  :root { --accent: AccentColor; --bg: rgba(250,250,252,.97); --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.62); --edge: rgba(0,0,0,.08);
+    --red: #ff3b30; --green: #28cd41; --yellow: #ffcc00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: rgba(40,40,43,.97); --text: rgba(255,255,255,.92); --text-2: rgba(235,235,245,.58); --edge: rgba(255,255,255,.12);
+      --red: #ff453a; --green: #32d74b; --yellow: #ffd60a; }
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { background: transparent; overflow: hidden; font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased;
+    user-select: none; -webkit-user-select: none; cursor: default; }
+  #cap { position: absolute; left: 50%; top: 6px; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 10px; width: max-content; max-width: 600px;
+    min-height: 36px; padding: 7px 16px 7px 12px; border-radius: 20px; background: var(--bg); color: var(--text);
+    box-shadow: 0 0 0 .5px var(--edge), 0 8px 28px rgba(0,0,0,.18), 0 2px 6px rgba(0,0,0,.08); transition: opacity .25s ease, transform .25s ease; }
+  body.hidden #cap { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(.98); }
+  .ico { width: 20px; height: 20px; flex: none; display: grid; place-items: center; color: var(--accent); }
+  .ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #wave { display: none; align-items: center; gap: 2px; height: 16px; }
+  #wave i { width: 3px; border-radius: 2px; background: var(--accent); height: 4px; transition: height .09s ease-out; }
+  body.listening #wave { display: flex; }
+  body.listening .ico { display: none; }
+  .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.8px solid var(--accent); border-right-color: transparent; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #text { display: flex; flex-direction: column; min-width: 0; }
+  #heard { color: var(--text-2); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #heard:empty { display: none; }
+  #main { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-weight: 500; }
+  body.error .ico { color: var(--red); }
+  body.done .ico { color: var(--green); }
+  body.ask #cap { box-shadow: 0 0 0 1.5px var(--yellow), 0 8px 28px rgba(0,0,0,.18); }
+  body.ask .ico { color: #c79600; }
+</style>
+</head>
+<body class="hidden">
+<div id="cap"><span class="ico" id="ico"></span><span id="wave"><i></i><i></i><i></i><i></i><i></i></span><span id="text"><span id="heard"></span><span id="main"></span></span></div>
+<script>
+const $ = (s) => document.querySelector(s);
+const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+const ICON = {
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>',
+  sparkles: '<path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/>',
+  check: '<circle cx="12" cy="12" r="8.5"/><path d="m8.3 12.2 2.5 2.5 5-5"/>',
+  warn: '<path d="M12 4 3 19.5h18z"/><path d="M12 10v4.2M12 16.8v.2"/>',
+  ask: '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.3 2.4c-.6.2-.9.7-.9 1.3v.6M12 16.7v.2"/>',
+};
+let hideTimer, shown = false, heard = '';
+function show(kind, main, ms) {
+  clearTimeout(hideTimer);
+  document.body.className = kind;
+  $('#heard').textContent = heard && kind !== 'listening' ? '“' + heard + '”' : '';
+  $('#main').textContent = main;
+  $('#ico').innerHTML = kind === 'busy' ? '<i class="spin"></i>' : `<svg viewBox="0 0 24 24">${ICON[{ error: 'warn', done: 'check', ask: 'ask', said: 'sparkles' }[kind] || 'mic']}</svg>`;
+  // Measured right away: a hidden webview gets no animation frames, so rAF would never fire.
+  const r = $('#cap').getBoundingClientRect();
+  send({ type: 'hud', show: true, w: Math.ceil(r.width) + 16, h: Math.ceil(r.height) + 14 });
+  shown = true;
+  if (ms) hideTimer = setTimeout(hide, ms);
+}
+function hide() {
+  document.body.classList.add('hidden');
+  heard = '';
+  setTimeout(() => { if (document.body.classList.contains('hidden')) { shown = false; send({ type: 'hud', show: false }); } }, 260);
+}
+window.ui = {
+  update(s) {
+    if (s.mic === 'speaking') show('listening', 'Listening…', 0);
+    else if (s.mic && shown && document.body.classList.contains('listening')) hide();
+    if (s.level !== undefined && document.body.classList.contains('listening')) {
+      const l = Math.min(s.level * 30, 1), shape = [.4, .75, 1, .7, .45];
+      document.querySelectorAll('#wave i').forEach((b, i) => { b.style.height = 3 + Math.round(13 * l * shape[i] * (.75 + Math.random() * .5)) + 'px'; });
+    }
+    if (s.heard) heard = s.heard;
+    if (s.status !== undefined) {
+      const k = s.kind || (s.status ? 'done' : '');
+      if (!s.status) { if (shown && !document.body.classList.contains('listening')) hide(); return; }
+      // Answers stay long enough to read; a question stays until the next request.
+      const ms = { busy: 0, ask: 0, said: Math.min(14000, 3000 + s.status.length * 60), error: 7000 }[k] ?? 3500;
+      show(k, s.status, ms);
+    }
+  },
+};
+send({ type: 'ready' });
+</script>
+</body>
+</html>

@@ -4,24 +4,27 @@
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
 <style>
-  :root { --accent: AccentColor; --on-accent: #fff; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.5); --text-3: rgba(0,0,0,.28); --sep: rgba(0,0,0,.08);
+  :root { --accent: AccentColor; --on-accent: #fff; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.62); --text-3: rgba(0,0,0,.44); --sep: rgba(0,0,0,.08);
     --group: rgba(255,255,255,.7); --edge: rgba(0,0,0,.06); --field: rgba(255,255,255,.9); --hover: rgba(0,0,0,.05); --ctl: rgba(0,0,0,.06); --knob: #fff;
     --red: #ff3b30; --green: #28cd41; color-scheme: light dark; }
   @media (prefers-color-scheme: dark) {
-    :root { --text: rgba(255,255,255,.9); --text-2: rgba(235,235,245,.55); --text-3: rgba(235,235,245,.3); --sep: rgba(255,255,255,.08);
+    :root { --text: rgba(255,255,255,.9); --text-2: rgba(235,235,245,.64); --text-3: rgba(235,235,245,.4); --sep: rgba(255,255,255,.08);
       --group: rgba(255,255,255,.055); --edge: rgba(255,255,255,.08); --field: rgba(255,255,255,.07); --hover: rgba(255,255,255,.07); --ctl: rgba(255,255,255,.12); --knob: #e9e9eb;
       --red: #ff453a; --green: #32d74b; }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  @media (prefers-color-scheme: dark) { html { background: rgba(18,18,20,.62) !important; } #layout .pic svg { filter: invert(.9) hue-rotate(180deg) saturate(1.4); } }
   html, body { height: 100%; background: transparent; color: var(--text); font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; overflow: hidden; user-select: none; -webkit-user-select: none; cursor: default; }
   button { all: unset; box-sizing: border-box; cursor: default; }
   input, textarea, select { font: inherit; color: inherit; }
   svg.i { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
+  #title { position: absolute; top: 0; left: 0; right: 0; height: 28px; line-height: 28px; text-align: center; font-weight: 600; font-size: 13px; }
   #bar { height: 84px; padding-top: 30px; display: flex; justify-content: center; gap: 2px; border-bottom: .5px solid var(--sep); }
   .tabbtn { width: 74px; height: 48px; border-radius: 9px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--text-2); font-size: 11px; }
   .tabbtn:hover { background: var(--hover); }
-  .tabbtn.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .tabbtn.on { color: var(--text); background: var(--ctl); }
+  .tabbtn.on svg { color: var(--accent); }
   main { position: absolute; top: 84px; bottom: 0; left: 0; right: 0; overflow-y: auto; padding: 22px 28px 28px; }
   main::-webkit-scrollbar { width: 0; }
   .pane { display: none; max-width: 600px; margin: 0 auto; }
@@ -39,6 +42,7 @@
   .seg { display: inline-flex; background: var(--ctl); border-radius: 8px; padding: 2px; }
   .seg button { padding: 4px 12px; border-radius: 6px; font-size: 12px; }
   .seg button.on { background: var(--knob); color: #000; box-shadow: 0 1px 2px rgba(0,0,0,.15), 0 0 0 .5px rgba(0,0,0,.05); }
+  @media (prefers-color-scheme: dark) { .seg button.on { background: #636366; color: #fff; } }
   .switch { width: 38px; height: 22px; border-radius: 11px; background: var(--ctl); position: relative; transition: background .18s; flex: none; }
   .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .18s; }
   .switch.on { background: var(--accent); }
@@ -55,10 +59,9 @@
   .pb[disabled] { opacity: .4; pointer-events: none; }
   .pb.danger { color: var(--red); }
 
-  .choices { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; padding: 14px; }
-  .choices.two { grid-template-columns: repeat(2, 1fr); }
-  .choice { display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 12px; color: var(--text-2); }
-  .choice .pic { width: 100%; aspect-ratio: 16/10; border-radius: 9px; overflow: hidden; box-shadow: 0 0 0 .5px var(--edge), 0 2px 6px rgba(0,0,0,.08); }
+  .choices { display: flex; justify-content: center; gap: 22px; padding: 16px 14px 14px; }
+  .choice { display: flex; flex-direction: column; align-items: center; gap: 7px; font-size: 12px; color: var(--text); width: 132px; }
+  .choice .pic { width: 120px; aspect-ratio: 16/10; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 .5px var(--edge), 0 2px 6px rgba(0,0,0,.08); }
   .choice.on { color: var(--text); font-weight: 600; }
   .choice.on .pic { box-shadow: 0 0 0 3px var(--accent), 0 2px 6px rgba(0,0,0,.08); }
   .choice svg { width: 100%; height: 100%; display: block; }
@@ -71,11 +74,13 @@
   .mode small { color: var(--text-2); font-size: 11.5px; }
 
   .swatches { display: flex; gap: 9px; }
-  .sw { width: 22px; height: 22px; border-radius: 50%; position: relative; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
-  .sw.on::after { content: ''; position: absolute; inset: 7px; border-radius: 50%; background: #fff; }
+  .swatches { gap: 8px; }
+  .sw { width: 16px; height: 16px; border-radius: 50%; position: relative; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .sw.on::after { content: ''; position: absolute; inset: 5px; border-radius: 50%; background: #fff; }
+  .choices + .row { border-top: .5px solid var(--sep); }
   .sw.multi { background: conic-gradient(#ff5257, #f7821b, #ffc600, #62ba46, #0a7aff, #a550a7, #f74f9e, #ff5257); }
 
-  #rec { width: 150px; text-align: center; font-weight: 500; letter-spacing: 1px; }
+  #rec { width: 120px; text-align: center; font-weight: 500; }
   #rec.recording { color: var(--accent); }
   .status { font-size: 12px; color: var(--text-2); }
   .status.ok { color: var(--green); } .status.err { color: var(--red); }
@@ -103,25 +108,21 @@
 </style>
 </head>
 <body>
+<div id="title" class="drag">General</div>
 <nav id="bar" class="drag"></nav>
 <main>
   <section class="pane" id="general">
     <h4>Tabs</h4>
     <div class="group">
       <div class="choices two" id="layout">
-        <button class="choice" data-v="top"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="22" fill="#e9ebef"/><circle cx="9" cy="9" r="2.6" fill="#ff5f57"/><circle cx="17" cy="9" r="2.6" fill="#febc2e"/><circle cx="25" cy="9" r="2.6" fill="#28c840"/><rect x="50" y="5" width="60" height="8" rx="4" fill="#fff"/><rect x="8" y="15" width="44" height="6" rx="2" fill="#fff"/><rect x="56" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="104" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="0" y="22" width="160" height="78" fill="#f6f7f9"/><rect x="40" y="40" width="80" height="6" rx="3" fill="#dfe2e7"/><rect x="40" y="52" width="60" height="6" rx="3" fill="#dfe2e7"/></svg></span>On top, like Safari</button>
-        <button class="choice" data-v="side"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="16" fill="#e9ebef"/><circle cx="9" cy="8" r="2.6" fill="#ff5f57"/><circle cx="17" cy="8" r="2.6" fill="#febc2e"/><circle cx="25" cy="8" r="2.6" fill="#28c840"/><rect x="50" y="4" width="70" height="8" rx="4" fill="#fff"/><rect x="0" y="16" width="38" height="84" fill="#e3e6eb"/><rect x="5" y="22" width="28" height="7" rx="2" fill="#fff"/><rect x="5" y="33" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="5" y="44" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="38" y="16" width="122" height="84" fill="#f6f7f9"/><rect x="62" y="40" width="74" height="6" rx="3" fill="#dfe2e7"/><rect x="62" y="52" width="54" height="6" rx="3" fill="#dfe2e7"/></svg></span>On the side, like Chrome</button>
+        <button class="choice" data-v="top"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="22" fill="#e9ebef"/><circle cx="9" cy="9" r="2.6" fill="#ff5f57"/><circle cx="17" cy="9" r="2.6" fill="#febc2e"/><circle cx="25" cy="9" r="2.6" fill="#28c840"/><rect x="50" y="5" width="60" height="8" rx="4" fill="#fff"/><rect x="8" y="15" width="44" height="6" rx="2" fill="#fff"/><rect x="56" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="104" y="15" width="44" height="6" rx="2" fill="#d5d8de"/><rect x="0" y="22" width="160" height="78" fill="#f6f7f9"/><rect x="40" y="40" width="80" height="6" rx="3" fill="#dfe2e7"/><rect x="40" y="52" width="60" height="6" rx="3" fill="#dfe2e7"/></svg></span>Tabs on Top</button>
+        <button class="choice" data-v="side"><span class="pic"><svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#8e9bb0"/><rect x="0" y="0" width="160" height="16" fill="#e9ebef"/><circle cx="9" cy="8" r="2.6" fill="#ff5f57"/><circle cx="17" cy="8" r="2.6" fill="#febc2e"/><circle cx="25" cy="8" r="2.6" fill="#28c840"/><rect x="50" y="4" width="70" height="8" rx="4" fill="#fff"/><rect x="0" y="16" width="38" height="84" fill="#e3e6eb"/><rect x="5" y="22" width="28" height="7" rx="2" fill="#fff"/><rect x="5" y="33" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="5" y="44" width="28" height="7" rx="2" fill="#d0d4da"/><rect x="38" y="16" width="122" height="84" fill="#f6f7f9"/><rect x="62" y="40" width="74" height="6" rx="3" fill="#dfe2e7"/><rect x="62" y="52" width="54" height="6" rx="3" fill="#dfe2e7"/></svg></span>Tabs in Sidebar</button>
       </div>
     </div>
-    <p class="note">On the side, the sidebar collapses to a strip of site icons; expand it with the sidebar button or ⇧⌘L.</p>
-    <h4>Browsing</h4>
-    <div class="group">
-      <div class="row"><div class="lbl">New tabs open with<small>The Start Page shows your Favorites and the sites you visit most.</small></div><span class="status">Start Page</span></div>
-    </div>
+    <p class="note">In the sidebar, tabs collapse to a strip of site icons; expand it with the sidebar button or ⇧⌘L. New tabs open the Start Page, with your Favorites and the sites you visit most.</p>
   </section>
 
   <section class="pane" id="appearance">
-    <h4>Appearance</h4>
     <div class="group">
       <div class="choices" id="theme">
         <button class="choice" data-v="system"><span class="pic"><svg viewBox="0 0 160 100"><defs><clipPath id="h"><rect width="80" height="100"/></clipPath></defs><rect width="160" height="100" fill="#2c2c2e"/><g clip-path="url(#h)"><rect width="160" height="100" fill="#f2f2f7"/></g><rect x="14" y="16" width="132" height="70" rx="7" fill="#fff" opacity=".9"/><path d="M80 16h59a7 7 0 0 1 7 7v56a7 7 0 0 1-7 7H80z" fill="#3a3a3c"/><rect x="24" y="28" width="40" height="6" rx="3" fill="#0a7aff"/><rect x="96" y="28" width="40" height="6" rx="3" fill="#0a84ff"/></svg></span>Auto</button>
@@ -143,15 +144,14 @@
     <div class="group" style="margin-top:12px">
       <div class="row"><div class="lbl">Keyboard shortcut<small id="hkhelp">Works in any app. Click, then press the keys.</small></div><button class="field" id="rec"></button></div>
     </div>
-    <h4>Assistant</h4>
-    <div class="group">
-      <div class="row"><div class="lbl">Show the assistant as<small>The panel lets you type requests and read the whole conversation.</small></div>
-        <div class="seg" id="panel"><button data-v="false">Status line</button><button data-v="true">Side panel</button></div></div>
-      <div class="row"><div class="lbl">Speak answers out loud</div><button class="switch" id="speak"></button></div>
-    </div>
   </section>
 
   <section class="pane" id="assistant">
+    <div class="group">
+      <div class="row"><div class="lbl">Show the assistant as<small>The status line floats over the top of the page while it works; the panel lets you type and read the whole conversation.</small></div>
+        <div class="seg" id="panel"><button data-v="false">Status line</button><button data-v="true">Side panel</button></div></div>
+      <div class="row"><div class="lbl">Speak answers out loud</div><button class="switch" id="speak"></button></div>
+    </div>
     <h4>OpenRouter</h4>
     <div class="group">
       <div class="row"><div class="lbl">API key<small id="keyinfo">Stored only on this Mac.</small></div><input class="field" id="key" type="password" spellcheck="false" placeholder="sk-or-…"></div>
@@ -211,7 +211,11 @@ $('#bar').innerHTML = PANES.map(([id, name]) => `<button class="tabbtn" data-p="
 function show(id) {
   $$('.tabbtn').forEach((b) => b.classList.toggle('on', b.dataset.p === id));
   $$('.pane').forEach((p) => p.classList.toggle('on', p.id === id));
-  send({ type: 'title', text: PANES.find((p) => p[0] === id)[1] });
+  const name = PANES.find((p) => p[0] === id)[1];
+  $('#title').textContent = name;
+  send({ type: 'title', text: name });
+  // The window hugs each pane, like Safari's Settings.
+  requestAnimationFrame(() => send({ type: 'resize', height: Math.ceil(84 + $('#' + id).getBoundingClientRect().height + 50) }));
 }
 $$('.tabbtn').forEach((b) => b.addEventListener('click', () => show(b.dataset.p)));
 document.addEventListener('mousedown', (e) => { if (e.target.closest('.drag') && !e.target.closest('button')) send({ type: 'drag' }); });
@@ -231,7 +235,7 @@ $('#notes').addEventListener('change', () => pref('instructions', $('#notes').va
 $('#key').addEventListener('change', () => { if ($('#key').value.trim()) { send({ type: 'pref', name: 'key', value: $('#key').value.trim() }); $('#key').value = ''; } });
 
 // Shortcut recorder: the next key combination with at least one modifier becomes the shortcut.
-const hk = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', shift: '⇧', ctrl: '⌃', control: '⌃', super: '⌘', cmd: '⌘' }[p.toLowerCase()] || p.replace(/^Key|^Digit/, ''))).join(' ');
+const hk = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', shift: '⇧', ctrl: '⌃', control: '⌃', super: '⌘', cmd: '⌘' }[p.toLowerCase()] || p.replace(/^Key|^Digit/, ''))).join('');
 let recording = false;
 $('#rec').addEventListener('click', () => { recording = !recording; send({ type: 'recording', on: recording }); render(); });
 document.addEventListener('keydown', (e) => {

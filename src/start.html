@@ -16,7 +16,7 @@
   * { box-sizing: border-box; margin: 0; }
   html { min-height: 100%; background: var(--bg); background-attachment: fixed; }
   body { color: var(--text); font: 13px/1.35 -apple-system, BlinkMacSystemFont, sans-serif; -webkit-font-smoothing: antialiased; padding: 64px 32px 48px; }
-  main { max-width: 780px; margin: 0 auto; }
+  main { max-width: 760px; margin: 0 auto; }
   h2 { font-size: 21px; font-weight: 700; letter-spacing: -.3px; margin: 0 0 18px; }
   section { margin-bottom: 44px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 22px 18px; }
@@ -27,14 +27,17 @@
   .tile img { width: 100%; height: 100%; object-fit: cover; }
   .tile img.small { width: 34px; height: 34px; object-fit: contain; }
   .tile .l { font-size: 30px; font-weight: 600; color: #fff; width: 100%; height: 100%; display: grid; place-items: center; }
-  .name { font-size: 12px; max-width: 92px; text-align: center; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.25; }
-  .card { border-radius: 18px; background: var(--card); box-shadow: inset 0 0 0 .5px var(--edge); padding: 22px 24px; display: flex; gap: 18px; align-items: center; backdrop-filter: blur(20px); }
-  .orb { width: 48px; height: 48px; border-radius: 15px; flex: none; display: grid; place-items: center; color: #fff;
-    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 75%, #fff), var(--accent) 55%, color-mix(in srgb, var(--accent) 70%, #000)); box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent); }
-  .orb svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-  .card h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
-  .card p { color: var(--text-2); font-size: 13px; }
-  .card q { color: var(--text); quotes: "“" "”"; }
+  .name { font-size: 11px; max-width: 84px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card { max-width: 560px; margin: 0 auto; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .orb { width: 32px; height: 32px; border-radius: 10px; flex: none; display: grid; place-items: center; color: #fff;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent)); }
+  .orb svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .card h3 { font-size: 17px; font-weight: 600; letter-spacing: -.2px; }
+  .card p { color: var(--text-2); font-size: 12px; }
+  .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
+  .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: inline-flex; align-items: center; font-size: 13px; color: var(--text); text-decoration: none;
+    background: var(--card); box-shadow: inset 0 0 0 .5px var(--edge); }
+  .chip:hover { background: color-mix(in srgb, var(--card) 60%, var(--accent) 12%); }
   .empty { color: var(--text-2); }
 </style>
 </head>
@@ -43,7 +46,13 @@
   <section>
     <div class="card">
       <div class="orb"><svg viewBox="0 0 24 24"><path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/></svg></div>
-      <div><h3 id="greet">Just say where to go.</h3><p id="tip"><q>Open YouTube</q> · <q>Search for flights to Lisbon</q> · <q>What’s this page about?</q></p></div>
+      <h3>Where to?</h3>
+      <div class="chips">
+        <a class="chip" href="vb://command/?q=Open%20YouTube">Open YouTube</a>
+        <a class="chip" href="vb://command/?q=Search%20for%20flights%20to%20Lisbon">Search for flights to Lisbon</a>
+        <a class="chip" href="vb://command/?q=Open%20Hacker%20News">Open Hacker News</a>
+      </div>
+      <p id="tip">Say it, type it in the address bar, or tap one.</p>
     </div>
   </section>
   <section id="favorites"><h2>Favorites</h2><div class="grid"></div></section>
@@ -53,16 +62,29 @@
 const DATA = __DATA__;
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
+// A short site name: a known brand, else the part of the title that names the site ("GitHub",
+// "… - Gmail", "Hacker News"), else the domain ("x.com" → "X"). Unread counts like "(668)" go.
+const KNOWN = { 'mail.google.com': 'Gmail', 'chatgpt.com': 'ChatGPT', 'youtube.com': 'YouTube', 'x.com': 'X', 'twitter.com': 'X',
+  'linkedin.com': 'LinkedIn', 'github.com': 'GitHub', 'news.ycombinator.com': 'Hacker News', 'docs.google.com': 'Google Docs',
+  'drive.google.com': 'Google Drive', 'calendar.google.com': 'Google Calendar', 'meet.google.com': 'Google Meet', 'claude.ai': 'Claude' };
+const GENERIC = /^(sign in|log ?in|login|home|inbox|página inicial|caixa de entrada|nova sessão|new tab|untitled|dashboard|welcome|início|entrar)$/i;
 const pretty = (t, u) => {
   const h = host(u);
-  const name = (t || '').split(/ [-–—|·] /)[0].trim();
-  return name && name.length <= 24 ? name : h.split('.').slice(-2, -1)[0]?.replace(/^./, (c) => c.toUpperCase()) || h;
+  if (KNOWN[h]) return KNOWN[h];
+  const parts = h.split('.');
+  const label = parts.length > 2 && parts.slice(-2).join('.').length <= 6 ? parts[parts.length - 3] : parts[parts.length - 2] || h;
+  const segs = (t || '').replace(/\(\d+\+?\)/g, '').split(/ [-–—|·:] | \/ /).map((x) => x.trim()).filter((x) => x && !GENERIC.test(x) && !x.includes('@'));
+  const squash = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const named = segs.find((x) => squash(x).includes(squash(label)));
+  const pick = named || (segs.length > 1 ? segs[segs.length - 1] : segs[0]);
+  if (pick && pick.length <= 22) return pick;
+  return label.length <= 3 ? label.toUpperCase() : label[0].toUpperCase() + label.slice(1);
 };
 function tile(site) {
   const h = host(site.url);
   const hue = [...h].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
   const origin = (() => { try { return new URL(site.url).origin; } catch { return ''; } })();
-  const letter = `<span class="l" style="background:linear-gradient(160deg,hsl(${hue} 55% 60%),hsl(${hue} 50% 45%))">${esc((pretty(site.title, site.url)[0] || '?').toUpperCase())}</span>`;
+  const letter = `<span class="l" style="background:linear-gradient(160deg,hsl(${hue} 55% 60%),hsl(${hue} 50% 45%))">${esc((h[0] || '?').toUpperCase())}</span>`;
   // Touch icon first (sharp, made for tiles), then the favicon, then a letter.
   return `<a class="site" href="${esc(site.url)}" title="${esc(site.url)}"><span class="tile" data-l='${letter.replace(/'/g, '&#39;')}'>
     <img src="${esc(origin)}/apple-touch-icon.png" data-next="${esc(origin)}/favicon.ico" onerror="next(this)"></span>
@@ -74,10 +96,10 @@ function next(img) {
 }
 for (const [id, list] of [['favorites', DATA.favorites], ['frequent', DATA.frequent]]) {
   const sec = document.getElementById(id);
-  if (!list.length) { sec.style.display = 'none'; continue; }
+  if (list.length < (id === 'favorites' ? 2 : 1)) { sec.style.display = 'none'; continue; }
   sec.querySelector('.grid').innerHTML = list.map(tile).join('');
 }
-if (DATA.hotkey) document.getElementById('greet').textContent = DATA.hotkey;
+
 </script>
 </body>
 </html>

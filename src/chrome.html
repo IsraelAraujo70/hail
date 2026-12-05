@@ -8,8 +8,8 @@
     --accent: AccentColor;
     --on-accent: #fff;
     --text: rgba(0,0,0,.86);
-    --text-2: rgba(0,0,0,.52);
-    --text-3: rgba(0,0,0,.28);
+    --text-2: rgba(0,0,0,.6);
+    --text-3: rgba(0,0,0,.44);
     --sep: rgba(0,0,0,.09);
     --bar: rgba(250,250,252,.62);
     --glass: rgba(255,255,255,.62);
@@ -21,6 +21,7 @@
     --panel: rgba(252,252,253,.7);
     --popover: rgba(252,252,253,.985);
     --tab-active: rgba(255,255,255,.92);
+    --bubble: #e9e9ee;
     --shadow: 0 1px 2px rgba(0,0,0,.06), 0 4px 14px rgba(0,0,0,.06);
     --pop-shadow: 0 0 0 .5px rgba(0,0,0,.12), 0 12px 40px rgba(0,0,0,.18);
     --red: #ff3b30; --orange: #ff9500; --green: #28cd41; --yellow: #ffcc00;
@@ -29,15 +30,15 @@
     --status-h: 30px;
     --side-w: 252px;
     --rail-w: 60px;
-    --panel-w: 372px;
+    --panel-w: 320px;
     --gap: 8px;
     color-scheme: light dark;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --text: rgba(255,255,255,.9);
-      --text-2: rgba(235,235,245,.55);
-      --text-3: rgba(235,235,245,.28);
+      --text-2: rgba(235,235,245,.64);
+      --text-3: rgba(235,235,245,.42);
       --sep: rgba(255,255,255,.09);
       --bar: rgba(30,30,32,.5);
       --glass: rgba(255,255,255,.075);
@@ -48,13 +49,15 @@
       --press: rgba(255,255,255,.13);
       --panel: rgba(36,36,38,.6);
       --popover: rgba(38,38,41,.985);
-      --tab-active: rgba(255,255,255,.13);
+      --tab-active: rgba(255,255,255,.10);
+      --bubble: #3a3a3c;
       --shadow: 0 1px 2px rgba(0,0,0,.3), 0 6px 18px rgba(0,0,0,.25);
       --pop-shadow: 0 0 0 .5px rgba(255,255,255,.14), 0 14px 44px rgba(0,0,0,.55);
       --red: #ff453a; --orange: #ff9f0a; --green: #32d74b; --yellow: #ffd60a;
     }
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  @media (prefers-color-scheme: dark) { html { background: rgba(18,18,20,.6) !important; } }
   html, body { height: 100%; background: transparent; color: var(--text); overflow: hidden;
     font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; -webkit-font-smoothing: antialiased;
     user-select: none; -webkit-user-select: none; cursor: default; }
@@ -64,20 +67,19 @@
   svg.i.fill { fill: currentColor; stroke: none; }
 
   /* ── Layout ───────────────────────────────────────────── */
-  #app { position: fixed; inset: 0; display: grid; grid-template-columns: auto 1fr auto; grid-template-rows: auto auto auto 1fr; }
-  #sidebar { grid-column: 1; grid-row: 1 / 5; }
+  #app { position: fixed; inset: 0; display: grid; grid-template-columns: auto 1fr auto; grid-template-rows: auto auto 1fr; }
+  #sidebar { grid-column: 1; grid-row: 1 / 4; }
   #toolbar { grid-column: 2 / 4; grid-row: 1; }
   #tabstrip { grid-column: 2; grid-row: 2; }
-  #status { grid-column: 2; grid-row: 3; }
-  #content { grid-column: 2; grid-row: 4; }
-  #panel { grid-column: 3; grid-row: 2 / 5; }
+  #content { grid-column: 2; grid-row: 3; }
+  #panel { grid-column: 3; grid-row: 2 / 4; }
   /* Rail (side layout, collapsed): the toolbar spans the window and the rail sits under it. */
-  body.rail #sidebar { grid-row: 2 / 5; }
+  body.rail #sidebar { grid-row: 2 / 4; }
   body.rail #toolbar { grid-column: 1 / 4; }
 
   /* ── Toolbar ──────────────────────────────────────────── */
   #toolbar { height: var(--toolbar-h); display: flex; align-items: center; gap: 8px; padding: 0 10px 0 12px; position: relative; }
-  body:not(.sidebar-open) #toolbar, body.rail #toolbar { padding-left: 84px; }
+  body:not(.sidebar-open) #toolbar, body.rail #toolbar { padding-left: 90px; }
   .group { display: flex; align-items: center; height: 34px; border-radius: 17px; background: var(--glass);
     box-shadow: inset 0 0 0 .5px var(--glass-edge), inset 0 1px 0 var(--glass-hi), var(--shadow); padding: 0 2px; flex: none; }
   .btn { height: 30px; min-width: 30px; padding: 0 6px; border-radius: 15px; display: grid; place-items: center; color: var(--text); opacity: .82; transition: background .12s, opacity .12s; }
@@ -97,8 +99,8 @@
   #addr .lead svg { width: 14px; height: 14px; }
   #url { flex: 1; min-width: 0; height: 100%; border: 0; outline: none; background: transparent; font-size: 13.5px; letter-spacing: -.1px; }
   #url::placeholder { color: var(--text-2); }
-  #addr:not(.focus) #url { text-align: center; padding-right: 34px; }
-  #addr:not(.focus) .lead { position: absolute; left: 0; }
+  #addr:not(.focus) #url { text-align: center; padding: 0 64px; }
+  #addr:not(.focus) .lead { position: absolute; left: var(--lead-x, 0); width: 18px; transition: none; }
   #addr .trail { position: absolute; right: 3px; top: 3px; display: flex; }
   #addr .trail .btn { width: 30px; height: 30px; opacity: .6; }
   #addr .trail .btn:hover { opacity: 1; }
@@ -112,56 +114,46 @@
   #keybtn { color: var(--accent); opacity: 1 !important; }
 
   /* Mic pill */
-  #mic { height: 34px; border-radius: 17px; padding: 0 13px 0 11px; display: flex; align-items: center; gap: 8px; background: var(--glass);
-    box-shadow: inset 0 0 0 .5px var(--glass-edge), inset 0 1px 0 var(--glass-hi), var(--shadow); font-weight: 500; font-size: 12.5px; flex: none; transition: background .2s, color .2s; }
+  #mic { width: 34px; height: 34px; border-radius: 17px; display: grid; place-items: center; background: var(--glass);
+    box-shadow: inset 0 0 0 .5px var(--glass-edge), inset 0 1px 0 var(--glass-hi), var(--shadow); flex: none; transition: background .2s, color .2s, box-shadow .2s; }
+  #miclabel { display: none; }
   #mic:hover { background: color-mix(in srgb, var(--glass) 70%, var(--hover)); }
-  #wave { display: flex; align-items: center; gap: 2px; height: 16px; width: 18px; }
+  #wave { display: flex; align-items: center; justify-content: center; gap: 2px; height: 16px; width: 18px; }
   #wave i { width: 2.5px; border-radius: 2px; background: currentColor; height: 4px; transition: height .09s ease-out; }
   #mic .ico { display: none; }
   body[data-mic=live] #mic { color: var(--accent); }
   body[data-mic=speaking] #mic { color: #fff; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent), var(--shadow); }
-  body[data-mic=off] #mic, body[data-mic=idle] #mic { color: var(--text-2); }
+  body[data-mic=off] #mic, body[data-mic=idle] #mic { color: var(--text); }
   body[data-mic=off] #wave, body[data-mic=idle] #wave, body[data-mic=error] #wave { display: none; }
   body[data-mic=off] #mic .ico.off, body[data-mic=error] #mic .ico.off, body[data-mic=idle] #mic .ico.on { display: block; }
   body[data-mic=error] #mic { color: var(--red); }
-  #mic kbd { font: 500 11px -apple-system; padding: 1px 5px; border-radius: 5px; background: var(--hover); color: var(--text-2); }
+
 
   #update { display: none; height: 28px; padding: 0 12px; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 12px; align-items: center; }
   body.update #update { display: flex; }
 
   /* ── Tab strip (top layout) ───────────────────────────── */
-  #tabstrip { height: var(--tabstrip-h); display: none; align-items: center; gap: 4px; padding: 0 10px 6px 12px; }
+  #tabstrip { height: 36px; display: none; align-items: center; gap: 0; padding: 0 8px 6px 10px; }
   body.layout-top.many #tabstrip { display: flex; }
-  .tab { flex: 1 1 0; min-width: 60px; max-width: 280px; height: 30px; border-radius: 10px; display: flex; align-items: center; justify-content: center; gap: 7px;
-    padding: 0 28px; position: relative; color: var(--text-2); font-size: 12px; transition: background .12s; }
-  .tab:hover { background: var(--hover); }
-  .tab.active { background: var(--tab-active); color: var(--text); box-shadow: inset 0 0 0 .5px var(--glass-edge), var(--shadow); }
+  .tab { flex: 1 1 0; min-width: 0; height: 28px; border-radius: 7px; display: flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 0 26px; position: relative; color: var(--text-2); font-size: 12px; transition: background .12s; }
+  .tab::before { content: ''; position: absolute; left: 0; top: 7px; bottom: 7px; width: 1px; background: var(--sep); }
+  .tab:first-child::before, .tab.active::before, .tab.after::before, .tab:hover::before, .tab:hover + .tab::before { display: none; }
+  .tab:hover:not(.active) { background: var(--hover); }
+  .tab.active { background: var(--tab-active); color: var(--text); box-shadow: 0 0 0 .5px var(--glass-edge), 0 1px 1.5px rgba(0,0,0,.1); }
   .tab .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .tab .x { position: absolute; left: 6px; width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; opacity: 0; color: var(--text-2); }
-  .tab:hover .x { opacity: 1; }
+  .tab .x { position: absolute; left: 5px; width: 16px; height: 16px; border-radius: 4px; display: grid; place-items: center; opacity: 0; color: var(--text-2); }
+  .tab:hover .x, .tab.active .x { opacity: 1; }
   .tab .x:hover { background: var(--press); color: var(--text); }
-  .tab .x svg { width: 11px; height: 11px; stroke-width: 2.2; }
+  .tab .x svg { width: 10px; height: 10px; stroke-width: 2.2; }
   .fav { width: 16px; height: 16px; border-radius: 4px; flex: none; object-fit: contain; }
   .letter { width: 16px; height: 16px; border-radius: 4px; flex: none; display: grid; place-items: center; font-size: 10px; font-weight: 700; color: #fff; background: #8e8e93; }
   .tab.loading .fav, .vtab.loading .fav { animation: pulse 1s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: .35; } }
-  #tabstrip .add { width: 30px; height: 30px; flex: none; }
+  body.layout-side #newtab { display: none; }
 
-  /* ── Status line (assistant in the top bar) ───────────── */
-  #status { height: var(--status-h); display: flex; align-items: center; gap: 10px; padding: 0 16px 6px; font-size: 12px; color: var(--text-2); min-width: 0; }
-  body.panel-open #status { display: none; }
-  #heard { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 50%; overflow: hidden; white-space: nowrap; }
-  #heard b { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
-  #heard svg { width: 12px; height: 12px; }
-  #say { flex: 1; text-align: right; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; display: flex; justify-content: flex-end; align-items: center; gap: 7px; min-width: 0; }
-  #say span { overflow: hidden; text-overflow: ellipsis; }
-  #say.busy { color: var(--accent); }
-  #say.said { color: var(--text); }
-  #say.error { color: var(--red); }
-  #say.ask span { color: #1c1c1e; background: var(--yellow); padding: 3px 11px; border-radius: 11px; font-weight: 600; }
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.6px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; flex: none; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  #say:not(.busy) .spin { display: none; }
 
   /* ── Sidebar ──────────────────────────────────────────── */
   #sidebar { display: none; width: calc(var(--side-w) + var(--gap)); padding: var(--gap) 0 var(--gap) var(--gap); }
@@ -184,6 +176,8 @@
   .vtab .x:hover { background: var(--press); }
   .vtab .x svg { width: 11px; height: 11px; stroke-width: 2.2; }
   .sb-row .ico { width: 16px; display: grid; place-items: center; color: var(--accent); }
+  .newrow { color: var(--text-2); }
+  .newrow .ico { color: var(--text-2); }
   .sb-row .ico svg { width: 15px; height: 15px; }
   body.rail .sb-scroll { padding: 8px 6px; }
   body.rail .vtab { width: 44px; height: 40px; padding: 0; justify-content: center; margin-bottom: 4px; border-radius: 11px; }
@@ -212,7 +206,7 @@
   #log::-webkit-scrollbar { width: 6px; } #log::-webkit-scrollbar-thumb { background: var(--sep); border-radius: 3px; }
   .m { max-width: 100%; font-size: 13px; line-height: 1.45; animation: rise .22s ease-out; }
   @keyframes rise { from { opacity: 0; transform: translateY(4px); } }
-  .m.user { align-self: flex-end; max-width: 86%; background: var(--glass); box-shadow: inset 0 0 0 .5px var(--glass-edge); padding: 7px 12px; border-radius: 16px 16px 5px 16px; }
+  .m.user { align-self: flex-end; max-width: 86%; background: var(--bubble); box-shadow: inset 0 0 0 .5px var(--glass-edge); padding: 7px 12px; border-radius: 16px 16px 5px 16px; }
   .m.user .via { display: inline-flex; vertical-align: -2px; margin-right: 5px; color: var(--text-2); }
   .m.user .via svg { width: 12px; height: 12px; }
   .m.said { align-self: flex-start; color: var(--text); padding: 0 2px; }
@@ -236,17 +230,17 @@
   .chip { padding: 6px 11px; border-radius: 14px; background: var(--glass); box-shadow: inset 0 0 0 .5px var(--glass-edge); font-size: 12px; }
   .chip:hover { background: var(--hover); }
   .composer { flex: none; margin: 6px 10px 10px; border-radius: 18px; background: var(--field); box-shadow: inset 0 0 0 .5px var(--glass-edge), var(--shadow); padding: 8px 8px 8px 14px; display: flex; align-items: flex-end; gap: 6px; }
-  .composer.focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent); }
+  .composer.focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 50%, transparent); }
   #ask { flex: 1; border: 0; outline: none; background: transparent; resize: none; height: 20px; max-height: 120px; line-height: 20px; font-size: 13px; padding: 4px 0; box-sizing: content-box; }
   #ask::placeholder { color: var(--text-2); }
   #send { width: 28px; height: 28px; border-radius: 14px; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; flex: none; transition: opacity .15s; }
-  #send[disabled] { opacity: .3; }
+  #send[disabled] { background: var(--press); color: var(--text-3); }
   #send svg { width: 15px; height: 15px; stroke-width: 2.3; }
   #pmic { width: 28px; height: 28px; border-radius: 14px; display: grid; place-items: center; color: var(--text-2); flex: none; }
   #pmic:hover { background: var(--hover); }
   body[data-mic=live] #pmic, body[data-mic=speaking] #pmic { color: var(--accent); }
   #pmic svg { width: 16px; height: 16px; }
-  .hint { flex: none; text-align: center; font-size: 10.5px; color: var(--text-3); margin: -4px 0 8px; }
+  .hint { flex: none; text-align: center; font-size: 11px; color: var(--text-2); margin: -4px 0 8px; }
 
   /* ── Address suggestions ──────────────────────────────── */
   #suggest { position: fixed; display: none; z-index: 10; border-radius: 14px; background: var(--popover); box-shadow: var(--pop-shadow); padding: 6px; }
@@ -266,11 +260,11 @@
   <aside id="sidebar"><div class="sheet">
     <div class="sb-head drag">
       <button class="btn" title="Hide sidebar" data-act="sidebar"></button>
-      <button class="btn" title="New tab" data-act="newTab"></button>
     </div>
     <div class="sb-scroll">
       <div class="sb-title">Tabs</div>
       <div id="vtabs"></div>
+      <div class="sb-row newrow" data-act="newTab"><span class="ico"></span><span class="t">New Tab</span></div>
       <div id="favwrap"><div class="sb-title">Favorites</div><div id="favs"></div></div>
     </div>
     <div class="sb-foot">
@@ -288,26 +282,20 @@
     <span class="spacer drag"></span>
     <div id="addr">
       <span class="lead" id="lead"></span>
-      <input id="url" spellcheck="false" autocomplete="off" placeholder="Search or enter website name">
+      <input id="url" spellcheck="false" autocomplete="off" placeholder="Search, enter a website, or ask">
       <span class="trail"><button class="btn" id="keybtn" title="Fill saved password" data-act="fillLogin"></button><button class="btn" id="star" title="Add to Favorites" data-act="favorite"></button><button class="btn" id="reload" title="Reload" data-act="reload"></button></span>
       <div id="progress"><i></i></div>
     </div>
     <span class="spacer drag"></span>
     <button id="update" data-act="installUpdate">Restart to Update</button>
-    <button id="mic" title="Listening"><span id="wave"><i></i><i></i><i></i><i></i><i></i></span><span class="ico off"></span><span class="ico on"></span><span id="miclabel">Starting…</span></button>
+    <button id="mic" title="Microphone"><span id="wave"><i></i><i></i><i></i><i></i></span><span class="ico off"></span><span class="ico on"></span><span id="miclabel"></span></button>
     <div class="group">
-      <button class="btn" title="New tab" data-act="newTab"></button>
-      <button class="btn" id="assist" title="Assistant" data-act="panel"></button>
-      <button class="btn" title="Settings" data-act="settings"></button>
+      <button class="btn" id="newtab" title="New Tab (⌘T)" data-act="newTab"></button>
     </div>
+    <div class="group solo"><button class="btn" id="assist" title="Assistant (⇧⌘A)" data-act="panel"></button></div>
   </header>
 
   <nav id="tabstrip"></nav>
-
-  <div id="status">
-    <span id="heard"></span>
-    <span id="say"><i class="spin"></i><span>Say “open YouTube”, or ask about the page.</span></span>
-  </div>
 
   <div id="content"></div>
 
@@ -315,7 +303,7 @@
     <div class="p-head">
       <span class="orb" data-icon="sparkles"></span>
       <div class="who"><b>Assistant</b><span id="model">Listening for your voice</span></div>
-      <button class="btn" title="Clear" data-act="clear"></button>
+      <button class="btn" title="New conversation" data-act="clear"></button>
       <button class="btn" title="Close" data-act="panel" id="pclose"></button>
     </div>
     <div id="log">
@@ -332,7 +320,7 @@
       <div id="thinking">Thinking…</div>
     </div>
     <div class="composer" id="composer">
-      <textarea id="ask" rows="1" placeholder="Ask or tell the browser what to do"></textarea>
+      <textarea id="ask" rows="1" placeholder="Ask, or tell it what to do"></textarea>
       <button id="pmic" title="Microphone"></button>
       <button id="send" title="Send" disabled></button>
     </div>
@@ -356,6 +344,7 @@ const ICONS = {
   sparkles: '<path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2 5.5 5.5"/><circle cx="12" cy="12" r="6.6"/>',
   mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6"/>',
+  micfill: '<rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 10.5a7 7 0 0 0 14 0h-1.8a5.2 5.2 0 0 1-10.4 0zM11.1 18.9h1.8V21h-1.8z"/>',
   micoff: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6M4 4l16 16"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   star: '<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>',
@@ -365,6 +354,7 @@ const ICONS = {
   warn: '<path d="M12 4 3 19.5h18z"/><path d="M12 10v4.2M12 16.8v.2"/>',
   trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
   key: '<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>',
+  compose: '<path d="M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.6 14.3 9 15l.7-3.6z"/>',
 };
 const icon = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICONS[n] || ''}</svg>`;
 const $ = (s) => document.querySelector(s);
@@ -373,16 +363,17 @@ const send = (m) => window.ipc.postMessage(JSON.stringify(m));
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // Fill in the icons named by data-act / data-icon.
-const ACT_ICON = { sidebar: 'sidebar', newTab: 'plus', back: 'back', forward: 'forward', reload: 'reload', favorite: 'star', settings: 'gear', panel: 'sparkles', clear: 'trash' };
+const ACT_ICON = { sidebar: 'sidebar', newTab: 'plus', back: 'back', forward: 'forward', reload: 'reload', favorite: 'star', settings: 'gear', panel: 'sparkles', clear: 'compose' };
 $$('[data-act]').forEach((b) => { if (ACT_ICON[b.dataset.act] && !b.innerHTML.trim()) b.innerHTML = icon(ACT_ICON[b.dataset.act]); });
 $$('[data-icon]').forEach((e) => { e.innerHTML = icon(e.dataset.icon); });
 $('#mic .ico.off').innerHTML = icon('micoff');
-$('#mic .ico.on').innerHTML = icon('mic');
+$('#mic .ico.on').innerHTML = icon('micfill', 'fill');
 $('#pmic').innerHTML = icon('mic');
 $('#send').innerHTML = icon('up');
 $('#lead').innerHTML = icon('search');
 $('#pclose').innerHTML = icon('close');
 $('#keybtn').innerHTML = icon('key');
+$('.newrow .ico').innerHTML = icon('plus');
 
 const S = { tabs: [], active: 0, prefs: {}, mic: 'off', favorites: [], level: 0 };
 const activeTab = () => S.tabs[S.active] || {};
@@ -425,18 +416,30 @@ document.addEventListener('mousedown', (e) => {
 // ── Address field ─────────────────────────────────────────
 const url = $('#url');
 let sugg = [], sel = -1;
+// Safari keeps the lock right next to the centered domain.
+const measure = document.createElement('canvas').getContext('2d');
+function placeLead() {
+  if (document.activeElement === url || !url.value) { $('#addr').style.removeProperty('--lead-x'); return; }
+  measure.font = getComputedStyle(url).font;
+  const w = measure.measureText(url.value).width, box = $('#addr').getBoundingClientRect();
+  $('#addr').style.setProperty('--lead-x', Math.max(8, box.width / 2 - w / 2 - 22) + 'px');
+}
+new ResizeObserver(placeLead).observe($('#addr'));
 function showUrl() {
   const t = activeTab();
   if (document.activeElement === url) return;
   url.value = isStart(t.url) ? '' : hostOf(t.url);
+  requestAnimationFrame(placeLead);
   $('#lead').innerHTML = isStart(t.url) ? icon('search') : t.url && t.url.startsWith('https:') ? icon('lock') : icon('globe');
   $('#star').classList.toggle('on', !!t.favorite);
   $('#star').style.display = isStart(t.url) ? 'none' : '';
+  $('#reload').style.display = isStart(t.url) ? 'none' : '';
   $('#keybtn').style.display = t.login ? '' : 'none';
 }
 url.addEventListener('focus', () => {
   const t = activeTab();
   $('#addr').classList.add('focus');
+  $('#addr').style.removeProperty('--lead-x');
   url.value = isStart(t.url) ? '' : t.url || '';
   $('#lead').innerHTML = icon('search');
   requestAnimationFrame(() => url.select());
@@ -491,22 +494,18 @@ $('#pmic').addEventListener('click', () => { if (S.prefs.mic_mode !== 'push') se
 function renderMic() {
   const key = hotkeyLabel(S.prefs.hotkey);
   const mode = S.prefs.mic_mode;
-  let state = S.mic, label;
-  if (state === 'error') label = 'No mic';
-  else if (state === 'speaking') label = mode === 'push' ? 'Listening…' : 'Hearing you';
-  else if (state === 'live') label = 'Listening';
-  else if (mode === 'push') { state = 'idle'; label = `Hold <kbd>${esc(key)}</kbd>`; }
-  else if (mode === 'toggle') { state = 'idle'; label = `Press <kbd>${esc(key)}</kbd>`; }
-  else label = 'Paused';
+  let state = S.mic;
+  if (state !== 'error' && state !== 'speaking' && state !== 'live') state = mode === 'always' ? 'off' : 'idle';
   document.body.dataset.mic = state;
-  $('#miclabel').innerHTML = label;
-  mic.title = mode === 'push' ? `Hold ${key} (or this button) while you speak` : mode === 'toggle' ? `${key} turns listening on and off` : 'Click to pause or resume listening';
-  $('#hint').textContent = mode === 'push' ? `Return to send · hold ${key} to talk` : mode === 'toggle' ? `Return to send · ${key} to talk` : 'Return to send · or just talk';
+  const what = { error: 'Microphone unavailable', speaking: 'Hearing you', live: 'Listening' }[state]
+    || (mode === 'push' ? `Hold ${key} to talk` : mode === 'toggle' ? `Press ${key} to start listening` : 'Paused — click to listen');
+  mic.title = what + (mode === 'push' && state !== 'idle' ? '' : mode === 'push' ? '' : state === 'live' ? ' — click to pause' : '');
+  $('#hint').textContent = mode === 'push' ? `Hold ${key} to talk` : mode === 'toggle' ? `${key} to talk` : 'Or just talk';
 }
 function renderLevel() {
   const bars = $$('#wave i');
   const l = Math.min(S.level * 30, 1);
-  const shape = [.45, .8, 1, .7, .4];
+  const shape = [.55, 1, .8, .5];
   bars.forEach((b, i) => { b.style.height = 3 + Math.round(13 * l * shape[i] * (0.75 + Math.random() * 0.5)) + 'px'; });
 }
 
@@ -514,9 +513,9 @@ function renderLevel() {
 function renderTabs() {
   const tabs = S.tabs;
   document.body.classList.toggle('many', tabs.length > 1);
-  $('#tabstrip').innerHTML = tabs.map((t, i) => `<div class="tab ${i === S.active ? 'active' : ''} ${t.loading ? 'loading' : ''}" data-id="${t.id}" title="${esc(tabTitle(t))}">
+  $('#tabstrip').innerHTML = tabs.map((t, i) => `<div class="tab ${i === S.active ? 'active' : ''} ${i === S.active + 1 ? 'after' : ''} ${t.loading ? 'loading' : ''}" data-id="${t.id}" title="${esc(tabTitle(t))}">
       <button class="x" data-act="closeTab" data-id="${t.id}" title="Close tab">${icon('close')}</button>${favicon(t)}<span class="t">${esc(tabTitle(t))}</span></div>`).join('')
-    + `<button class="btn add" data-act="newTab" title="New tab">${icon('plus')}</button>`;
+;
   $('#vtabs').innerHTML = tabs.map((t, i) => `<div class="vtab ${i === S.active ? 'active' : ''} ${t.loading ? 'loading' : ''}" data-id="${t.id}" title="${esc(tabTitle(t))}">
       ${favicon(t)}<span class="t">${esc(tabTitle(t))}</span><button class="x" data-act="closeTab" data-id="${t.id}" title="Close tab">${icon('close')}</button></div>`).join('');
   $$('.tab, .vtab').forEach((el) => el.addEventListener('mousedown', (e) => { if (!e.target.closest('.x') && e.button === 0) send({ type: 'selectTab', id: Number(el.dataset.id) }); }));
@@ -586,6 +585,12 @@ $('#send').addEventListener('click', submit);
 function submit() { const t = ask.value.trim(); if (!t) return; send({ type: 'command', text: t }); ask.value = ''; grow(); }
 $$('.chip').forEach((c) => c.addEventListener('click', () => send({ type: 'command', text: c.textContent })));
 
+// "deepseek/deepseek-v4.1-flash" → "DeepSeek V4.1 Flash"
+function modelName(id) {
+  const KNOWN = { deepseek: 'DeepSeek', gpt: 'GPT', claude: 'Claude', gemini: 'Gemini', llama: 'Llama', qwen: 'Qwen', grok: 'Grok', mistral: 'Mistral' };
+  return (id.split('/').pop() || id).split('-').map((w) => KNOWN[w] || (/^v?\d/.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1))).join(' ');
+}
+
 // ── Updates from the app ──────────────────────────────────
 let doneTimer;
 window.ui = {
@@ -596,16 +601,10 @@ window.ui = {
     if (s.favorites) { S.favorites = s.favorites; renderFavs(); }
     if (s.mic) { S.mic = s.mic; renderMic(); }
     if (s.level !== undefined) { S.level = s.level; renderLevel(); }
-    if (s.heard !== undefined) { $('#heard').innerHTML = s.heard ? `${icon('mic')}<b>“${esc(s.heard)}”</b>` : ''; }
-    if (s.status !== undefined) {
-      const k = s.kind || '';
-      $('#say').className = k;
-      $('#say span').textContent = s.status;
-      document.body.classList.toggle('busy', k === 'busy');
-    }
+    if (s.status !== undefined) document.body.classList.toggle('busy', s.kind === 'busy');
     if (s.log) addLog(s.log);
     if (s.suggestions) { sugg = s.suggestions; renderSuggest(); }
-    if (s.model !== undefined) $('#model').textContent = s.model;
+    if (s.model !== undefined) $('#model').textContent = modelName(s.model);
     if (s.update !== undefined) document.body.classList.toggle('update', !!s.update);
     if (s.focusUrl) { url.focus(); }
   },

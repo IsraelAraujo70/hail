@@ -4,18 +4,24 @@
 
 A web browser you drive with your voice. Put in an OpenRouter key, then just talk: "open YouTube", "search for flights to Lisbon", "scroll down", "open the second result", "what is this page about?", "go back".
 
-It's a small native app (Rust, using the Mac's own WebKit), not Electron: about 10 MB and it opens instantly.
+It's a small native app (Rust, using the Mac's own WebKit), not Electron: about 10 MB and it opens instantly. It looks and behaves like a Mac app: Safari-style toolbar, tabs on top or in a sidebar, a Settings window, light and dark themes, and an assistant panel you can type into.
 
 ## Install (macOS)
 
-1. Download `Voice-Browser-macOS.zip` from the latest [macOS build](../../actions/workflows/macos.yml) and unzip it.
-2. Move **Voice Browser** to Applications. The first time, right-click it → **Open** → **Open** (it isn't notarized yet).
+1. Download `Voice-Browser-macOS.zip` from the latest [release](../../releases/latest) and unzip it.
+2. Move **Voice Browser** to Applications. The first time, right-click it → **Open** → **Open** (it isn't notarized yet). After that it updates itself.
 3. Allow the microphone when macOS asks.
-4. Paste your [OpenRouter key](https://openrouter.ai/keys) in the bar at the top and hit Save.
+4. Paste your [OpenRouter key](https://openrouter.ai/keys) in Settings → Assistant (it opens by itself the first time).
+5. Optional: Settings → Import brings your Chrome bookmarks, history, passwords and sign-ins.
 
 ## Using it
 
-It's always listening. Speak normally, then pause: when you stop talking it acts.
+By default it's always listening: speak normally, then pause, and it acts when you stop. Settings → Voice has two other modes, both on a global shortcut (⌥Space by default, works in any app):
+
+- **Toggle**: press the shortcut to start listening, press it again to stop.
+- **Push to talk**: hold the shortcut while you speak; letting go sends it at once, with no wait for silence.
+
+When the mic isn't listening, macOS's mic indicator is off. You can also type: the sparkle button (⇧⌘A) opens the assistant panel on the right, where you type requests and read everything it hears, does and says. The status line under the toolbar is the other option.
 
 | Say | It does |
 | --- | --- |
@@ -26,6 +32,8 @@ It's always listening. Speak normally, then pause: when you stop talking it acts
 | "scroll down" / "go to the top" / "go back" | navigates |
 | "what does this page say?" / "read the first headline" | answers out loud |
 | "stop" / "cancel" | stops what it's doing |
+| "open YouTube in a new tab" / "switch to tab two" / "close this tab" | tabs |
+| "sign me in" | fills the password saved for this site, then signs in |
 | "stop listening" / "start listening" | pauses and resumes (also the mic button) |
 
 ### Filling forms by voice
@@ -42,7 +50,14 @@ When a partial code matches several titles it never guesses: it asks and leaves 
 
 `examples/stock-entry/` is a stand-in stock-entry form (select2 title search against a server, issue, grade, price) for trying this out: `python3 examples/stock-entry/server.py 8765`, then `cargo run -- --url http://127.0.0.1:8765/`. `tests/fixtures/stock/*.wav` replays a three-comic session against it.
 
-Background talk it can tell isn't meant for it gets ignored. It never types passwords or card numbers; it asks you to do that part.
+Background talk it can tell isn't meant for it gets ignored. It never types passwords or card numbers itself: "sign me in" fills the password saved for that exact site (from the macOS Keychain) straight into the page, and the model only learns that it was filled. The key button in the address bar does the same.
+
+### The browser
+
+- **Tabs** on top (Safari) or on the side (a Chrome-style strip of site icons that expands into a Safari sidebar), Settings → General. ⌘T, ⌘W, ⌘1–9, ⌃Tab, ⌘L, ⇧⌘L for the sidebar.
+- **Start page** with your Favorites and the sites you visit most; the address bar suggests from history and favorites.
+- **Import from Chrome** (Settings → Import): bookmarks, history, saved passwords (into the Keychain) and sign-ins (cookies), from any Chrome profile. macOS asks once for permission to read "Chrome Safe Storage".
+- **Appearance**: follow the system, or light or dark, plus the macOS accent colors.
 
 ## How it works
 
@@ -55,12 +70,14 @@ mic ─► voice detection ─► speech to text ─► model picks actions ─�
 - Voice detection runs locally and learns the room's noise, so only your speech is sent.
 - Each request reads the page (the visible buttons, links and fields plus the visible text) and sends it with what you said. The model answers with tool calls (`navigate`, `click`, `type_text`, `scroll`, `say`…); most requests finish in a single call.
 - The model request asks OpenRouter for the fastest provider right now (`provider.sort = throughput`). Measured: ~0.6–1 s to transcribe, ~0.5 s for the model to act.
-- Settings live in `~/Library/Application Support/voice-browser/config.json` (readable only by you). `OPENROUTER_API_KEY` in the environment overrides the saved key. The model can be changed in settings (gear icon).
+- The window is one transparent webview drawing the toolbar, tabs, sidebar and assistant panel over native vibrancy, with each tab's webview placed in the space it leaves for the page.
+- Settings live in `~/Library/Application Support/voice-browser/config.json` (readable only by you), history and favorites in `library.json` next to it, saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` in the environment overrides the saved key.
 
 ## Develop
 
 ```sh
-cargo run                      # needs a mic
+cargo run                      # needs a mic; signs the binary first (scripts/run-signed.sh) so permissions survive rebuilds
+cargo run -- url1 url2         # opens each URL in a tab
 cargo test
 cargo run -- --simulate tests/fixtures/*.wav   # feeds recorded commands instead of the mic, then quits
 cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session

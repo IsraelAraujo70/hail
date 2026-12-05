@@ -46,6 +46,9 @@ enum UserEvent {
     Settings(Value),
     ChromeIpc(String),
     SettingsIpc(String),
+    HudIpc(String),
+    /// A suggestion chip on the start page (`vb://command/?q=…`) asked the assistant to do this.
+    Command(String),
     Eval { js: String, reply: Sender<String> },
     Navigate(String),
     NewTab(Option<String>),
@@ -56,7 +59,7 @@ enum UserEvent {
     PageInfo { tab: u64, icon: String, login: bool },
     FillLogin(Sender<String>),
     /// A saved login read off the UI thread, to fill into the tab it was read for.
-    FillWith { tab: u64, username: String, password: String, reply: Sender<String> },
+    FillWith { tab: u64, origin: String, username: String, password: String, reply: Sender<String> },
     Hotkey(bool),
     PushReleased,
     Menu(String),
@@ -371,6 +374,12 @@ fn start_page(library: &Mutex<Library>) -> Response<std::borrow::Cow<'static, [u
     Response::builder().header("Content-Type", "text/html; charset=utf-8").body(std::borrow::Cow::Owned(html.into_bytes())).unwrap()
 }
 
+/// The request in a start-page chip link, `vb://command/?q=Open%20YouTube` → "Open YouTube".
+fn command_link(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    (u.scheme() == "vb" && u.host_str() == Some("command")).then(|| u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()))?
+}
+
 fn theme(name: &str) -> Option<Theme> {
     match name {
         "light" => Some(Theme::Light),
@@ -403,6 +412,16 @@ fn child(window: &Window, builder: WebViewBuilder) -> wry::Result<WebView> {
 
 fn rect(x: i32, y: i32, w: u32, h: u32) -> Rect {
     Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w, h).into() }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn start_page_chips_carry_their_request() {
+        assert_eq!(super::command_link("vb://command/?q=Open%20YouTube").as_deref(), Some("Open YouTube"));
+        assert_eq!(super::command_link("vb://start/"), None);
+        assert_eq!(super::command_link("https://command/?q=x"), None);
+    }
 }
 
 fn fmt_count(n: usize) -> String {
@@ -445,6 +464,9 @@ struct Tab {
 struct App {
     window: Window,
     chrome: WebView,
+    /// The voice HUD floating over the top of the page (status line mode), and its size while shown.
+    hud: WebView,
+    hud_size: Option<(u32, u32)>,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -484,11 +506,43 @@ impl App {
         for t in &self.tabs {
             let _ = t.view.set_bounds(r);
         }
+        self.place_hud();
+    }
+
+    /// Centers the HUD over the top of the page and keeps it above the tab views.
+    fn place_hud(&self) {
+        let Some((w, h)) = self.hud_size else { return };
+        let s = self.window.inner_size().to_logical::<u32>(self.window.scale_factor());
+        let [top, left, right, _] = self.insets;
+        let avail = s.width.saturating_sub(left + right);
+        let w = w.min(avail);
+        let _ = self.hud.set_bounds(rect((left + (avail - w) / 2) as i32, top as i32, w, h));
+        #[cfg(target_os = "macos")]
+        {
+            use tao::platform::macos::WindowExtMacOS;
+            use wry::WebViewExtMacOS;
+            let _ = self.hud.reparent(self.window.ns_window() as *mut _);
+        }
+    }
+
+    fn hud_ipc(&mut self, body: &str) {
+        let msg: Value = serde_json::from_str(body).unwrap_or_default();
+        if msg["type"] != "hud" {
+            return;
+        }
+        if msg["show"].as_bool() == Some(true) && !self.config().panel {
+            self.hud_size = Some((msg["w"].as_u64().unwrap_or(300) as u32, msg["h"].as_u64().unwrap_or(50) as u32));
+            self.place_hud();
+            let _ = self.hud.set_visible(true);
+        } else {
+            self.hud_size = None;
+            let _ = self.hud.set_visible(false);
+        }
     }
 
     fn tab_view(&self, id: u64, url: &str) -> wry::Result<WebView> {
         let p = self.shared.proxy.clone();
-        let (p1, p2, p3) = (p.clone(), p.clone(), p.clone());
+        let (p1, p2, p3, p4) = (p.clone(), p.clone(), p.clone(), p.clone());
         let library = self.shared.library.clone();
         child(
             &self.window,
@@ -503,6 +557,14 @@ impl App {
                     drop(p1.send_event(UserEvent::PageLoad { tab: id, url, finished: matches!(ev, PageLoadEvent::Finished) }))
                 })
                 .with_document_title_changed_handler(move |title| drop(p2.send_event(UserEvent::Title { tab: id, title })))
+                // Start-page chips are links to vb://command/?q=…: run them instead of navigating.
+                .with_navigation_handler(move |url| match command_link(&url) {
+                    Some(text) => {
+                        drop(p4.send_event(UserEvent::Command(text)));
+                        false
+                    }
+                    None => true,
+                })
                 // Links that ask for a new window open in a new tab.
                 .with_new_window_req_handler(move |url, _| {
                     drop(p3.send_event(UserEvent::NewTab(Some(url))));
@@ -543,6 +605,7 @@ impl App {
         let _ = self.tabs[index].view.focus();
         self.shared.loading.store(self.tabs[index].loading, Ordering::Relaxed);
         self.push_tabs();
+        self.place_hud();
     }
 
     fn close(&mut self, index: usize) {
@@ -615,6 +678,9 @@ impl App {
             use wry::WebViewExtMacOS;
             let ns_window = self.window.ns_window() as *mut _;
             let _ = if open { self.chrome.reparent(ns_window) } else { self.active().view.reparent(ns_window) };
+        }
+        if !open {
+            self.place_hud();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = open;
@@ -787,7 +853,8 @@ impl App {
             #[cfg(target_os = "macos")]
             {
                 use tao::platform::macos::WindowBuilderExtMacOS;
-                builder = builder.with_titlebar_transparent(true).with_fullsize_content_view(true);
+                // The page draws the centered title above its tab icons, like Safari's Settings.
+                builder = builder.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true);
             }
             let Ok(w) = builder.build(target) else { return };
             w.set_theme(theme(&self.config().theme));
@@ -836,6 +903,18 @@ impl App {
                     let _ = w.drag_window();
                 }
             }
+            "resize" => {
+                if let Some((w, view)) = &self.settings {
+                    // Grow or shrink downward from the title bar, as macOS does for Settings windows.
+                    let h = msg["height"].as_f64().unwrap_or(600.0).clamp(300.0, 900.0);
+                    let top = w.outer_position().ok();
+                    w.set_inner_size(tao::dpi::LogicalSize::new(700.0, h));
+                    if let Some(top) = top {
+                        w.set_outer_position(top);
+                    }
+                    let _ = view.set_bounds(rect(0, 0, 700, h as u32));
+                }
+            }
             "pref" => self.set_pref(msg["name"].as_str().unwrap_or(""), &msg["value"]),
             "recording" => {
                 #[cfg(target_os = "macos")]
@@ -879,6 +958,10 @@ impl App {
         match name {
             "theme" => self.apply_theme(),
             "mic_mode" => self.set_mode(),
+            "panel" => {
+                self.hud_size = None;
+                let _ = self.hud.set_visible(false);
+            }
             #[cfg(target_os = "macos")]
             "hotkey" => {
                 let err = self.register_hotkey().err();
@@ -965,19 +1048,24 @@ impl App {
         let (tab, url) = (self.active().id, self.active().url.clone());
         let proxy = self.shared.proxy.clone();
         std::thread::spawn(move || match vault::for_url(&url).into_iter().next() {
-            Some(l) => drop(proxy.send_event(UserEvent::FillWith { tab, username: l.username, password: l.password, reply })),
+            Some(l) => drop(proxy.send_event(UserEvent::FillWith { tab, origin: l.origin, username: l.username, password: l.password, reply })),
             None => drop(reply.send(format!("no saved password for {}", library::host(&url)))),
         });
     }
 
-    fn fill_with(&self, tab: u64, username: &str, password: &str, reply: Sender<String>) {
+    fn fill_with(&self, tab: u64, origin: &str, username: &str, password: &str, reply: Sender<String>) {
         let Some(t) = self.tabs.iter().find(|t| t.id == tab) else {
             let _ = reply.send("error: the tab was closed".into());
             return;
         };
         let host = library::host(&t.url).to_owned();
         // The password goes straight into the page; neither the reply nor any log carries it.
-        let js = agent::wrap(&format!("fillLogin({}, {})", Value::String(username.to_owned()), Value::String(password.to_owned())));
+        let js = agent::wrap(&format!(
+            "fillLogin({}, {}, {})",
+            Value::String(username.to_owned()),
+            Value::String(password.to_owned()),
+            Value::String(origin.to_owned())
+        ));
         let _ = t.view.evaluate_script_with_callback(&js, move |r| {
             let r: Value = serde_json::from_str(&r).unwrap_or(Value::String(r));
             let r = match &r {
@@ -1329,6 +1417,17 @@ fn main() -> wry::Result<()> {
             .with_ipc_handler(move |req| drop(p.send_event(UserEvent::ChromeIpc(req.into_body())))),
     )?;
 
+    let p = proxy.clone();
+    let hud_view = child(
+        &window,
+        WebViewBuilder::new()
+            .with_bounds(rect(0, 0, 640, 90))
+            .with_transparent(true)
+            .with_visible(false)
+            .with_html(include_str!("hud.html"))
+            .with_ipc_handler(move |req| drop(p.send_event(UserEvent::HudIpc(req.into_body())))),
+    )?;
+
     let (audio_tx, audio_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (idle_tx, idle_rx) = mpsc::channel();
@@ -1351,6 +1450,8 @@ fn main() -> wry::Result<()> {
     let mut app = App {
         window,
         chrome: chrome_view,
+        hud: hud_view,
+        hud_size: None,
         tabs: Vec::new(),
         active: 0,
         next_id: 1,
@@ -1417,6 +1518,10 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent { event: WindowEvent::Resized(_), window_id, .. } if window_id == app.window.id() => app.layout(),
             Event::UserEvent(UserEvent::Ui(v)) => {
                 let _ = app.chrome.evaluate_script(&format!("window.ui && ui.update({v})"));
+                // The voice HUD shows what's heard and what the assistant is doing (status line mode).
+                if ["mic", "level", "heard", "status"].iter().any(|k| v.get(k).is_some()) && !app.config().panel {
+                    let _ = app.hud.evaluate_script(&format!("window.ui && ui.update({v})"));
+                }
             }
             Event::UserEvent(UserEvent::Settings(v)) => app.settings_ui(v),
             Event::UserEvent(UserEvent::Eval { js, reply }) => {
@@ -1475,7 +1580,7 @@ fn main() -> wry::Result<()> {
                 app.push_tabs();
             }
             Event::UserEvent(UserEvent::FillLogin(reply)) => app.fill_login(reply),
-            Event::UserEvent(UserEvent::FillWith { tab, username, password, reply }) => app.fill_with(tab, &username, &password, reply),
+            Event::UserEvent(UserEvent::FillWith { tab, origin, username, password, reply }) => app.fill_with(tab, &origin, &username, &password, reply),
             Event::UserEvent(UserEvent::Hotkey(pressed)) => app.hotkey(pressed),
             Event::UserEvent(UserEvent::PushReleased) => {
                 app.holding = false;
@@ -1498,6 +1603,8 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::ChromeIpc(body)) => app.chrome_ipc(target, &body),
             Event::UserEvent(UserEvent::SettingsIpc(body)) => app.settings_ipc(&body),
+            Event::UserEvent(UserEvent::HudIpc(body)) => app.hud_ipc(&body),
+            Event::UserEvent(UserEvent::Command(text)) => request(&app.shared, &text, "text", &app.commands),
             _ => {}
         }
     });
