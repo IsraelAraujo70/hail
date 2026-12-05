@@ -580,6 +580,7 @@ fn main() {
         .titlebar(Titlebar::new(ui::TOOLBAR_H).traffic_lights(20.0, 19.0))
         .window_options(WindowOptions { transparent: true, ..Default::default() })
         .macos_window(MacWindowOptions::default())
+        .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
         .on_quit(|ui, _| ui.shared.library.lock().unwrap().save());
     // A simulated run (tests, CI) or VOICE_BROWSER_BACKGROUND=1 opens without taking focus from
     // the app you're working in.

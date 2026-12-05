@@ -917,12 +917,24 @@ impl Ui {
         if let Some(p) = pane {
             self.settings.pane = p;
         }
-        if !self.settings.open {
-            self.settings.open = true;
-            self.settings.prepare(&self.prefs);
-            crate::refresh_logins(&self.shared);
+        match (&self.settings.window, self.settings.open) {
+            // Already open (perhaps behind the browser): bring it forward.
+            (Some(w), true) => w.focus(),
+            _ => {
+                self.settings.open = true;
+                self.settings.prepare(&self.prefs);
+                crate::refresh_logins(&self.shared);
+                self.settings.window = Some(tx.open_shared_window(settings::window(self)));
+            }
         }
-        tx.open_shared_window(settings::window(self));
+    }
+
+    /// The window went to the background: the suggestions panel floats above other apps, so it goes.
+    pub fn window_focus(&mut self, focused: bool, tx: &mut Tx) {
+        if !focused && self.addr_focus {
+            self.end_address();
+            tx.blur();
+        }
     }
 
     fn set_page_rect(&mut self, r: [f32; 4]) {
@@ -1902,10 +1914,13 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("rail", |ui| {
         demo_tabs(ui);
         ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
+        ui.prefs.panel = false;
     }),
     ("rail-panel", |ui| {
         demo_tabs(ui);
         ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
         ui.prefs.panel = true;
         demo_log(ui);
     }),

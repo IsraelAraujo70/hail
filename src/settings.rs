@@ -92,6 +92,7 @@ const IMPORTS: [(&str, &str); 4] = [
 #[derive(Default)]
 pub struct SettingsUi {
     pub open: bool,
+    pub window: Option<rune::WindowHandle>,
     pub pane: Pane,
     /// Saved logins (origin, username), once read from the Keychain.
     pub logins: Option<Vec<(String, String)>>,
@@ -153,6 +154,7 @@ pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
         .on_key_capture(record_key)
         .on_close(|ui, _| {
             ui.settings.open = false;
+            ui.settings.window = None;
             if ui.settings.recording {
                 ui.settings.recording = false;
                 ui.register_hotkey();
