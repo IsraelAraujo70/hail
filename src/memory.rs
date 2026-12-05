@@ -259,11 +259,15 @@ impl Store {
         self.dir.as_deref()
     }
 
-    fn write(&self, rel: &str, contents: &str) {
-        let Some(dir) = &self.dir else { return };
-        let path = dir.join(rel);
-        if let Err(e) = write_private(&path, contents) {
-            eprintln!("[memory] couldn't save {rel}: {e}");
+    /// Writes one of its files; false when that failed (in memory only, there is nothing to fail).
+    fn write(&self, rel: &str, contents: &str) -> bool {
+        let Some(dir) = &self.dir else { return true };
+        match write_private(&dir.join(rel), contents) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[memory] couldn't save {rel}: {e}");
+                false
+            }
         }
     }
 
@@ -424,11 +428,11 @@ impl Store {
     fn put_skill(&mut self, old: Option<&str>, skill: Skill) -> bool {
         let old = old.unwrap_or(&skill.name).to_owned();
         // The new file first: a failed write never costs you the old skill.
-        self.write(&format!("skills/{}", skill.file_name()), &skill.to_markdown());
+        let written = self.write(&format!("skills/{}", skill.file_name()), &skill.to_markdown());
         let replaced = match self.skills.iter().position(|s| s.name.eq_ignore_ascii_case(&old)) {
             Some(i) => {
                 let gone = self.skills.remove(i);
-                if gone.file_name() != skill.file_name() {
+                if written && gone.file_name() != skill.file_name() {
                     self.remove(&format!("skills/{}", gone.file_name()));
                 }
                 true
@@ -565,8 +569,12 @@ const PASSWORD_WORDS: [&str; 6] = ["password", "passwd", "passcode", "passphrase
 /// "my password manager is …", "click the password field": the thing, not its value.
 const PASSWORD_THINGS: [&str; 10] = ["manager", "managers", "field", "box", "reset", "page", "form", "prompt", "hint", "autofill"];
 /// Words that make a nearby number a code ("PIN 4921", "CVV: 123", "verification code 482913").
-const CODE_WORDS: [&str; 8] = ["otp", "2fa", "pin", "cvv", "cvc", "passcode", "verification", "authenticator"];
-const CODE_PHRASES: [&str; 4] = ["one time", "one-time", "two factor", "two-factor"];
+/// "pin" alone is also a verb ("pin the comic"), so it counts only right before the number, or as
+/// "pin number" / "pin code".
+const CODE_WORDS: [&str; 7] = ["otp", "2fa", "cvv", "cvc", "passcode", "verification", "authenticator"];
+const CODE_PHRASES: [&str; 10] = ["one time code", "one-time code", "one time password", "one-time password", "one time passcode", "one-time passcode", "two factor", "two-factor", "pin number", "pin code"];
+/// "change my password to …": the word before "to" that makes what follows the new password.
+const PASSWORD_CHANGES: [&str; 6] = ["change", "changed", "set", "reset", "update", "updated"];
 /// "… code is 123456", but not these codes, which are no secret.
 const PLAIN_CODES: [&str; 14] = ["zip", "postal", "area", "country", "title", "status", "promo", "coupon", "discount", "error", "product", "item", "sku", "issue"];
 const KEY_PREFIXES: [&str; 11] = ["sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ"];
@@ -669,8 +677,10 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     let ws = spans(text);
     let lower: Vec<String> = ws.iter().map(|w| w.2.to_lowercase()).collect();
     let marker = |w: &str| matches!(w, "is" | "was" | "é" | "=" | ":" | "equals");
+    // Word `x` ends a clause or sentence.
+    let ends = |x: usize| text[ws[x].1..].starts_with([',', ';', '.', '!', '?']);
     // To the end of the clause, from word `v` (a passphrase may be several words).
-    let clause = |v: usize| (v..ws.len()).find(|&x| text[ws[x].1..].starts_with([',', ';', '.'])).unwrap_or(ws.len() - 1);
+    let clause = |v: usize| (v..ws.len()).find(|&x| ends(x)).unwrap_or(ws.len() - 1);
     // Passwords: "password is …", "password: …", "password=…", "Input[password]: …", or a
     // secret-looking word right after it ("password hunter2"). "the saved password, then …" and
     // "my password manager is …" are no secret.
@@ -679,8 +689,12 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
         let tail = &w[at..];
         let orig = ws[k].2;
         let next = lower.get(k + 1).map(String::as_str).unwrap_or("");
+        let changing = lower[k.saturating_sub(3)..k].iter().any(|x| PASSWORD_CHANGES.contains(&x.as_str()));
+        // Words up to the end of this clause: "Fill in the password. The title is …" is no secret.
+        let rest = if ends(k) { k + 1 } else { clause(k + 1).min(ws.len() - 1) + 1 };
         let start = if tail.contains([':', '=']) {
-            match after_sign(orig) {
+            // The first sign: the value itself may hold more ("password=abc:def", "…base64==").
+            match orig.find([':', '=']).map(|i| i + 1).filter(|i| *i < orig.len()) {
                 Some(off) => Some(ws[k].0 + off),
                 None => ws.get(k + 1).map(|n| n.0),
             }
@@ -688,10 +702,12 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
             ws.get(k + 1).map(|n| n.0)
         } else if PASSWORD_THINGS.contains(&next) {
             None
-        } else if let Some(p) = lower[k + 1..].iter().take(3).position(|x| marker(x)) {
-            ws.get(k + p + 2).map(|n| n.0)
-        } else if next == "to" && lower.get(k + 2).is_some_and(|v| strong(v)) {
+        } else if let Some(p) = lower[k + 1..rest.max(k + 1)].iter().take(3).position(|x| marker(x)) {
+            ws.get(k + p + 2).filter(|_| k + p + 2 < rest).map(|n| n.0)
+        } else if next == "to" && k + 2 < rest && (changing || strong(&lower[k + 2])) {
             Some(ws[k + 2].0)
+        } else if ends(k) {
+            None
         } else if strong(next) {
             Some(ws[k + 1].0)
         } else {
@@ -718,14 +734,22 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
         let value = sign.map_or(orig, |i| &orig[i..]);
         // Spoken digits one by one: "4 9 2 1".
         let run = (k..ws.len()).take_while(|&x| lower[x].len() == 1 && lower[x].bytes().all(|c| c.is_ascii_digit())).count();
-        let (is_code, last) = if run >= 4 { (true, k + run - 1) } else { (code_digits(value), k) };
+        let (is_code, mut last) = if run >= 4 { (true, k + run - 1) } else { (code_digits(value), k) };
         if is_code {
-            let mut before: Vec<String> = lower[k.saturating_sub(3)..k].to_vec();
+            // A code said in groups ("123 456") is one code.
+            while run < 4 && last + 1 < ws.len() && !ends(last) && (2..=4).contains(&lower[last + 1].len()) && lower[last + 1].bytes().all(|c| c.is_ascii_digit()) {
+                last += 1;
+            }
+            // The words before it in the same clause, up to six ("verification code for github is").
+            let first = (k.saturating_sub(6)..k).rev().take_while(|&x| !ends(x)).last().unwrap_or(k);
+            let mut before: Vec<String> = lower[first..k].to_vec();
             if let Some(i) = sign {
                 before.push(orig[..i].to_lowercase());
             }
             let near = before.join(" ");
-            let about_codes = words(&near).iter().any(|t| CODE_WORDS.contains(&t.as_str())) || CODE_PHRASES.iter().any(|p| near.contains(p));
+            let pin_right_before = before.last().is_some_and(|w| words(w).last().is_some_and(|t| t == "pin"))
+                || (before.len() >= 2 && before[before.len() - 2] == "pin" && marker(&before[before.len() - 1]));
+            let about_codes = words(&near).iter().any(|t| CODE_WORDS.contains(&t.as_str())) || CODE_PHRASES.iter().any(|p| near.contains(p)) || pin_right_before;
             let prev = |n: usize| (k >= n).then(|| lower[k - n].as_str());
             let code_is = (prev(1).is_some_and(marker) && prev(2).is_some_and(|c| c.starts_with("code")) && !(k >= 3 && plain(k - 3)))
                 || (prev(1).is_some_and(|c| c == "code:") && !(k >= 2 && plain(k - 2)))
@@ -906,6 +930,13 @@ mod tests {
             ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGVzdHNpZ25hdHVyZQ", "a key or token"),
             ("API_KEY=sk-or-v1-abcdef0123456789abcdef", "a key or token"),
             ("sk_live_abcdef0123456789abcdef", "a key or token"),
+            // Round two of the review.
+            ("password=hunter2=", "a password"),
+            ("change my password to sunshine", "a password"),
+            ("set my password to blue moon river", "a password"),
+            ("your verification code for github is 482913", "a one-time code"),
+            ("my pin number for the card is 4921", "a one-time code"),
+            ("PIN 4921", "a one-time code"),
         ];
         let mut s = Store::default();
         for (text, what) in refused {
@@ -933,6 +964,14 @@ mod tests {
             "Title code: 300",
             "pin the comic issue 123",
             "one time fee of 500 dollars",
+            "one-time fee of 500 dollars",
+            "pin issue 123",
+            "Pin it. Issue 123",
+            "Click CVV. Price 500",
+            "1. Fill in the password. The title is Fantastic Four.",
+            "title code fan two, issue twelve, grade nine point eight, price twenty five, next",
+            "Price: 25.00",
+            "Grade: 9.8",
         ] {
             assert_eq!(secret(fine), None, "{fine}");
         }
@@ -940,6 +979,8 @@ mod tests {
         assert_eq!(redact("my password is hunter2, then sign in"), "my password is [removed], then sign in");
         assert_eq!(redact("my password is hunter2 and my card is 4111 1111 1111 1111"), "my password is [removed]", "overlapping secrets go together");
         assert_eq!(redact("Password: hunter2. CVV: 123"), "Password: [removed]. CVV: [removed]");
+        assert_eq!(redact("password=abc:def then sign in"), "password=[removed]", "the whole value, from the first sign");
+        assert_eq!(redact("my 2fa code is 123 456"), "my 2fa code is [removed]", "a code said in two groups");
         assert_eq!(redact("Ünïcödé PASSWORD: ÄBC123"), "Ünïcödé PASSWORD: [removed]");
         assert_eq!(host_of("https://user:hunter2@Example.com/login"), "example.com", "no credentials from a URL");
         let mut s = Store::default();
