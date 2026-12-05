@@ -6,7 +6,9 @@
 
 mod agent;
 mod audio;
+mod chrome;
 mod openrouter;
+mod vault;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -310,6 +312,10 @@ fn bounds(width: u32, height: u32, bar_height: u32, bar: bool) -> Rect {
 
 fn main() -> wry::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--chrome-report") {
+        chrome::report(args.iter().any(|a| a == "--with-secrets"));
+        return Ok(());
+    }
     let mut home = HOME.to_owned();
     let mut simulated: Vec<String> = Vec::new();
     let mut it = args.into_iter();

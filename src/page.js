@@ -231,3 +231,26 @@ function scrollPage(direction) {
   box.scrollBy({ top: by, behavior: 'instant' });
   return 'scrolled ' + direction;
 }
+
+// Whether the visible page has a password field (a login form worth offering to fill).
+function loginForm() {
+  return { hasPassword: !!visiblePassword() };
+}
+
+function visiblePassword() {
+  return [...document.querySelectorAll('input[type=password]')].find((el) => !el.disabled && visible(el));
+}
+
+// Fills the visible password field and the username/email field before it in the same form.
+// The result never contains the password.
+function fillLogin(username, password) {
+  const pw = visiblePassword();
+  if (!pw) throw new Error('no password field on this page');
+  const scope = pw.form || document;
+  const before = [...scope.querySelectorAll('input')].filter((el) => !el.disabled && el !== pw && visible(el) && el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const user = before.reverse().find((el) => /^(text|email|tel|search|url)?$/i.test(el.type || ''));
+  if (user && username) { user.focus(); setValue(user, username); }
+  pw.focus();
+  setValue(pw, password);
+  return user && username ? 'filled login' : 'filled password only';
+}
