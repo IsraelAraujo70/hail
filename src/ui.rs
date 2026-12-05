@@ -1,0 +1,2163 @@
+//! The main window: its state (`Ui`), what changes it, and the Rune view that draws it.
+//!
+//! Layout, like Safari 26: a toolbar (sidebar button, back/forward, the address field, mic and
+//! assistant, new tab), Safari's tab row under it, or a sidebar of tabs that folds into a rail of
+//! site icons, and the assistant panel on the right at full height. The page itself is a WKWebView
+//! (`web`) laid over the "content" hole. While the assistant isn't in panel mode, a one-line voice
+//! HUD takes the address field's place while you talk and it works.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use rune::tok::TextStyle;
+use rune::{
+    Align, AppHandle, Color, ConfiguredOverlay, Cx, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
+    Pixels, ScreenEdge, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
+};
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::settings::{self, Pane, SettingsUi};
+use crate::theme::{Theme, WindowFill, icons, size};
+use crate::{START, Shared, agent, library, updater, vault, web};
+
+pub const TOOLBAR_H: f32 = 52.0;
+const TABSTRIP_H: f32 = 36.0;
+const SIDE_W: f32 = 252.0;
+const RAIL_W: f32 = 60.0;
+const PANEL_W: f32 = 320.0;
+const GAP: f32 = 8.0;
+/// Favorites the sidebar lists (and fetches icons for).
+const MAX_FAVORITES: usize = 40;
+
+/// What a status line means, for the HUD's icon and how long it stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Busy,
+    Done,
+    Said,
+    Ask,
+    Error,
+}
+
+impl Kind {
+    pub fn parse(kind: &str, _text: &str) -> Kind {
+        match kind {
+            "busy" => Kind::Busy,
+            "said" => Kind::Said,
+            "ask" => Kind::Ask,
+            "error" => Kind::Error,
+            _ => Kind::Done,
+        }
+    }
+}
+
+/// A line in the assistant conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Step,
+    Done,
+    Said,
+    Ask,
+    Error,
+    Note,
+}
+
+impl Role {
+    pub fn parse(role: &str) -> Role {
+        match role {
+            "user" => Role::User,
+            "done" => Role::Done,
+            "said" => Role::Said,
+            "ask" => Role::Ask,
+            "error" => Role::Error,
+            "note" => Role::Note,
+            _ => Role::Step,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: u64,
+    pub role: Role,
+    pub text: String,
+    pub voice: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Tab {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub loading: bool,
+    /// The page's icon URL, once it has loaded.
+    pub icon: String,
+    /// The page has a login form.
+    pub login: bool,
+    pub zoom: f64,
+}
+
+/// The voice HUD over the address field (status line mode).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hud {
+    Hidden,
+    Listening,
+    Working(String),
+    /// An answer or a result; hides itself at `until` (seconds on the frame clock) unless None.
+    Answer { kind: Kind, text: String, until: Option<f64> },
+}
+
+/// What the mic button shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MicLook {
+    /// Always-listening mode, paused.
+    Off,
+    /// Toggle or push-to-talk mode, waiting for the shortcut.
+    Idle,
+    Live,
+    Speaking,
+    Error,
+}
+
+/// A favicon download: waiting, decoded, or not available (draw a letter tile).
+#[derive(Clone)]
+pub enum Favicon {
+    Pending,
+    Ready(Pixels),
+    Failed,
+}
+
+/// A row of the address suggestions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub title: String,
+    pub url: String,
+    pub favorite: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Working,
+    Current,
+    Ready,
+    Error,
+}
+
+pub struct Ui {
+    pub shared: Arc<Shared>,
+    /// Config as of the last change (the key never leaves this struct).
+    pub prefs: Config,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    next_id: u64,
+    pub favorites: Vec<library::Favorite>,
+    // Address field.
+    pub addr: TextEdit,
+    pub addr_focus: bool,
+    pub suggestions: Vec<Suggestion>,
+    /// Highlighted suggestion row; 0 is what was typed.
+    pub sel: usize,
+    addr_screen: [f32; 4],
+    suggest: Option<OverlayHandle<Suggest>>,
+    // Voice.
+    pub vad_speaking: bool,
+    pub holding: bool,
+    pub level: f32,
+    pub mic_error: Option<String>,
+    pub simulating: bool,
+    pub heard: String,
+    pub hud: Hud,
+    hotkey: Option<rune::ShortcutId>,
+    // Assistant.
+    pub log: Vec<Entry>,
+    next_entry: u64,
+    pub busy: bool,
+    pub composer: TextEdit,
+    composer_focus: bool,
+    // Page and app.
+    pub icons: HashMap<String, Favicon>,
+    pub update: Option<updater::Release>,
+    pub update_state: UpdateState,
+    pub update_text: String,
+    pub settings: SettingsUi,
+}
+
+impl Ui {
+    pub fn new(shared: Arc<Shared>, simulating: bool, suggest: OverlayHandle<Suggest>) -> Self {
+        let mut ui = Ui { simulating, suggest: Some(suggest), tabs: Vec::new(), next_id: 1, ..Ui::with_shared(shared) };
+        ui.refresh_favorites();
+        ui
+    }
+
+    fn with_shared(shared: Arc<Shared>) -> Self {
+        let prefs = shared.config();
+        let favorites = shared.library.lock().unwrap().favorites.clone();
+        Ui {
+            shared,
+            prefs,
+            tabs: vec![Tab { id: 1, url: START.into(), zoom: 1.0, ..Tab::default() }],
+            active: 0,
+            next_id: 2,
+            favorites,
+            addr: TextEdit::new(""),
+            addr_focus: false,
+            suggestions: Vec::new(),
+            sel: 0,
+            addr_screen: [0.0; 4],
+            suggest: None,
+            vad_speaking: false,
+            holding: false,
+            level: 0.0,
+            mic_error: None,
+            simulating: true,
+            heard: String::new(),
+            hud: Hud::Hidden,
+            hotkey: None,
+            log: Vec::new(),
+            next_entry: 1,
+            busy: false,
+            composer: TextEdit::new(""),
+            composer_focus: false,
+            icons: HashMap::new(),
+            update: None,
+            update_state: UpdateState::Idle,
+            update_text: String::new(),
+            settings: SettingsUi::default(),
+        }
+    }
+
+    /// A Ui with no app behind it, for tests and headless scenes.
+    pub fn headless() -> Self {
+        let (commands, _) = std::sync::mpsc::channel();
+        Ui::with_shared(Arc::new(Shared {
+            config: Default::default(),
+            library: Default::default(),
+            listening: true.into(),
+            mic: Default::default(),
+            cancel: Default::default(),
+            working: false.into(),
+            loading: false.into(),
+            tabs: Default::default(),
+            login_origins: Default::default(),
+            commands,
+            app: Default::default(),
+        }))
+    }
+
+    pub fn active_id(&self) -> u64 {
+        self.tabs.get(self.active).map_or(0, |t| t.id)
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn quit(&mut self, tx: &mut Tx) {
+        self.shared.library.lock().unwrap().save();
+        tx.quit();
+    }
+
+    // ── Tabs ──────────────────────────────────────────────
+
+    pub fn open_tab(&mut self, url: Option<String>, focus_address: bool, tx: &mut Tx) {
+        let url = url.map(|u| agent::normalize_url(&u)).unwrap_or_else(|| START.into());
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Err(e) = web::create(id, &url, &self.shared) {
+            self.set_status(format!("Couldn't open a tab: {e}"), Kind::Error, tx);
+            return;
+        }
+        self.tabs.push(Tab { id, url, loading: true, zoom: 1.0, ..Tab::default() });
+        self.select(self.tabs.len() - 1);
+        if focus_address {
+            self.focus_address(tx);
+        }
+    }
+
+    pub fn select(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.active = index;
+        let id = self.tabs[index].id;
+        web::show(id);
+        // Like Safari, switching tabs leaves the address field for the new tab's page.
+        if self.addr_focus {
+            self.end_address();
+        }
+        web::focus_page(id);
+        self.shared.loading.store(self.tabs[index].loading, Ordering::Relaxed);
+        self.sync_tabs();
+    }
+
+    pub fn close(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.load(START);
+            return;
+        }
+        web::remove(self.tabs.remove(index).id);
+        let next = if index < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+        self.select(next.min(self.tabs.len() - 1));
+    }
+
+    /// Publishes the tabs to the agent.
+    pub fn sync_tabs(&mut self) {
+        *self.shared.tabs.lock().unwrap() = (self.tabs.iter().map(|t| (t.title.clone(), t.url.clone())).collect(), self.active);
+    }
+
+    /// Opens `url` in the active tab and gives the page the keys (a choice the user made).
+    pub fn load(&mut self, url: &str) {
+        self.navigate(url);
+        web::focus_page(self.active_id());
+    }
+
+    /// Opens `url` in the active tab, leaving the keyboard where it is: the assistant navigating
+    /// mustn't pull the keys out of the field the user is typing the next request in.
+    pub fn navigate(&mut self, url: &str) {
+        self.shared.loading.store(true, Ordering::Relaxed);
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.loading = true;
+        }
+        web::with(self.active_id(), |v| v.load_url(url));
+    }
+
+    fn script(&self, js: &str) {
+        web::with(self.active_id(), |v| v.evaluate_script(js));
+    }
+
+    pub fn back(&mut self) {
+        self.script("history.back()");
+    }
+
+    pub fn forward(&mut self) {
+        self.script("history.forward()");
+    }
+
+    pub fn reload(&mut self) {
+        self.script("location.reload()");
+    }
+
+    pub fn zoom(&mut self, step: i32) {
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        t.zoom = match step {
+            1 => (t.zoom * 1.1).min(3.0),
+            -1 => (t.zoom / 1.1).max(0.3),
+            _ => 1.0,
+        };
+        let z = t.zoom;
+        web::with(t.id, |v| v.zoom(z));
+    }
+
+    pub fn page_load(&mut self, id: u64, url: String, finished: bool) {
+        let active = self.active_id();
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        t.loading = !finished;
+        t.url = url.clone();
+        if !finished {
+            t.login = false;
+        }
+        if id == active {
+            self.shared.loading.store(!finished, Ordering::Relaxed);
+        }
+        if finished {
+            self.shared.library.lock().unwrap().visit(&url, &t.title);
+            self.query_page_info(id);
+            // Sites that pick their icon by script (GitHub's dark-mode favicon) settle a moment later.
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                shared.ui(move |ui, _| ui.query_page_info(id));
+            });
+        }
+        self.sync_tabs();
+    }
+
+    /// Asks the page for its icon and whether it has a login form we hold a password for.
+    fn query_page_info(&self, id: u64) {
+        // The page's icon, and whether it has a login form we hold a password for. Icons honor
+        // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons are
+        // skipped for a raster one (this draws PNG, ICO, JPEG, GIF, WebP and BMP).
+        let js = agent::wrap(
+            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: loginForm().hasPassword}; })()",
+        );
+        let app = self.shared.app.get().cloned();
+        web::with(id, move |v| {
+            v.evaluate_script_with_callback(&js, move |r| {
+                let v: Value = serde_json::from_str(&r).unwrap_or_default();
+                let v = match &v {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                    _ => v,
+                };
+                let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
+                let login = v["login"].as_bool().unwrap_or(false);
+                if let Some(app) = &app {
+                    app.update(move |ui, _| ui.page_info(id, icon, touch, login));
+                }
+            })
+        });
+    }
+
+    pub fn page_title(&mut self, id: u64, title: String) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            self.shared.library.lock().unwrap().title(&t.url, &title);
+            t.title = title;
+        }
+        self.sync_tabs();
+    }
+
+    fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        self.shared.library.lock().unwrap().set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
+        t.icon = icon.clone();
+        t.login = login;
+        self.want_icon(&icon);
+    }
+
+    /// Whether the key button shows: the page has a login form and a password is saved for its site.
+    fn can_fill(&self, t: &Tab) -> bool {
+        t.login && vault::origin_of(&t.url).is_some_and(|o| self.shared.login_origins.lock().unwrap().contains(&o))
+    }
+
+    // ── Favicons ──────────────────────────────────────────
+
+    /// Downloads and decodes an icon once, off the UI thread.
+    fn want_icon(&mut self, url: &str) {
+        // ponytail: a fixed ceiling instead of eviction; a session never shows 512 distinct icons.
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web || self.icons.len() >= 512 || self.icons.contains_key(url) || self.shared.app.get().is_none() {
+            return;
+        }
+        self.icons.insert(url.to_owned(), Favicon::Pending);
+        let (url, shared) = (url.to_owned(), self.shared.clone());
+        std::thread::spawn(move || {
+            let icon = fetch_icon(&url).map_or(Favicon::Failed, Favicon::Ready);
+            shared.ui(move |ui, _| {
+                ui.icons.insert(url, icon);
+            });
+        });
+    }
+
+    fn icon_for(&self, url: &str) -> Option<&Pixels> {
+        match self.icons.get(url) {
+            Some(Favicon::Ready(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    // ── Address field ─────────────────────────────────────
+
+    pub fn focus_address(&mut self, tx: &mut Tx) {
+        web::focus_chrome();
+        if !self.addr_focus {
+            self.begin_address();
+        }
+        tx.focus_when_shown("url", false);
+        tx.select_all_text("url");
+    }
+
+    fn begin_address(&mut self) {
+        let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+        self.addr = TextEdit::new(if is_start(&url) { String::new() } else { url });
+        let n = self.addr.text.len();
+        self.addr.set_selection(0, n);
+        self.addr_focus = true;
+        self.suggestions.clear();
+        self.sel = 0;
+    }
+
+    fn end_address(&mut self) {
+        self.addr_focus = false;
+        self.suggestions.clear();
+        self.sel = 0;
+        self.show_suggestions();
+    }
+
+    fn address_changed(&mut self) {
+        self.sel = 0;
+        let q = self.addr.text.trim().to_owned();
+        self.suggestions = if q.is_empty() {
+            Vec::new()
+        } else {
+            self.shared
+                .library
+                .lock()
+                .unwrap()
+                .suggest(&q, 6)
+                .into_iter()
+                .map(|v| Suggestion {
+                    title: v["title"].as_str().unwrap_or("").to_owned(),
+                    url: v["url"].as_str().unwrap_or("").to_owned(),
+                    favorite: v["favorite"].as_bool().unwrap_or(false),
+                })
+                .collect()
+        };
+        self.show_suggestions();
+    }
+
+    /// Shows, refreshes or hides the suggestions panel under the address field.
+    fn show_suggestions(&mut self) {
+        let Some(overlay) = &self.suggest else { return };
+        let query = self.addr.text.trim().to_owned();
+        if !self.addr_focus || query.is_empty() {
+            overlay.hide();
+            return;
+        }
+        let rows = self.suggestions.clone();
+        let (sel, dark, accent) = (self.sel, self.forced_dark(), self.prefs.accent.clone());
+        let [x, y, w, h] = self.addr_screen;
+        // Room for the shadow around the list: 12 pt each side and 24 below.
+        let height = 6.0 + 12.0 + 36.0 * (1 + rows.len()) as f32 + if rows.is_empty() { 0.0 } else { 9.0 } + 28.0;
+        overlay.set_placement(Some(OverlayPlacement::Rect { x: x - 12.0, y: y + h, width: w + 24.0, height }));
+        overlay.update(move |s, _| {
+            s.query = query;
+            s.rows = rows;
+            s.sel = sel;
+            s.dark = dark;
+            s.accent = accent;
+        });
+        overlay.show();
+    }
+
+    /// Goes where the address field says: a highlighted suggestion, or what was typed.
+    fn go(&mut self, target: String, tx: &mut Tx) {
+        let target = target.trim().to_owned();
+        self.end_address();
+        tx.blur();
+        if !target.is_empty() {
+            self.load(&agent::normalize_url(&target));
+        } else {
+            web::focus_page(self.active_id());
+        }
+    }
+
+    fn address_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let rows = self.suggestions.len() + 1;
+        match ev.key {
+            Key::Down if !self.suggestions.is_empty() => {
+                self.sel = (self.sel + 1) % rows;
+                self.show_suggestions();
+                true
+            }
+            Key::Up if !self.suggestions.is_empty() => {
+                self.sel = (self.sel + rows - 1) % rows;
+                self.show_suggestions();
+                true
+            }
+            Key::Enter => {
+                let target = if self.sel > 0 { self.suggestions[self.sel - 1].url.clone() } else { self.addr.text.clone() };
+                self.go(target, tx);
+                true
+            }
+            Key::Escape => {
+                self.end_address();
+                tx.blur();
+                web::focus_page(self.active_id());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ── Microphone ────────────────────────────────────────
+
+    pub fn mic_look(&self) -> MicLook {
+        let listening = self.shared.listening.load(Ordering::Relaxed);
+        if self.mic_error.is_some() {
+            MicLook::Error
+        } else if self.holding || (listening && self.vad_speaking && self.stream_should_run()) {
+            MicLook::Speaking
+        } else if listening && self.stream_should_run() {
+            MicLook::Live
+        } else if self.prefs.mic_mode == "always" {
+            MicLook::Off
+        } else {
+            MicLook::Idle
+        }
+    }
+
+    fn stream_should_run(&self) -> bool {
+        match self.prefs.mic_mode.as_str() {
+            "push" => self.holding,
+            "toggle" => self.shared.listening.load(Ordering::Relaxed),
+            _ => true,
+        }
+    }
+
+    /// Starts or stops the capture to match the mode, so macOS's mic indicator is off when idle.
+    pub fn sync_stream(&mut self) {
+        web::run_stream(self.stream_should_run());
+        self.shared.mic.push.store(self.prefs.mic_mode == "push", Ordering::Relaxed);
+        if self.mic_look() != MicLook::Speaking && self.hud == Hud::Listening {
+            self.hud = Hud::Hidden;
+        }
+    }
+
+    pub fn set_mode(&mut self) {
+        self.holding = false;
+        self.shared.mic.holding.store(false, Ordering::Relaxed);
+        self.shared.listening.store(self.prefs.mic_mode != "toggle" || self.simulating, Ordering::Relaxed);
+        self.sync_stream();
+    }
+
+    fn toggle_listening(&mut self) {
+        let on = !self.shared.listening.load(Ordering::Relaxed);
+        self.shared.listening.store(on, Ordering::Relaxed);
+        if !on {
+            self.shared.cancel.store(true, Ordering::Relaxed);
+        }
+        self.sync_stream();
+    }
+
+    pub fn push(&mut self, down: bool) {
+        if down && !self.holding {
+            self.holding = true;
+            self.heard.clear();
+            self.shared.listening.store(true, Ordering::Relaxed);
+            self.shared.mic.holding.store(true, Ordering::Relaxed);
+            self.sync_stream();
+            self.hud_listening();
+        } else if !down && self.holding {
+            // Keep recording a moment so the last syllable isn't cut, then send what was held.
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                shared.mic.holding.store(false, Ordering::Relaxed);
+                shared.mic.flush.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(120));
+                shared.ui(|ui, _| {
+                    ui.holding = false;
+                    ui.sync_stream();
+                });
+            });
+        }
+    }
+
+    /// Voice › Start or Stop Listening: a press with no release, so push-to-talk toggles holding.
+    pub fn toggle_from_menu(&mut self) {
+        if self.prefs.mic_mode == "push" {
+            let down = !self.holding;
+            self.push(down);
+        } else {
+            self.toggle_listening();
+        }
+    }
+
+    pub fn hotkey(&mut self, pressed: bool) {
+        match self.prefs.mic_mode.as_str() {
+            "push" => self.push(pressed),
+            _ if pressed => self.toggle_listening(),
+            _ => {}
+        }
+    }
+
+    /// (Re)registers the global shortcut from Settings; push-to-talk needs its release too.
+    pub fn register_hotkey(&mut self) -> Option<String> {
+        let app = self.shared.app.get()?.clone();
+        if let Some(old) = self.hotkey.take() {
+            let _ = app.unregister_shortcut(old);
+        }
+        let spec = self.prefs.hotkey.clone();
+        let err = match spec.parse::<rune::Shortcut>() {
+            Err(e) => Some(format!("“{spec}” isn't a shortcut: {e}")),
+            Ok(sc) => match app.register_hold_shortcut(sc, |ui: &mut Ui, ev: rune::GlobalShortcutEvent, _: &mut Tx| ui.hotkey(ev.phase == rune::ShortcutPhase::Pressed)) {
+                Ok(id) => {
+                    self.hotkey = Some(id);
+                    None
+                }
+                Err(e) => Some(format!("That shortcut is taken by another app ({e}). Pick another.")),
+            },
+        };
+        if let Some(e) = &err {
+            eprintln!("[hotkey] {e}");
+        }
+        self.settings.hotkey_error = err.clone();
+        err
+    }
+
+    pub fn pause_hotkey(&mut self) {
+        if let (Some(app), Some(id)) = (self.shared.app.get(), self.hotkey.take()) {
+            let _ = app.unregister_shortcut(id);
+        }
+    }
+
+    pub fn set_level(&mut self, level: f32) {
+        self.level = level;
+    }
+
+    pub fn set_speaking(&mut self, on: bool, _tx: &mut Tx) {
+        self.vad_speaking = on;
+        if on && self.shared.listening.load(Ordering::Relaxed) {
+            // A new request: what was heard for the last one no longer applies.
+            self.heard.clear();
+            self.hud_listening();
+        } else if self.hud == Hud::Listening {
+            self.hide_hud();
+        }
+    }
+
+    // ── Status and the voice HUD ──────────────────────────
+
+    fn hud_listening(&mut self) {
+        if !self.prefs.panel {
+            self.hud = Hud::Listening;
+        }
+    }
+
+    pub fn set_status(&mut self, text: String, kind: Kind, tx: &mut Tx) {
+        self.busy = kind == Kind::Busy && !text.is_empty();
+        if self.prefs.panel {
+            return;
+        }
+        if text.is_empty() {
+            if self.hud != Hud::Listening {
+                self.hide_hud();
+            }
+            return;
+        }
+        if kind == Kind::Busy {
+            let line = if self.heard.is_empty() { text } else { self.heard.clone() };
+            self.hud = Hud::Working(line);
+            return;
+        }
+        // Answers stay long enough to read; a question stays until the next request.
+        let secs = match kind {
+            Kind::Ask => None,
+            Kind::Said => Some((3.0 + text.chars().count() as f64 * 0.06).min(14.0)),
+            Kind::Error => Some(7.0),
+            _ => Some(3.5),
+        };
+        let until = secs.map(|s| tx.clock() + s);
+        if let Some(u) = until {
+            tx.wake_at(u);
+        }
+        self.hud = Hud::Answer { kind, text, until };
+    }
+
+    fn hide_hud(&mut self) {
+        self.hud = Hud::Hidden;
+        self.heard.clear();
+    }
+
+    fn cancel(&mut self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        self.add_log(Role::Note, "Stopped.".into(), false);
+        self.hide_hud();
+    }
+
+    pub fn add_log(&mut self, role: Role, text: String, voice: bool) {
+        self.log.push(Entry { id: self.next_entry, role, text, voice });
+        self.next_entry += 1;
+        if self.log.len() > 200 {
+            self.log.remove(0);
+        }
+    }
+
+    fn submit(&mut self, tx: &mut Tx) {
+        let text = self.composer.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.composer.clear();
+        crate::request(&self.shared, &text, false);
+        tx.focus("ask", false);
+    }
+
+    // ── Preferences ───────────────────────────────────────
+
+    /// Light or dark when the theme setting forces one; None follows the system.
+    pub fn forced_dark(&self) -> Option<bool> {
+        match self.prefs.theme.as_str() {
+            "dark" => Some(true),
+            "light" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn set_pref(&mut self, name: &str, value: Value, tx: &mut Tx) {
+        let saved = {
+            let mut c = self.shared.config.lock().unwrap();
+            c.set(name, &value);
+            let r = c.save();
+            self.prefs = c.clone();
+            r
+        };
+        if let Err(e) = saved {
+            self.set_status(format!("Couldn't save settings: {e}"), Kind::Error, tx);
+        }
+        match name {
+            "theme" => {
+                let scheme = crate::color_scheme(&self.prefs.theme);
+                tx.set_color_scheme(scheme);
+                if let Some(app) = self.shared.app.get() {
+                    app.set_color_scheme(scheme);
+                }
+            }
+            "mic_mode" => self.set_mode(),
+            "panel" => self.hide_hud(),
+            "hotkey" => {
+                self.register_hotkey();
+            }
+            "provider_setting" => self.set_status("Saved. Just talk.".into(), Kind::Done, tx),
+            _ => {}
+        }
+    }
+
+    pub fn toggle_panel(&mut self, tx: &mut Tx) {
+        let v = !self.prefs.panel;
+        self.set_pref("panel", json!(v), tx);
+        if v {
+            web::focus_chrome();
+            tx.focus_when_shown("ask", false);
+        }
+    }
+
+    pub fn toggle_favorite(&mut self, tx: &mut Tx) {
+        let Some(t) = self.active_tab() else { return };
+        let (url, title) = (t.url.clone(), t.title.clone());
+        if !url.starts_with("http") {
+            return;
+        }
+        let added = {
+            let mut lib = self.shared.library.lock().unwrap();
+            let added = lib.toggle_favorite(&url, &title);
+            lib.save();
+            added
+        };
+        self.refresh_favorites();
+        self.set_status(if added { "Added to Favorites." } else { "Removed from Favorites." }.into(), Kind::Done, tx);
+    }
+
+    pub fn refresh_favorites(&mut self) {
+        self.favorites = self.shared.library.lock().unwrap().favorites.clone();
+        // Only the ones the sidebar shows.
+        let favs: Vec<String> = self.favorites.iter().take(MAX_FAVORITES).map(|f| favicon_url(&f.url)).collect();
+        for f in favs {
+            self.want_icon(&f);
+        }
+    }
+
+    // ── Logins ────────────────────────────────────────────
+
+    /// Reads the password for the active tab's site off the UI thread, then fills it there. The page
+    /// itself checks it is still on that origin when the password arrives (see `fillLogin`).
+    pub fn fill_login(&mut self, reply: Sender<String>) {
+        let Some(t) = self.active_tab() else { return };
+        if t.loading {
+            let _ = reply.send("error: the page is still loading; try again once it has loaded".into());
+            return;
+        }
+        let (tab, url) = (t.id, t.url.clone());
+        let shared = self.shared.clone();
+        std::thread::spawn(move || match vault::for_url(&url).into_iter().next() {
+            Some(l) => shared.ui(move |_, _| fill_with(tab, &l.origin, &l.username, &l.password, reply)),
+            None => drop(reply.send(format!("no saved password for {}", library::host(&url)))),
+        });
+    }
+
+    fn fill_from_key_button(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fill_login(tx);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            if let Ok(r) = rx.recv_timeout(Duration::from_secs(10)) {
+                let kind = if r.starts_with("error") { Kind::Error } else { Kind::Done };
+                shared.status(&r, kind);
+            }
+        });
+    }
+
+    // ── Updates ───────────────────────────────────────────
+
+    pub fn check_updates(&mut self, manual: bool) {
+        if manual {
+            self.update_state = UpdateState::Working;
+            self.update_text = "Checking…".into();
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let test_tag = std::env::var("VOICE_BROWSER_UPDATE_TAG").ok();
+            let result = updater::check(crate::VERSION, test_tag.as_deref()).map(|r| {
+                // Never offer again a release that already failed to start here.
+                let rejected = updater::rolled_back(&updater::notice_path(), crate::VERSION);
+                r.filter(|r| Some(&r.tag_name) != rejected.as_ref())
+            });
+            shared.ui(move |ui, _| ui.update_checked(result, manual));
+        });
+    }
+
+    fn update_checked(&mut self, result: Result<Option<updater::Release>, String>, manual: bool) {
+        let (state, text) = match result {
+            Ok(Some(r)) => {
+                let text = format!("Version {} is ready to install.", r.tag_name.trim_start_matches('v'));
+                self.update = Some(r);
+                (UpdateState::Ready, text)
+            }
+            Ok(None) => (UpdateState::Current, format!("Voice Browser {} is up to date.", crate::VERSION)),
+            // Background checks fail quietly (offline, no token); a click shows why.
+            Err(e) if manual => (UpdateState::Error, format!("Couldn't check for updates: {e}")),
+            Err(_) => return,
+        };
+        self.update_state = state;
+        self.update_text = text;
+    }
+
+    pub fn install_update(&mut self, tx: &mut Tx) {
+        let Some(release) = self.update.clone() else { return };
+        self.update_state = UpdateState::Working;
+        self.update_text = "Downloading and checking the update…".into();
+        self.set_status("Downloading the update…".into(), Kind::Busy, tx);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let target = updater::install_target(&std::env::current_exe().map_err(|e| e.to_string())?)?;
+                let stage = updater::prepare(&release, &target)?;
+                updater::install(&stage, &target, &release.tag_name, &updater::notice_path())
+            })();
+            match result {
+                // The helper swaps the app once this process is gone, then reopens it.
+                Ok(()) => shared.ui(|ui, tx| ui.quit(tx)),
+                Err(e) => shared.ui(move |ui, tx| {
+                    let text = format!("Couldn't install the update: {e}");
+                    ui.update_state = UpdateState::Error;
+                    ui.update_text = text.clone();
+                    ui.set_status(text, Kind::Error, tx);
+                }),
+            }
+        });
+    }
+
+    // ── Settings window ───────────────────────────────────
+
+    pub fn open_settings(&mut self, pane: Option<Pane>, tx: &mut Tx) {
+        if let Some(p) = pane {
+            self.settings.pane = p;
+        }
+        match (&self.settings.window, self.settings.open) {
+            // Already open (perhaps behind the browser): bring it forward.
+            (Some(w), true) => w.focus(),
+            _ => {
+                self.settings.open = true;
+                self.settings.prepare(&self.prefs);
+                crate::refresh_logins(&self.shared);
+                self.settings.window = Some(tx.open_shared_window(settings::window(self)));
+            }
+        }
+    }
+
+    /// The window went to the background: the suggestions panel floats above other apps, so it goes.
+    pub fn window_focus(&mut self, focused: bool, tx: &mut Tx) {
+        if !focused && self.addr_focus {
+            self.end_address();
+            tx.blur();
+        }
+    }
+
+    fn set_page_rect(&mut self, r: [f32; 4]) {
+        web::layout(r, if self.framed() { 12.0 } else { 0.0 });
+    }
+
+    fn framed(&self) -> bool {
+        self.prefs.layout == "side" || self.prefs.sidebar || self.prefs.panel
+    }
+}
+
+/// Fills a saved login into tab `tab`. The password goes straight into the page; neither the reply
+/// nor any log carries it.
+fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Sender<String>) {
+    // The page checks the origin too, but the password shouldn't reach a page that already left.
+    if web::current_url(tab).and_then(|u| vault::origin_of(&u)).as_deref() != Some(origin) {
+        let _ = reply.send("error: the page moved to another site before the password was filled".into());
+        return;
+    }
+    let js = agent::wrap(&format!(
+        "fillLogin({}, {}, {})",
+        Value::String(username.to_owned()),
+        Value::String(password.to_owned()),
+        Value::String(origin.to_owned())
+    ));
+    let host = library::host(origin).to_owned();
+    let r2 = reply.clone();
+    let found = web::with(tab, move |v| {
+        v.evaluate_script_with_callback(&js, move |r| {
+            let r: Value = serde_json::from_str(&r).unwrap_or(Value::String(r));
+            let r = match &r {
+                Value::String(s) if s.starts_with('{') => serde_json::from_str(s).unwrap_or(r),
+                _ => r,
+            };
+            let msg = match r.get("__error").and_then(Value::as_str) {
+                Some(e) => format!("error: {e}"),
+                None => format!("{} for {host}", r.as_str().unwrap_or("filled login")),
+            };
+            let _ = r2.send(msg);
+        })
+    });
+    if found.is_none() {
+        let _ = reply.send("error: the tab was closed".into());
+    }
+}
+
+/// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
+/// a Rune field (Rune never sees a click on the page).
+pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Hud::Answer { until: Some(u), .. } = ui.hud
+        && tx.clock() >= u
+    {
+        ui.hide_hud();
+        changed = true;
+    }
+    // The page can also take the keys itself (the assistant focusing a link); a Rune field that
+    // still looked focused would then lose Space and Return to the page.
+    if ui.addr_focus || ui.composer_focus {
+        if web::page_has_focus() {
+            if ui.addr_focus {
+                ui.end_address();
+            }
+            ui.composer_focus = false;
+            tx.blur();
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_millis(250));
+        }
+    }
+    changed
+}
+
+/// Keys nothing else took: Escape stops the assistant while the HUD shows.
+pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.key == Key::Escape && ui.hud != Hud::Hidden {
+        ui.cancel();
+        return true;
+    }
+    false
+}
+
+pub fn is_start(url: &str) -> bool {
+    url.is_empty() || url.starts_with("vb:") || url == "about:blank"
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned())).unwrap_or_else(|| url.to_owned())
+}
+
+fn tab_title(t: &Tab) -> String {
+    if !t.title.is_empty() {
+        t.title.clone()
+    } else if is_start(&t.url) {
+        "Start Page".into()
+    } else {
+        let h = host_of(&t.url);
+        if h.is_empty() { "New Tab".into() } else { h }
+    }
+}
+
+fn favicon_url(url: &str) -> String {
+    vault::origin_of(url).map(|o| format!("{o}/favicon.ico")).unwrap_or_default()
+}
+
+/// Downloads an icon (at most 1 MB, 5 s) and scales it to 64 px for the tab and sidebar rows.
+fn fetch_icon(url: &str) -> Option<Pixels> {
+    let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().new_agent();
+    let mut resp = agent.get(url).header("User-Agent", crate::USER_AGENT).call().ok()?;
+    let bytes = resp.body_mut().with_config().limit(1 << 20).read_to_vec().ok()?;
+    // The bytes come from the web: refuse huge images instead of allocating for them.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(16 << 20);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
+    let img = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Triangle);
+    Some(Pixels::from_rgba(64, 64, img.into_raw()))
+}
+
+/// The tile color for a site without an icon, from its host (the same for every launch).
+fn letter_color(host: &str) -> Color {
+    let hue = host.chars().fold(7u32, |a, c| (a * 31 + c as u32) % 360) as f32;
+    hsl(hue, 0.45, 0.52)
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> Color {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let d = |v: f32| rune::color::srgb_decode(v + m);
+    Color { r: d(r), g: d(g), b: d(b), a: 1.0 }
+}
+
+// ── View ─────────────────────────────────────────────────────────────────────
+
+pub fn font(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight)
+}
+
+pub fn label(s: impl Into<String>, size: f32, color: Color) -> El {
+    text(s).font(font(size, 400.0)).color(color)
+}
+
+pub fn glyph(i: &'static Icon, size: f32, color: Color) -> El {
+    icon(i, size).color(color)
+}
+
+/// A site's icon: its favicon, a letter tile while it has none, or the Start Page's star.
+fn site_icon(ui: &Ui, t: &Theme, url: &str, icon_url: &str, title: &str, px: f32) -> El {
+    if is_start(url) {
+        return el().size(px, px).radius(px * 0.25).fill(t.accent).center().child(glyph(&icons::STAR_FILL, px * 0.62, Color::WHITE));
+    }
+    if let Some(p) = ui.icon_for(icon_url) {
+        return el().size(px, px).radius(px * 0.2).pixels(p);
+    }
+    let host = host_of(url);
+    let letter = host.chars().next().or(title.chars().next()).unwrap_or('?').to_uppercase().to_string();
+    el().size(px, px).radius(px * 0.25).fill(letter_color(&host)).center().child(text(letter).font(font(px * 0.62, 700.0)).color(Color::WHITE))
+}
+
+/// A toolbar capsule of buttons, with a glass edge.
+fn capsule(t: &Theme, key: &str) -> El {
+    row()
+        .key(key)
+        .h(34.0)
+        .px(2.0)
+        .center_y()
+        .radius(17.0)
+        .fill(t.glass)
+        .border_gradient(0.5, t.glass_hi, t.glass_edge)
+        .shadow(1.0, 2.0, t.shadow.alpha(0.06))
+        .shadow(4.0, 14.0, t.shadow.alpha(0.06))
+        .no_window_drag()
+}
+
+fn tool_button(t: &Theme, key: &str, i: &'static Icon, help: &str, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    el().key(key)
+        .role("button")
+        .label(help)
+        .help(help)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .hover(t.hover)
+        .press(t.press)
+        .on_press_tx(f)
+        .child(glyph(i, 17.0, t.text))
+}
+
+fn divider(t: &Theme) -> El {
+    el().w(0.5).h(16.0).fill(t.sep)
+}
+
+pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
+    let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    let p = &ui.prefs;
+    let side = p.layout == "side";
+    let rail = side && !p.sidebar;
+    let sidebar_open = side || p.sidebar;
+    let panel = p.panel;
+
+    let mut middle = col().key("middle").grow(1.0).min_w(0.0).h_full();
+    if !rail {
+        middle = middle.child(toolbar(ui, &t, sidebar_open, panel));
+    }
+    // The sidebar lists the tabs itself, so the strip only shows while it's closed.
+    if !sidebar_open && ui.tabs.len() > 1 {
+        middle = middle.child(tab_strip(ui, &t));
+    }
+    let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
+    middle = middle.child(if ui.framed() {
+        col().key("content-frame").grow(1.0).min_h(0.0).w_full().pl(GAP).pr(if panel { 0.0 } else { GAP }).pb(GAP).child(content)
+    } else {
+        content
+    });
+
+    let mut pages = row().key("pages").grow(1.0).min_h(0.0).w_full();
+    if sidebar_open {
+        pages = pages.child(sidebar(ui, &t, rail));
+    }
+    pages = pages.child(middle);
+    // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it.
+    let main = if rail { col().key("main").grow(1.0).min_w(0.0).h_full().child(toolbar(ui, &t, false, panel)).child(pages) } else { pages.h_full() };
+    // The assistant panel runs the window's full height, beside everything else.
+    let mut root = row()
+        .key("root")
+        .w_full()
+        .h_full()
+        .window_fill(&t, cx.system_reduced_transparency())
+        .child(main.grow(1.0).min_w(0.0));
+    if panel {
+        root = root.child(assistant(ui, &t));
+    }
+    root
+}
+
+// ── Toolbar ──────────────────────────────────────────────────────────────────
+
+fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
+    let side = ui.prefs.layout == "side";
+    let mut bar = row()
+        .key("toolbar")
+        .h(TOOLBAR_H)
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .pl(if sidebar_shown { 12.0 } else { 90.0 })
+        .pr(if panel { 8.0 } else { 10.0 })
+        .window_drag();
+    if !sidebar_shown {
+        let help = if side { "Expand sidebar" } else { "Show sidebar" };
+        bar = bar.child(capsule(t, "sbtoggle").child(tool_button(t, "sidebar", &icons::SIDEBAR, help, |ui, tx| {
+            let v = !ui.prefs.sidebar;
+            ui.set_pref("sidebar", json!(v), tx);
+        })));
+    }
+    bar = bar
+        .child(
+            capsule(t, "nav")
+                .child(tool_button(t, "back", &icons::BACK, "Back", |ui, _| ui.back()))
+                .child(divider(t))
+                .child(tool_button(t, "forward", &icons::FORWARD, "Forward", |ui, _| ui.forward())),
+        )
+        .child(spacer().min_w(8.0))
+        .child(address(ui, t))
+        .child(spacer().min_w(8.0));
+    if ui.update.is_some() {
+        bar = bar.child(
+            el().key("update")
+                .role("button")
+                .label("Restart to Update")
+                .h(28.0)
+                .px(12.0)
+                .radius(14.0)
+                .center()
+                .fill(t.accent)
+                .hover_brightness(1.08)
+                .on_press_tx(|ui: &mut Ui, tx| ui.install_update(tx))
+                .child(text("Restart to Update").font(font(12.0, 600.0)).color(t.on_accent)),
+        );
+    }
+    bar.child(capsule(t, "actions").child(mic_button(ui, t, "mic", 30.0)).child(divider(t)).child(assist_button(ui, t)))
+        .child(capsule(t, "ntgroup").child(tool_button(t, "newtab", &icons::PLUS, "New Tab (⌘T)", |ui, tx| ui.open_tab(None, true, tx))))
+}
+
+fn mic_help(ui: &Ui) -> String {
+    let key = crate::hotkey_label(&ui.prefs.hotkey);
+    match ui.mic_look() {
+        MicLook::Error => format!("Microphone unavailable: {}", ui.mic_error.clone().unwrap_or_default()),
+        MicLook::Speaking => "Hearing you".into(),
+        MicLook::Live if ui.prefs.mic_mode == "push" => format!("Hold {key} to talk"),
+        MicLook::Live => "Listening — click to pause".into(),
+        _ => match ui.prefs.mic_mode.as_str() {
+            "push" => format!("Hold {key} to talk"),
+            "toggle" => format!("Press {key} to start listening"),
+            _ => "Paused — click to listen".into(),
+        },
+    }
+}
+
+/// The mic: a slashed mic when paused, the accent while listening, and filled with the accent,
+/// glowing with your voice, while it hears you. Push-to-talk listens while it's held.
+fn mic_button(ui: &Ui, t: &Theme, key: &str, d: f32) -> El {
+    let look = ui.mic_look();
+    let (ic, fg, bg): (&'static Icon, Color, Color) = match look {
+        MicLook::Off => (&icons::MIC_OFF, t.text, Color::TRANSPARENT),
+        MicLook::Idle => (&icons::MIC, t.text, Color::TRANSPARENT),
+        MicLook::Live => (&icons::MIC_FILL, t.accent, t.accent.alpha(0.14)),
+        MicLook::Speaking => (&icons::MIC_FILL, t.on_accent, t.accent),
+        MicLook::Error => (&icons::MIC_OFF, t.red, Color::TRANSPARENT),
+    };
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label("Microphone")
+        .help(mic_help(ui))
+        .size(d, d)
+        .radius(d / 2.0)
+        .center()
+        .fill(bg)
+        .motion(Spring::new(0.25, 0.1))
+        .hover(if look == MicLook::Speaking { t.accent } else { t.hover })
+        .child(glyph(ic, 16.0, fg));
+    if look == MicLook::Speaking {
+        // A halo that grows with the voice level.
+        let l = (ui.level * 30.0).min(1.0);
+        b = b.shadow(0.0, 4.0 + 10.0 * l, t.accent.alpha(0.35 + 0.35 * l));
+    }
+    if ui.prefs.mic_mode == "push" {
+        b.on_drag(|ui: &mut Ui, d: &mut rune::Drag, _: &mut Tx| match d.phase {
+            rune::Phase::Down => ui.push(true),
+            rune::Phase::Up => ui.push(false),
+            _ => {}
+        })
+    } else {
+        b.on_press(|ui: &mut Ui| ui.toggle_listening())
+    }
+}
+
+fn assist_button(ui: &Ui, t: &Theme) -> El {
+    let on = ui.prefs.panel;
+    el().key("assist")
+        .role("button")
+        .label("Assistant")
+        .help("Assistant (⇧⌘A)")
+        .checked(on)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if on { t.accent.alpha(0.16) } else { Color::TRANSPARENT })
+        .hover(t.hover)
+        .press(t.press)
+        .on_press_tx(|ui: &mut Ui, tx| ui.toggle_panel(tx))
+        .child(glyph(&icons::SPARKLES, 17.0, if on { t.accent } else { t.text }))
+}
+
+/// The address field: the site's domain centered with its lock while idle, the full URL to edit
+/// when focused, and the voice HUD in its place while you talk (status line mode).
+fn address(ui: &Ui, t: &Theme) -> El {
+    let tab = ui.active_tab().cloned().unwrap_or_default();
+    let start = is_start(&tab.url);
+    let mut field = row()
+        .key("addr")
+        .h(36.0)
+        .w(680.0)
+        .shrink()
+        .min_w(200.0)
+        .radius(18.0)
+        .center_y()
+        .fill(t.field)
+        .border(0.5, t.glass_edge)
+        .shadow(1.0, 2.0, t.shadow.alpha(0.06))
+        .shadow(4.0, 14.0, t.shadow.alpha(0.05))
+        .no_window_drag()
+        .on_screen_layout(|ui: &mut Ui, r| {
+            if ui.addr_screen != r {
+                ui.addr_screen = r;
+                if ui.addr_focus {
+                    ui.show_suggestions();
+                }
+            }
+        });
+    if !ui.prefs.panel && !ui.addr_focus && ui.hud != Hud::Hidden {
+        return field.child(hud(ui, t));
+    }
+    if ui.addr_focus {
+        field = field
+            .border(1.0, t.accent)
+            .focus_within_ring(3.5, 0.0, t.accent.alpha(0.45))
+            .child(el().w(34.0).h_full().center().child(glyph(&icons::SEARCH, 14.0, t.text2)))
+            .child(
+                text_input(&ui.addr, font(13.5, 400.0))
+                    .key("url")
+                    .label("Address")
+                    .single_line()
+                    .grow(1.0)
+                    .pr(14.0)
+                    .color(t.text)
+                    .placeholder("Search, enter a website, or ask", t.text2)
+                    .on_edit(|ui: &mut Ui| &mut ui.addr)
+                    .on_input_change(|ui: &mut Ui, _| ui.address_changed())
+                    .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| ui.address_key(ev, tx))
+                    .on_focus_change(|ui: &mut Ui, focused, _| {
+                        if focused {
+                            web::focus_chrome();
+                        } else if ui.addr_focus {
+                            ui.end_address();
+                        }
+                    }),
+            );
+    } else {
+        let lead: &'static Icon = if start {
+            &icons::SEARCH
+        } else if tab.url.starts_with("https:") {
+            &icons::LOCK
+        } else {
+            &icons::GLOBE
+        };
+        let shown = if start { "Search, enter a website, or ask".to_owned() } else { host_of(&tab.url) };
+        field = field.child(
+            row()
+                .key("addr-idle")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .center()
+                .gap(6.0)
+                .px(70.0)
+                .role("button")
+                .label("Address")
+                .on_press_tx(|ui: &mut Ui, tx| ui.focus_address(tx))
+                .child(glyph(lead, if start { 14.0 } else { 12.0 }, t.text2))
+                .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
+        );
+        let mut trail = row().key("trail").pin(None, Some(3.0), Some(3.0), None);
+        if ui.can_fill(&tab) {
+            trail = trail.child(
+                el().key("keybtn")
+                    .role("button")
+                    .label("Fill saved password")
+                    .help("Fill saved password")
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(|ui: &mut Ui| ui.fill_from_key_button())
+                    .child(glyph(&icons::KEY, 15.0, t.accent)),
+            );
+        }
+        if !start {
+            trail = trail.child(
+                el().key("reload")
+                    .role("button")
+                    .label("Reload")
+                    .help("Reload (⌘R)")
+                    .size(30.0, 30.0)
+                    .radius(15.0)
+                    .center()
+                    .hover(t.hover)
+                    .on_press(|ui: &mut Ui| ui.reload())
+                    .child(glyph(&icons::RELOAD, 15.0, t.text2)),
+            );
+        }
+        field = field.child(trail);
+    }
+    if tab.loading && !start {
+        // Load progress: an accent segment sweeping along the field's bottom edge.
+        field = field.child(
+            el().key("progress-track")
+                .absolute(14.0, 33.5)
+                .h(2.0)
+                .w_full()
+                .clip_rounded(1.0)
+                .child(el().key("progress").h(2.0).w(90.0).radius(1.0).fill(t.accent).looping(LoopSpec::slide(1.6, [-1.0, 0.0], [6.0, 0.0]))),
+        );
+    }
+    field
+}
+
+/// The voice HUD, docked in the address field: listening with a live level, what it heard while it
+/// works, then the answer on one line (click for the whole conversation).
+fn hud(ui: &Ui, t: &Theme) -> El {
+    let close = el()
+        .key("hud-x")
+        .role("button")
+        .label("Stop (Esc)")
+        .help("Stop (Esc)")
+        .size(24.0, 24.0)
+        .radius(12.0)
+        .center()
+        .hover(t.hover)
+        .on_press(|ui: &mut Ui| ui.cancel())
+        .child(glyph(&icons::CLOSE, 13.0, t.text2));
+    let mut cap = row().key("hud").grow(1.0).min_w(0.0).h_full().center_y().gap(9.0).pl(14.0).pr(8.0);
+    match &ui.hud {
+        Hud::Listening => {
+            let l = (ui.level * 30.0).min(1.0);
+            let shape = [0.4, 0.75, 1.0, 0.7, 0.45];
+            let mut wave = row().key("wave").center_y().gap(2.5).h(18.0);
+            for (i, s) in shape.iter().enumerate() {
+                let h = 3.0 + (14.0 * l * s).round();
+                wave = wave.child(el().key(format!("bar{i}")).w(3.0).h(h).radius(1.5).fill(t.accent).motion(Spring::new(0.12, 0.0)));
+            }
+            cap = cap.child(spacer()).child(wave).child(text("Listening…").font(font(13.0, 500.0)).color(t.text)).child(spacer()).child(close);
+        }
+        Hud::Working(line) => {
+            cap = cap
+                .child(spacer())
+                .child(el().key("spin").size(14.0, 14.0).child(glyph(&icons::RELOAD, 14.0, t.accent).looping(LoopSpec::rotation(0.9))))
+                .child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate())
+                .child(spacer())
+                .child(close);
+        }
+        Hud::Answer { kind, text: line, .. } => {
+            let (ic, c): (&'static Icon, Color) = match kind {
+                Kind::Error => (&icons::WARN, t.red),
+                Kind::Ask => (&icons::ASK, t.orange),
+                Kind::Said => (&icons::SPARKLES, t.accent),
+                _ => (&icons::CHECK, t.green),
+            };
+            cap = cap
+                .role("button")
+                .label("Show the conversation")
+                .help(line.clone())
+                .on_press_tx(|ui: &mut Ui, tx| {
+                    if !ui.prefs.panel {
+                        ui.set_pref("panel", json!(true), tx);
+                    }
+                    ui.hide_hud();
+                })
+                .child(spacer())
+                .child(glyph(ic, 16.0, c))
+                .child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate())
+                // The expand cue: the rest of the answer is in the assistant panel.
+                .child(glyph(&icons::EXPAND, 13.0, t.text2))
+                .child(spacer())
+                .child(close);
+        }
+        Hud::Hidden => {}
+    }
+    if let Hud::Answer { kind: Kind::Ask, .. } = ui.hud {
+        return row().key("hud-ring").grow(1.0).min_w(0.0).h_full().radius(18.0).border(1.5, t.yellow).child(cap);
+    }
+    cap
+}
+
+// ── Tabs on top ──────────────────────────────────────────────────────────────
+
+fn tab_strip(ui: &Ui, t: &Theme) -> El {
+    let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).center_y().window_drag();
+    for (i, tab) in ui.tabs.iter().enumerate() {
+        let active = i == ui.active;
+        if i > 0 && !active && i != ui.active + 1 {
+            strip = strip.child(el().key(format!("tsep{}", tab.id)).w(1.0).h(14.0).fill(t.sep));
+        }
+        let id = tab.id;
+        let title = tab_title(tab);
+        let mut cell = row()
+            .key(format!("tab{id}"))
+            .role("tab")
+            .label(title.clone())
+            .checked(active)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(28.0)
+            .radius(7.0)
+            .center()
+            .gap(6.0)
+            .px(26.0)
+            .hover_group()
+            .no_window_drag()
+            .on_press(move |ui: &mut Ui| select_id(ui, id))
+            .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
+        cell = if active { cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12)) } else { cell.hover(t.hover) };
+        let close = el()
+            .key("x")
+            .role("button")
+            .label("Close tab")
+            .help("Close tab")
+            .absolute(5.0, 6.0)
+            .size(16.0, 16.0)
+            .radius(4.0)
+            .center()
+            .group_opacity(0.0, 1.0)
+            .hover(t.press)
+            .on_press(move |ui: &mut Ui| close_id(ui, id))
+            .child(glyph(&icons::CLOSE, 10.0, t.text2));
+        let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
+        if tab.loading {
+            fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+        }
+        let fg = if active { t.text } else { t.text.alpha(t.text.a * 0.74) };
+        cell = cell.child(close).child(fav).child(text(title).font(font(size::SMALL, if active { 500.0 } else { 400.0 })).color(fg).truncate());
+        strip = strip.child(cell);
+    }
+    strip
+}
+
+fn select_id(ui: &mut Ui, id: u64) {
+    if let Some(i) = ui.tabs.iter().position(|t| t.id == id) {
+        ui.select(i);
+    }
+}
+
+fn close_id(ui: &mut Ui, id: u64) {
+    if let Some(i) = ui.tabs.iter().position(|t| t.id == id) {
+        ui.close(i);
+    }
+}
+
+// ── Sidebar ──────────────────────────────────────────────────────────────────
+
+fn sheet(t: &Theme, key: &str) -> El {
+    col()
+        .key(key)
+        .h_full()
+        .w_full()
+        .radius(16.0)
+        .fill(t.panel)
+        .border_gradient(0.5, t.glass_hi.alpha(t.glass_hi.a * 0.6), t.glass_edge)
+        .shadow(1.0, 2.0, t.shadow.alpha(0.06))
+        .shadow(6.0, 18.0, t.shadow.alpha(0.08))
+        .clip_rounded(16.0)
+}
+
+fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
+    let side = ui.prefs.layout == "side";
+    let mut s = sheet(t, "sheet");
+    if !rail {
+        let help = if side { "Collapse sidebar" } else { "Hide sidebar" };
+        s = s.child(row().key("sb-head").h(36.0).w_full().pl(78.0).pr(8.0).center_y().window_drag().child(spacer()).child(tool_button(
+            t,
+            "sb-toggle",
+            &icons::SIDEBAR,
+            help,
+            |ui, tx| {
+                let v = !ui.prefs.sidebar;
+                ui.set_pref("sidebar", json!(v), tx);
+            },
+        )));
+    }
+    let mut list = col().key("sb-list").w_full().px(if rail { 8.0 } else { 8.0 }).py(if rail { 8.0 } else { 4.0 }).gap(if rail { 4.0 } else { 1.0 });
+    if !rail {
+        list = list.child(section_title(t, "Tabs"));
+    }
+    for (i, tab) in ui.tabs.iter().enumerate() {
+        list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+    }
+    if !rail {
+        list = list.child(
+            sb_row(t, "newrow", rail)
+                .label("New Tab")
+                .on_press_tx(|ui: &mut Ui, tx| ui.open_tab(None, true, tx))
+                .child(el().w(16.0).center().child(glyph(&icons::PLUS, 15.0, t.text2)))
+                .child(text("New Tab").font(font(size::BODY, 400.0)).color(t.text2)),
+        );
+    }
+    if !ui.favorites.is_empty() {
+        list = list.child(if rail { el().key("fav-sep").w(44.0).h(0.5).my(6.0).fill(t.sep) } else { section_title(t, "Favorites") });
+        for (i, f) in ui.favorites.iter().take(MAX_FAVORITES).enumerate() {
+            let url = f.url.clone();
+            let title = if f.title.is_empty() { host_of(&f.url) } else { f.title.clone() };
+            let mut r = sb_row(t, &format!("fav{i}"), rail)
+                .label(title.clone())
+                .help(if rail { title.clone() } else { f.url.clone() })
+                .on_press(move |ui: &mut Ui| ui.load(&url))
+                .child(site_icon(ui, t, &f.url, &favicon_url(&f.url), &f.title, if rail { 20.0 } else { 16.0 }));
+            if !rail {
+                r = r.child(text(title).font(font(size::BODY, 400.0)).color(t.text).truncate());
+            }
+            list = list.child(r);
+        }
+    }
+    s = s.child(col().key("sb-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(list));
+    if rail {
+        s = s.child(col().key("sb-foot").w_full().py(6.0).center().child(tool_button(t, "rail-new", &icons::PLUS, "New Tab (⌘T)", |ui, tx| ui.open_tab(None, true, tx))));
+    }
+    let (w, pt) = if rail { (RAIL_W, 0.0) } else { (SIDE_W + GAP, GAP) };
+    col().key("sidebar").w(w).h_full().pt(pt).pb(GAP).pl(GAP).child(s)
+}
+
+fn section_title(t: &Theme, s: &str) -> El {
+    el().key(format!("title-{s}")).pt(12.0).pb(5.0).px(10.0).child(text(s).font(font(11.0, 600.0)).color(t.text2))
+}
+
+fn sb_row(t: &Theme, key: &str, rail: bool) -> El {
+    let r = row().key(key).role("button").radius(if rail { 11.0 } else { 8.0 }).center_y().hover(t.hover).press(t.press);
+    if rail { r.size(44.0, 40.0).center() } else { r.h(32.0).w_full().gap(9.0).pl(10.0).pr(8.0) }
+}
+
+fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
+    let id = tab.id;
+    let title = tab_title(tab);
+    let mut r = sb_row(t, &format!("vtab{id}"), rail)
+        .role("tab")
+        .label(title.clone())
+        .checked(active)
+        .hover_group()
+        .on_press(move |ui: &mut Ui| select_id(ui, id))
+        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
+    if rail {
+        r = r.help(title.clone());
+    }
+    if active {
+        r = r.fill(t.accent.alpha(0.24));
+    }
+    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if rail { 20.0 } else { 16.0 });
+    if tab.loading {
+        fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+    }
+    r = r.child(fav);
+    if !rail {
+        r = r.child(text(title).font(font(size::BODY, if active { 500.0 } else { 400.0 })).color(t.text).truncate().grow(1.0)).child(
+            el().key("x")
+                .role("button")
+                .label("Close tab")
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .group_opacity(0.0, 1.0)
+                .hover(t.press)
+                .on_press(move |ui: &mut Ui| close_id(ui, id))
+                .child(glyph(&icons::CLOSE, 11.0, t.text2)),
+        );
+    }
+    r
+}
+
+// ── Assistant panel ──────────────────────────────────────────────────────────
+
+pub fn orb(t: &Theme, d: f32) -> El {
+    el().size(d, d)
+        .radius(d * 0.32)
+        .center()
+        .linear_gradient(135.0, [(0.0, t.accent.mix(Color::WHITE, 0.2)), (0.55, t.accent), (1.0, t.accent.mix(Color::BLACK, 0.3))])
+        .child(glyph(&icons::SPARKLES, d * 0.54, Color::WHITE))
+}
+
+fn assistant(ui: &Ui, t: &Theme) -> El {
+    let tab = ui.active_tab().cloned().unwrap_or_default();
+    let looking = if is_start(&tab.url) { "On the Start Page".to_owned() } else { format!("Looking at {}", host_of(&tab.url)) };
+    let head = row()
+        .key("p-head")
+        .h(44.0)
+        .w_full()
+        .gap(10.0)
+        .pl(14.0)
+        .pr(10.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.sep)
+        .window_drag()
+        .child(orb(t, 28.0))
+        .child(col().grow(1.0).min_w(0.0).child(text("Assistant").font(font(13.0, 600.0)).color(t.text)).child(label(looking, size::CAPTION, t.text2).truncate()))
+        .child(tool_button(t, "clear", &icons::COMPOSE, "New conversation", |ui, _| ui.log.clear()))
+        .child(tool_button(t, "pclose", &icons::CLOSE, "Close", |ui, tx| ui.toggle_panel(tx)));
+
+    let mut log = col().key("log").w_full().gap(14.0).px(14.0).pt(14.0).pb(6.0);
+    if ui.log.is_empty() {
+        log = log.child(empty_state(t));
+    }
+    for e in &ui.log {
+        log = log.child(entry(t, e));
+    }
+    if ui.busy {
+        log = log.child(text("Thinking…").key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
+    }
+    let scroller = col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log);
+
+    let can_send = !ui.composer.text.trim().is_empty();
+    let composer = row()
+        .key("composer")
+        .w_full()
+        .radius(18.0)
+        .fill(t.field)
+        .border(0.5, t.glass_edge)
+        .shadow(1.0, 2.0, t.shadow.alpha(0.06))
+        .focus_within_ring(3.0, 0.0, t.accent.alpha(0.5))
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
+                .key("ask")
+                .label("Ask the assistant")
+                .grow(1.0)
+                .py(4.0)
+                .max_h(120.0)
+                .color(t.text)
+                .placeholder("Ask, or tell it what to do", t.text2)
+                .on_edit(|ui: &mut Ui| &mut ui.composer)
+                // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
+                .on_focus_change(|ui: &mut Ui, focused, _| {
+                    ui.composer_focus = focused;
+                    if focused {
+                        web::focus_chrome();
+                    }
+                })
+                .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
+                    if ev.key == Key::Enter && !ev.mods.shift {
+                        ui.submit(tx);
+                        return true;
+                    }
+                    false
+                }),
+        )
+        .child(mic_button(ui, t, "pmic", 28.0))
+        .child(
+            el().key("send")
+                .role("button")
+                .label("Send")
+                .help("Send (Return)")
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .center()
+                .fill(if can_send { t.accent } else { t.press })
+                .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
+                .child(glyph(&icons::UP, 15.0, if can_send { t.on_accent } else { t.text3 })),
+        );
+    let key = crate::hotkey_label(&ui.prefs.hotkey);
+    let hint = match ui.prefs.mic_mode.as_str() {
+        "push" => format!("Hold {key} to talk"),
+        "toggle" => format!("{key} to talk"),
+        _ => "Or just talk".to_owned(),
+    };
+    let s = sheet(t, "p-sheet")
+        .child(head)
+        .child(scroller)
+        .child(col().key("p-foot").w_full().px(10.0).pt(6.0).pb(8.0).gap(6.0).child(composer).child(label(hint, size::CAPTION, t.text2).align(Align::Center).w_full()));
+    col().key("panel").w(PANEL_W + GAP).h_full().padding(GAP).child(s)
+}
+
+fn empty_state(t: &Theme) -> El {
+    let chip = |s: &'static str| {
+        el().key(format!("chip-{s}"))
+            .role("button")
+            .label(s)
+            .h(28.0)
+            .px(11.0)
+            .radius(14.0)
+            .center()
+            .fill(t.glass)
+            .border(0.5, t.glass_edge)
+            .hover(t.hover)
+            .on_press(move |ui: &mut Ui| crate::request(&ui.shared, s, false))
+            .child(label(s, size::SMALL, t.text))
+    };
+    col()
+        .key("empty")
+        .w_full()
+        .pt(80.0)
+        .gap(10.0)
+        .items_center()
+        .child(orb(t, 44.0))
+        .child(text("What should we do?").font(font(size::TITLE, 600.0)).color(t.text))
+        .child(label("Talk, or type here. I can browse, click, fill forms and answer questions about the page.", size::SMALL, t.text2).align(Align::Center).max_w(250.0).wrap())
+        .child(col().key("chips").gap(6.0).items_center().child(row().gap(6.0).child(chip("Summarize this page")).child(chip("Scroll down"))).child(chip("Open Hacker News")))
+}
+
+fn entry(t: &Theme, e: &Entry) -> El {
+    let key = format!("m{}", e.id);
+    match e.role {
+        Role::User => {
+            let mut bubble = row().key(key).self_end().max_w(240.0).px(12.0).py(7.0).corners([16.0, 16.0, 5.0, 16.0]).fill(t.bubble).border(0.5, t.glass_edge).gap(5.0);
+            if e.voice {
+                bubble = bubble.child(glyph(&icons::MIC, 12.0, t.text2));
+            }
+            bubble.child(label(e.text.clone(), size::BODY, t.text).wrap().shrink())
+        }
+        Role::Said => label(e.text.clone(), size::BODY, t.text).key(key).wrap().w_full().px(2.0),
+        Role::Error => row().key(key).gap(7.0).px(2.0).child(glyph(&icons::WARN, 13.0, t.red)).child(label(e.text.clone(), size::SMALL, t.red).wrap().shrink()),
+        Role::Ask => col()
+            .key(key)
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(12.0)
+            .fill(t.yellow.alpha(0.16))
+            .border(0.5, t.yellow.alpha(0.5))
+            .gap(2.0)
+            .child(label(e.text.clone(), size::BODY, t.text).wrap())
+            .child(label("Waiting for your answer — say it or type it.", size::CAPTION, t.text2)),
+        Role::Step | Role::Done | Role::Note => {
+            let mut pill = row().key(key).self_start().gap(7.0).px(9.0).py(5.0).radius(8.0).fill(t.hover);
+            match e.role {
+                Role::Step => pill = pill.child(glyph(&icons::ARROW, 13.0, t.text2)),
+                Role::Done => pill = pill.child(glyph(&icons::CHECK, 13.0, t.green)),
+                _ => {}
+            }
+            pill.child(label(e.text.clone(), size::SMALL, t.text2).wrap().shrink())
+        }
+    }
+}
+
+// ── Address suggestions (an overlay panel over the page) ─────────────────────
+
+/// The suggestions panel's own state: it is a separate surface above the page, so it gets the
+/// rows from the main window and sends clicks back through `app`.
+pub struct Suggest {
+    app: AppHandle<Ui>,
+    pub query: String,
+    pub rows: Vec<Suggestion>,
+    pub sel: usize,
+    pub dark: Option<bool>,
+    pub accent: String,
+}
+
+impl Suggest {
+    pub fn new(app: AppHandle<Ui>) -> Self {
+        Suggest { app, query: String::new(), rows: Vec::new(), sel: 0, dark: None, accent: String::new() }
+    }
+}
+
+pub fn suggest_overlay() -> ConfiguredOverlay<Suggest> {
+    let spec = OverlaySpec { name: "Suggestions", size: (600.0, 300.0), edge: ScreenEdge::Top, margin: 0.0, align: Align::Center, inset: 0.0, interactive: true, view: suggest_view };
+    spec.options(OverlayOptions { input: rune::OverlayInput::Regions, ..Default::default() })
+}
+
+fn suggest_view(s: &Suggest, cx: &mut Cx<Suggest>) -> El {
+    let t = Theme::new(s.dark.unwrap_or(cx.system_dark()), &s.accent, cx.accent());
+    let looks_like_url = (s.query.contains('.') && !s.query.contains(' ')) || s.query.contains("://");
+    let row_el = |i: usize, ic: &'static Icon, title: String, sub: String, target: String| {
+        let sel = i == s.sel;
+        let (fg, sub_c) = if sel { (t.on_accent, t.on_accent.alpha(0.75)) } else { (t.text, t.text2) };
+        row()
+            .key(format!("sg{i}"))
+            .role("option")
+            .label(title.clone())
+            .h(36.0)
+            .w_full()
+            .radius(9.0)
+            .center_y()
+            .gap(10.0)
+            .px(10.0)
+            .fill(if sel { t.accent } else { Color::TRANSPARENT })
+            .hover(if sel { t.accent } else { t.hover })
+            .hit()
+            .on_press(move |s: &mut Suggest| {
+                let target = target.clone();
+                s.app.update(move |ui, tx| ui.go(target, tx));
+            })
+            .child(el().w(18.0).center().child(glyph(ic, 15.0, sub_c)))
+            .child(text(title).font(font(13.0, 400.0)).color(fg).truncate().max_w(300.0))
+            .child(text(sub).font(font(12.0, 400.0)).color(sub_c).truncate().grow(1.0))
+    };
+    let mut list = col()
+        .key("suggest")
+        .w_full()
+        .padding(6.0)
+        .radius(14.0)
+        .fill(t.popover)
+        .border(0.5, t.glass_edge)
+        .shadow(12.0, 40.0, t.shadow.alpha(if t.dark { 0.55 } else { 0.18 }))
+        .hit()
+        .child(row_el(
+            0,
+            if looks_like_url { &icons::GLOBE } else { &icons::SEARCH },
+            s.query.clone(),
+            if looks_like_url { "— Go to site".into() } else { "— Search Google".into() },
+            s.query.clone(),
+        ));
+    if !s.rows.is_empty() {
+        list = list.child(el().key("sg-sep").h(0.5).mx(8.0).my(4.0).fill(t.sep));
+    }
+    for (i, r) in s.rows.iter().enumerate() {
+        let title = if r.title.is_empty() { host_of(&r.url) } else { r.title.clone() };
+        let bare = r.url.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").to_owned();
+        list = list.child(row_el(i + 1, if r.favorite { &icons::STAR } else { &icons::CLOCK }, title, bare, r.url.clone()));
+    }
+    col().key("suggest-root").w_full().h_full().px(12.0).pt(6.0).child(list)
+}
+
+// ── Headless scenes (design review: `voice-browser --rune --snap out.png --scene NAME`) ──
+
+pub const SCENES: &[(&str, fn(&mut Ui))] = &[
+    ("tabs", demo_tabs),
+    ("side-panel", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        ui.prefs.panel = true;
+        demo_log(ui);
+    }),
+    ("rail", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
+        ui.prefs.panel = false;
+    }),
+    ("rail-panel", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
+        ui.prefs.panel = true;
+        demo_log(ui);
+    }),
+    ("hud-listening", |ui| {
+        demo_tabs(ui);
+        ui.hud = Hud::Listening;
+        ui.vad_speaking = true;
+        ui.level = 0.03;
+    }),
+    ("hud-answer", |ui| {
+        demo_tabs(ui);
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "This is the Wikipedia article about Lisbon, the capital and largest city of Portugal.".into(), until: None };
+    }),
+    ("panel-empty", |ui| ui.prefs.panel = true),
+];
+
+fn demo_tabs(ui: &mut Ui) {
+    ui.tabs = vec![
+        Tab { id: 1, url: "https://en.wikipedia.org/wiki/Lisbon".into(), title: "Lisbon - Wikipedia".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 2, url: "https://news.ycombinator.com/".into(), title: "Hacker News".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 3, url: "https://github.com/".into(), title: "GitHub".into(), zoom: 1.0, ..Tab::default() },
+    ];
+    ui.active = 0;
+}
+
+fn demo_log(ui: &mut Ui) {
+    ui.add_log(Role::User, "what is this page about?".into(), true);
+    ui.add_log(Role::Said, "This is the Wikipedia article about Lisbon, the capital and largest city of Portugal, with about 658,000 people in the city and over 3.3 million in the metro area.".into(), false);
+    ui.add_log(Role::User, "open the History section".into(), true);
+    ui.add_log(Role::Done, "Opened en.wikipedia.org, “History” section".into(), false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt(ui: Ui) -> rune::Runtime<Ui> {
+        let mut rt = rune::Runtime::new(ui, view, (1320.0, 860.0), rune::Env::new(true, 1.0));
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn tabs_on_top_show_one_cell_per_tab_and_hide_with_one_tab() {
+        assert!(rt(Ui::headless()).find("tabstrip").is_none());
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        let r = rt(ui);
+        for id in 1..=3 {
+            assert!(r.find(&format!("tab{id}")).is_some());
+        }
+    }
+
+    #[test]
+    fn side_layout_folds_into_a_rail_and_expands() {
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.prefs.layout = "side".into();
+        let r = rt(ui);
+        assert!(r.find("vtab1").is_some() && r.find("sb-head").is_none(), "the rail has icons and no header");
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        let r = rt(ui);
+        assert!(r.find("sb-head").is_some() && r.find("newrow").is_some());
+    }
+
+    #[test]
+    fn the_hud_takes_the_address_fields_place_and_hides_in_panel_mode() {
+        let mut ui = Ui::headless();
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None };
+        assert!(rt(ui).find("hud").is_some());
+        let mut ui = Ui::headless();
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None };
+        ui.prefs.panel = true;
+        let r = rt(ui);
+        assert!(r.find("hud").is_none() && r.find("p-sheet").is_some());
+    }
+
+    #[test]
+    fn a_long_answer_stays_inside_the_address_field() {
+        let mut ui = Ui::headless();
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "It's the Wikipedia article on Alberto Santos-Dumont, the Brazilian aeronaut and inventor. It covers his life, his airships and the 14-bis.".repeat(2), until: None };
+        let mut r = rt(ui);
+        r.frame(0.5);
+        let els = r.elements();
+        let field = els.iter().find(|e| e.key.as_deref() == Some("addr")).unwrap().rect;
+        let inside: Vec<_> = els.iter().filter(|e| e.path.contains("hud")).collect();
+        assert!(!inside.is_empty());
+        for e in inside {
+            assert!(e.rect[0] + e.rect[2] <= field[0] + field[2] + 0.5, "{} {:?} overflows the field {field:?}", e.path, e.rect);
+        }
+    }
+
+    #[test]
+    fn statuses_stay_as_long_as_they_should() {
+        let mut r = rt(Ui::headless());
+        r.update(|ui, tx| ui.set_status("Opening example.com".into(), Kind::Busy, tx));
+        r.frame(0.1);
+        assert!(matches!(r.state.hud, Hud::Working(_)));
+        r.update(|ui, tx| ui.set_status("Done.".into(), Kind::Done, tx));
+        r.frame(0.2);
+        assert!(matches!(r.state.hud, Hud::Answer { .. }));
+        r.frame(4.0);
+        assert_eq!(r.state.hud, Hud::Hidden, "a result hides after 3.5 s");
+        r.update(|ui, tx| ui.set_status("Which one?".into(), Kind::Ask, tx));
+        r.frame(60.0);
+        assert!(matches!(r.state.hud, Hud::Answer { kind: Kind::Ask, .. }), "a question waits for the answer");
+    }
+
+    #[test]
+    fn the_mic_shows_its_mode() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "push".into();
+        ui.shared.listening.store(false, Ordering::Relaxed);
+        assert_eq!(ui.mic_look(), MicLook::Idle);
+        ui.holding = true;
+        assert_eq!(ui.mic_look(), MicLook::Speaking);
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "always".into();
+        ui.shared.listening.store(false, Ordering::Relaxed);
+        assert_eq!(ui.mic_look(), MicLook::Off);
+        ui.shared.listening.store(true, Ordering::Relaxed);
+        assert_eq!(ui.mic_look(), MicLook::Live);
+        ui.mic_error = Some("no mic".into());
+        assert_eq!(ui.mic_look(), MicLook::Error);
+    }
+
+    #[test]
+    fn the_conversation_draws_every_kind_of_line() {
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        assert!(rt(Ui { prefs: ui.prefs.clone(), ..Ui::headless() }).find("empty").is_some());
+        demo_log(&mut ui);
+        ui.add_log(Role::Ask, "Which Fantastic Four?".into(), false);
+        ui.add_log(Role::Error, "No such button".into(), false);
+        ui.add_log(Role::Step, "Clicked “Sign in”".into(), false);
+        ui.busy = true;
+        let r = rt(ui);
+        assert!(r.find("empty").is_none());
+        for k in ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "thinking", "pmic"] {
+            assert!(r.find(k).is_some(), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_hud_stops_the_assistant_from_its_close_button_and_escape() {
+        let answer = || Hud::Answer { kind: Kind::Ask, text: "Which one?".into(), until: None };
+        let mut ui = Ui::headless();
+        ui.hud = answer();
+        let mut r = rt(ui);
+        r.click("hud-x");
+        r.frame(0.1);
+        assert_eq!(r.state.hud, Hud::Hidden);
+        assert!(r.state.shared.cancel.load(Ordering::Relaxed));
+        assert_eq!(r.state.log.last().map(|e| (e.role, e.text.as_str())), Some((Role::Note, "Stopped.")));
+
+        let mut ui = Ui::headless();
+        ui.hud = answer();
+        let mut r = rt(ui);
+        r.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        r.frame(0.1);
+        assert_eq!(r.state.hud, Hud::Hidden);
+        assert!(r.state.shared.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn push_to_talk_listens_while_the_mic_button_is_held() {
+        let mut ui = Ui::headless();
+        ui.prefs.mic_mode = "push".into();
+        ui.set_mode();
+        ui.heard = "open YouTube".into();
+        let mut r = rt(ui);
+        let (x, y) = r.find("mic").unwrap();
+        r.pointer_down(x, y);
+        r.frame(0.1);
+        assert!(r.state.holding && r.state.shared.mic.holding.load(Ordering::Relaxed));
+        assert!(r.state.heard.is_empty(), "the last request's words don't stand in for this one");
+        assert_eq!(r.state.mic_look(), MicLook::Speaking);
+        assert_eq!(r.state.hud, Hud::Listening);
+        r.pointer_up(x, y);
+        r.frame(0.2);
+        // The release keeps recording 250 ms, then flushes the utterance.
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(!r.state.shared.mic.holding.load(Ordering::Relaxed) && r.state.shared.mic.flush.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn letter_tiles_get_a_stable_color() {
+        assert_eq!(letter_color("github.com"), letter_color("github.com"));
+        assert_ne!(letter_color("github.com"), letter_color("news.ycombinator.com"));
+    }
+}
+
