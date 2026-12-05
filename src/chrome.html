@@ -109,6 +109,7 @@
   @keyframes load { from { width: 4%; } to { width: 88%; } }
   #progress i.done { width: 100% !important; opacity: 0 !important; animation: none !important; transition: width .2s ease, opacity .35s .2s; }
   #star.on { color: var(--yellow); opacity: 1; }
+  #keybtn { color: var(--accent); opacity: 1 !important; }
 
   /* Mic pill */
   #mic { height: 34px; border-radius: 17px; padding: 0 13px 0 11px; display: flex; align-items: center; gap: 8px; background: var(--glass);
@@ -288,7 +289,7 @@
     <div id="addr">
       <span class="lead" id="lead"></span>
       <input id="url" spellcheck="false" autocomplete="off" placeholder="Search or enter website name">
-      <span class="trail"><button class="btn" id="star" title="Add to Favorites" data-act="favorite"></button><button class="btn" id="reload" title="Reload" data-act="reload"></button></span>
+      <span class="trail"><button class="btn" id="keybtn" title="Fill saved password" data-act="fillLogin"></button><button class="btn" id="star" title="Add to Favorites" data-act="favorite"></button><button class="btn" id="reload" title="Reload" data-act="reload"></button></span>
       <div id="progress"><i></i></div>
     </div>
     <span class="spacer drag"></span>
@@ -381,6 +382,7 @@ $('#pmic').innerHTML = icon('mic');
 $('#send').innerHTML = icon('up');
 $('#lead').innerHTML = icon('search');
 $('#pclose').innerHTML = icon('close');
+$('#keybtn').innerHTML = icon('key');
 
 const S = { tabs: [], active: 0, prefs: {}, mic: 'off', favorites: [], level: 0 };
 const activeTab = () => S.tabs[S.active] || {};
@@ -430,6 +432,7 @@ function showUrl() {
   $('#lead').innerHTML = isStart(t.url) ? icon('search') : t.url && t.url.startsWith('https:') ? icon('lock') : icon('globe');
   $('#star').classList.toggle('on', !!t.favorite);
   $('#star').style.display = isStart(t.url) ? 'none' : '';
+  $('#keybtn').style.display = t.login ? '' : 'none';
 }
 url.addEventListener('focus', () => {
   const t = activeTab();

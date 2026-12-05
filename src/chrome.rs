@@ -7,7 +7,6 @@
 //! logged or written to disk unencrypted.
 
 // Nothing calls this yet: the import UI lands in a follow-up PR (#6). Remove then.
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -284,9 +283,26 @@ pub fn passwords(p: &Profile, key: &[u8; 16]) -> Result<Vec<Login>, String> {
     passwords_counted(p, key).map(|(logins, _)| logins)
 }
 
-/// Like [`passwords`], plus how many saved logins were found (decrypted or not).
+/// Like [`passwords`], plus how many saved logins were found (decrypted or not). Chrome keeps
+/// passwords saved to the Google account in `Login Data For Account` and local ones in `Login Data`;
+/// a missing file is no passwords.
 pub fn passwords_counted(p: &Profile, key: &[u8; 16]) -> Result<(Vec<Login>, usize), String> {
-    passwords_at(&profile_dir(p)?.join("Login Data"), key)
+    let dir = profile_dir(p)?;
+    let mut all = (Vec::new(), 0);
+    for name in ["Login Data For Account", "Login Data"] {
+        let db = dir.join(name);
+        if !db.exists() {
+            continue;
+        }
+        let (logins, total) = passwords_at(&db, key)?;
+        for l in logins {
+            if !all.0.iter().any(|o: &Login| o.origin == l.origin && o.username == l.username) {
+                all.0.push(l);
+            }
+        }
+        all.1 += total;
+    }
+    Ok(all)
 }
 
 fn passwords_at(db: &Path, key: &[u8; 16]) -> Result<(Vec<Login>, usize), String> {

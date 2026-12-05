@@ -55,6 +55,8 @@ enum UserEvent {
     Title { tab: u64, title: String },
     PageInfo { tab: u64, icon: String, login: bool },
     FillLogin(Sender<String>),
+    /// A saved login read off the UI thread, to fill into the tab it was read for.
+    FillWith { tab: u64, username: String, password: String, reply: Sender<String> },
     Hotkey(bool),
     PushReleased,
     Menu(String),
@@ -73,7 +75,24 @@ struct Shared {
     loading: AtomicBool,
     /// Title and URL of each tab and the active index, for the agent.
     tabs: Mutex<(Vec<(String, String)>, usize)>,
+    /// Origins with a saved password (no passwords), so page loads never touch the Keychain.
+    login_origins: Mutex<std::collections::HashSet<String>>,
     proxy: EventLoopProxy<UserEvent>,
+}
+
+/// Reads the saved logins in the background (the Keychain may ask the user, which must never
+/// freeze the window), then refreshes the origin list and the Settings → Passwords pane.
+fn refresh_logins(shared: &Arc<Shared>) {
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let logins = vault::load().unwrap_or_else(|e| {
+            eprintln!("[vault] {e}");
+            Vec::new()
+        });
+        *shared.login_origins.lock().unwrap() = logins.iter().map(|l| l.origin.clone()).collect();
+        let list: Vec<Value> = logins.iter().map(|l| json!({"origin": l.origin, "username": l.username})).collect();
+        let _ = shared.proxy.send_event(UserEvent::Settings(json!({"logins": list})));
+    });
 }
 
 impl Shared {
@@ -762,7 +781,9 @@ impl App {
                 .with_title("General")
                 .with_inner_size(tao::dpi::LogicalSize::new(700.0, 640.0))
                 .with_resizable(false)
-                .with_transparent(true);
+                .with_transparent(true)
+                // Shown once the page has drawn, like a native window (no blank frame first).
+                .with_visible(false);
             #[cfg(target_os = "macos")]
             {
                 use tao::platform::macos::WindowBuilderExtMacOS;
@@ -795,6 +816,10 @@ impl App {
         let msg: Value = serde_json::from_str(body).unwrap_or_default();
         match msg["type"].as_str().unwrap_or("") {
             "ready" => {
+                if let Some((w, _)) = &self.settings {
+                    w.set_visible(true);
+                    w.set_focus();
+                }
                 let profiles: Vec<Value> = chrome::profiles().into_iter().map(|p| json!({"dir": p.dir, "name": p.name})).collect();
                 let update = if self.update.is_some() { "ready" } else { "idle" };
                 let text = if self.update_text.is_empty() { "Not checked yet.".to_owned() } else { self.update_text.clone() };
@@ -822,10 +847,14 @@ impl App {
                 }
             }
             "removeLogin" => {
-                if let Err(e) = vault::remove(msg["origin"].as_str().unwrap_or(""), msg["username"].as_str().unwrap_or("")) {
-                    eprintln!("[vault] {e}");
-                }
-                self.push_logins();
+                let (origin, username) = (msg["origin"].as_str().unwrap_or("").to_owned(), msg["username"].as_str().unwrap_or("").to_owned());
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = vault::remove(&origin, &username) {
+                        eprintln!("[vault] {e}");
+                    }
+                    refresh_logins(&shared);
+                });
             }
             "importChrome" => self.import_chrome(msg["profile"].as_str().unwrap_or("").to_owned(), &msg["what"]),
             "checkUpdate" => self.check_updates(true),
@@ -835,14 +864,7 @@ impl App {
     }
 
     fn push_logins(&self) {
-        let logins: Vec<Value> = match vault::load() {
-            Ok(l) => l.iter().map(|l| json!({"origin": l.origin, "username": l.username})).collect(),
-            Err(e) => {
-                eprintln!("[vault] {e}");
-                Vec::new()
-            }
-        };
-        self.settings_ui(json!({"logins": logins}));
+        refresh_logins(&self.shared);
     }
 
     fn set_pref(&mut self, name: &str, value: &Value) {
@@ -938,17 +960,25 @@ impl App {
         });
     }
 
+    /// Reads the password for the active tab's site off the UI thread, then fills it there.
     fn fill_login(&self, reply: Sender<String>) {
-        let url = self.active().url.clone();
-        let host = library::host(&url).to_owned();
-        let logins = vault::for_url(&url);
-        let Some(login) = logins.first() else {
-            let _ = reply.send(format!("no saved password for {host}"));
+        let (tab, url) = (self.active().id, self.active().url.clone());
+        let proxy = self.shared.proxy.clone();
+        std::thread::spawn(move || match vault::for_url(&url).into_iter().next() {
+            Some(l) => drop(proxy.send_event(UserEvent::FillWith { tab, username: l.username, password: l.password, reply })),
+            None => drop(reply.send(format!("no saved password for {}", library::host(&url)))),
+        });
+    }
+
+    fn fill_with(&self, tab: u64, username: &str, password: &str, reply: Sender<String>) {
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab) else {
+            let _ = reply.send("error: the tab was closed".into());
             return;
         };
+        let host = library::host(&t.url).to_owned();
         // The password goes straight into the page; neither the reply nor any log carries it.
-        let js = agent::wrap(&format!("fillLogin({}, {})", Value::String(login.username.clone()), Value::String(login.password.clone())));
-        let _ = self.active().view.evaluate_script_with_callback(&js, move |r| {
+        let js = agent::wrap(&format!("fillLogin({}, {})", Value::String(username.to_owned()), Value::String(password.to_owned())));
+        let _ = t.view.evaluate_script_with_callback(&js, move |r| {
             let r: Value = serde_json::from_str(&r).unwrap_or(Value::String(r));
             let r = match &r {
                 Value::String(s) if s.starts_with('{') => serde_json::from_str(s).unwrap_or(r),
@@ -1209,16 +1239,17 @@ fn main() -> wry::Result<()> {
         chrome::report(args.iter().any(|a| a == "--with-secrets"));
         return Ok(());
     }
-    let mut home: Option<String> = None;
+    // Each URL given on the command line opens in its own tab.
+    let mut urls: Vec<String> = Vec::new();
     let mut simulated: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--url" => home = Some(agent::normalize_url(&it.next().expect("--url needs a URL"))),
+            "--url" => urls.push(agent::normalize_url(&it.next().expect("--url needs a URL"))),
             "--simulate" => simulated.extend(it.by_ref()),
             "--check-update" => updater::cli(false),
             "--self-update" => updater::cli(true),
-            other => home = Some(agent::normalize_url(other)),
+            other => urls.push(agent::normalize_url(other)),
         }
     }
     let simulating = !simulated.is_empty();
@@ -1280,8 +1311,12 @@ fn main() -> wry::Result<()> {
         cancel: Arc::new(AtomicBool::new(false)),
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
+        login_origins: Mutex::new(Default::default()),
         proxy: proxy.clone(),
     });
+    if !simulating {
+        refresh_logins(&shared);
+    }
 
     let size = window.inner_size().to_logical::<u32>(window.scale_factor());
     let p = proxy.clone();
@@ -1334,7 +1369,13 @@ fn main() -> wry::Result<()> {
         update: None,
         update_text: String::new(),
     };
-    app.open_tab(Some(home.unwrap_or_else(|| START.into())), false);
+    if urls.is_empty() {
+        urls.push(START.into());
+    }
+    for u in urls {
+        app.open_tab(Some(u), false);
+    }
+    app.select(0);
     app.set_mode();
     #[cfg(target_os = "macos")]
     if let Err(e) = app.register_hotkey() {
@@ -1429,11 +1470,12 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::PageInfo { tab, icon, login }) => {
                 if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
                     t.icon = icon;
-                    t.login = login && !vault::for_url(&t.url).is_empty();
+                    t.login = login && vault::origin_of(&t.url).is_some_and(|o| app.shared.login_origins.lock().unwrap().contains(&o));
                 }
                 app.push_tabs();
             }
             Event::UserEvent(UserEvent::FillLogin(reply)) => app.fill_login(reply),
+            Event::UserEvent(UserEvent::FillWith { tab, username, password, reply }) => app.fill_with(tab, &username, &password, reply),
             Event::UserEvent(UserEvent::Hotkey(pressed)) => app.hotkey(pressed),
             Event::UserEvent(UserEvent::PushReleased) => {
                 app.holding = false;

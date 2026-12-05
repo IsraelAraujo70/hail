@@ -3,7 +3,6 @@
 //! or write for everything.
 
 // Nothing calls this yet: the import UI lands in a follow-up PR (#6). Remove then.
-#![allow(dead_code)]
 
 use crate::chrome::Login;
 

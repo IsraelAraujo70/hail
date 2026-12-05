@@ -79,7 +79,9 @@
   #rec.recording { color: var(--accent); }
   .status { font-size: 12px; color: var(--text-2); }
   .status.ok { color: var(--green); } .status.err { color: var(--red); }
-  .list { max-height: 260px; overflow-y: auto; }
+  .list { max-height: 380px; overflow-y: auto; }
+  .field.search { width: 100%; margin-bottom: 10px; }
+  h4 .status { font-weight: 400; margin-left: 4px; }
   .login { display: flex; align-items: center; gap: 12px; padding: 8px 14px; }
   .login + .login { border-top: .5px solid var(--sep); }
   .login .ic { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: #fff; font-weight: 600; flex: none; }
@@ -161,7 +163,8 @@
   </section>
 
   <section class="pane" id="passwords">
-    <h4>Saved passwords</h4>
+    <h4>Saved passwords <span class="status" id="logincount"></span></h4>
+    <input class="field search" id="loginsearch" type="search" placeholder="Search" spellcheck="false">
     <div class="group"><div class="list" id="logins"></div></div>
     <p class="note">Passwords live in your macOS Keychain. The assistant can sign you in (“sign me in”) but never sees a password; it only fills the form.</p>
   </section>
@@ -271,8 +274,17 @@ function render() {
   $('#keyinfo').textContent = C.hasKey ? 'Saved on this Mac. Paste a new one to replace it.' : 'Required. Get one at openrouter.ai/keys.';
   document.documentElement.style.setProperty('--accent', ACCENTS[C.accent] || 'AccentColor');
 }
-function renderLogins(list) {
-  if (!list.length) { $('#logins').innerHTML = `<div class="empty">No saved passwords yet.<br><br><button class="pb" onclick="show('import')">Import from Chrome…</button></div>`; return; }
+let LOGINS = [];
+$('#loginsearch').addEventListener('input', () => renderLogins(LOGINS));
+function renderLogins(all) {
+  LOGINS = all;
+  const q = $('#loginsearch').value.trim().toLowerCase();
+  const list = all.filter((l) => !q || l.origin.toLowerCase().includes(q) || (l.username || '').toLowerCase().includes(q))
+    .sort((a, b) => a.origin.replace(/^https?:\/\/(www\.)?/, '').localeCompare(b.origin.replace(/^https?:\/\/(www\.)?/, '')));
+  $('#logincount').textContent = all.length ? `(${all.length})` : '';
+  $('#loginsearch').style.display = all.length ? '' : 'none';
+  if (!all.length) { $('#logins').innerHTML = `<div class="empty">No saved passwords yet.<br><br><button class="pb" onclick="show('import')">Import from Chrome…</button></div>`; return; }
+  if (!list.length) { $('#logins').innerHTML = '<div class="empty">No matches.</div>'; return; }
   $('#logins').innerHTML = list.map((l, i) => {
     const host = l.origin.replace(/^https?:\/\/(www\.)?/, '');
     const hue = [...host].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 360, 7);
