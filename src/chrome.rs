@@ -658,3 +658,31 @@ mod tests {
         assert!(!path.exists());
     }
 }
+
+#[cfg(test)]
+mod probe {
+    #[test]
+    #[ignore]
+    fn probe_import_all_profiles() {
+        for p in super::profiles() {
+            eprintln!("profile {:?}", p);
+            let mut lib = crate::library::Library::default();
+            let b = super::bookmarks(&p);
+            eprintln!("  bookmarks {:?}", b.as_ref().map(|v| v.len()));
+            if let Ok(b) = b { lib.import_favorites(b.into_iter().map(|b| crate::library::Favorite { title: b.title, url: b.url }).collect()); }
+            let h = super::history(&p, 5000);
+            eprintln!("  history {:?}", h.as_ref().map(|v| v.len()));
+            if let Ok(h) = h {
+                lib.import_history(h.into_iter().map(|v| crate::library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect());
+                let hosts = lib.frequent_hosts(40);
+                let f = super::favicons(&p, &hosts);
+                eprintln!("  favicons {:?}", f.as_ref().map(|v| v.len()));
+                if let Ok(f) = f { lib.import_icons(f); }
+            }
+            let mut ui = crate::ui::Ui::headless();
+            *ui.shared.library.lock().unwrap() = lib;
+            ui.refresh_favorites();
+            eprintln!("  ok");
+        }
+    }
+}

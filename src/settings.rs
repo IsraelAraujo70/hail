@@ -1133,4 +1133,18 @@ mod tests {
         assert!(r.state.settings.creds.is_empty());
         assert!(r.find("a-cred-key-change").is_some(), "the saved key shows as Saved with Change…");
     }
+
+    #[test]
+    #[ignore]
+    fn probe_pick_second_profile() {
+        let mut r = rt(Pane::Import);
+        eprintln!("profiles {:?}", r.state.settings.profiles);
+        r.click("profile");
+        r.frame(0.1);
+        eprintln!("menu {:?}", r.popup_menu());
+        r.resolve_popup(Some("1")).unwrap();
+        r.frame(0.2);
+        eprintln!("picked {}", r.state.settings.profile);
+        r.frame(0.3);
+    }
 }
