@@ -1,9 +1,9 @@
 <!doctype html>
-<html>
+<html lang="__LANG__">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
-<title>Start Page</title>
+<title>__TITLE__</title>
 <style>
   :root { --accent: AccentColor; --text: rgba(0,0,0,.86); --text-2: rgba(0,0,0,.5); --tile: #fff; --card: rgba(255,255,255,.7); --edge: rgba(0,0,0,.07);
     --bg: radial-gradient(1200px 700px at 20% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 70%),
@@ -49,7 +49,7 @@
 <main>
   <section>
     <div class="card">
-      <div class="skipper" role="img" aria-label="Skipper, ready"><svg viewBox="0 0 64 64">
+      <div class="skipper" id="skipper" role="img"><svg viewBox="0 0 64 64">
         <defs>
           <linearGradient id="sk-sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9fe8ff"/><stop offset=".55" stop-color="#4f8dff"/><stop offset="1" stop-color="#6a4cf5"/></linearGradient>
           <radialGradient id="sk-gloss" cx=".36" cy=".2" r=".46"><stop offset="0" stop-color="#fff" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
@@ -78,17 +78,13 @@
           </g>
         </g>
       </svg></div>
-      <h3>Where to?</h3>
-      <div class="chips">
-        <a class="chip" href="vb://command/?q=Open%20YouTube">Open YouTube</a>
-        <a class="chip" href="vb://command/?q=Search%20for%20flights%20to%20Lisbon">Search for flights to Lisbon</a>
-        <a class="chip" href="vb://command/?q=Open%20Hacker%20News">Open Hacker News</a>
-      </div>
+      <h3 id="where"></h3>
+      <div class="chips" id="chips"></div>
       <p id="tip"></p>
     </div>
   </section>
-  <section id="favorites"><h2>Favorites</h2><div class="grid"></div></section>
-  <section id="frequent"><h2>Frequently Visited</h2><div class="grid"></div></section>
+  <section id="favorites"><h2></h2><div class="grid"></div></section>
+  <section id="frequent"><h2></h2><div class="grid"></div></section>
 </main>
 <script>
 const DATA = __DATA__;
@@ -133,7 +129,15 @@ function next(img) {
 }
 // Big icons fill the tile like an app icon; small favicons sit centered on it.
 function fit(img) { img.className = img.naturalWidth >= 96 ? '' : 'small'; }
-document.getElementById('tip').textContent = DATA.hint || 'Talk, type in the address bar, or click a suggestion.';
+// The page's own words come in DATA.t, in the interface language (src/main.rs, start_page).
+const T = DATA.t;
+document.getElementById('skipper').setAttribute('aria-label', T.skipper);
+document.getElementById('where').textContent = T.where_to;
+// A chip sends its own words to the assistant as the request.
+document.getElementById('chips').innerHTML = T.chips.map((c) => `<a class="chip" href="vb://command/?q=${encodeURIComponent(c)}">${esc(c)}</a>`).join('');
+document.querySelector('#favorites h2').textContent = T.favorites;
+document.querySelector('#frequent h2').textContent = T.frequent;
+document.getElementById('tip').textContent = DATA.hint;
 const seen = new Set();
 for (const [id, all] of [['favorites', DATA.favorites], ['frequent', DATA.frequent]]) {
   // One tile per site name: "Google" twice is noise.

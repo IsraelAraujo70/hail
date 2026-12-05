@@ -840,6 +840,16 @@ impl Ui {
                 }
             }
             "mic_mode" => self.set_mode(),
+            "language" => {
+                crate::apply_language(&self.prefs.language);
+                if let Some(app) = self.shared.app.get() {
+                    crate::refresh_menu(app);
+                }
+                // The Start Page is a web page: it takes its words when it loads.
+                for t in self.tabs.iter().filter(|t| t.url.starts_with(START)) {
+                    web::with(t.id, |v| v.load_url(START));
+                }
+            }
             "panel" => self.hide_hud(),
             "hotkey" => {
                 self.register_hotkey();

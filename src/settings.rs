@@ -11,6 +11,7 @@ use serde_json::json;
 use crate::theme::{ACCENTS, Theme, WindowFill, icons, size};
 use crate::ui::{UpdateState, Ui, font, glyph, label};
 use crate::config::Config;
+use crate::i18n::tr;
 use crate::providers::{self, Provider};
 use crate::{chrome, library, vault};
 
@@ -454,6 +455,27 @@ fn general(ui: &Ui, t: &Theme) -> El {
         .child(heading(t, "Tabs"))
         .child(group(t, "g-tabs", vec![pics]))
         .child(note(t, "The sidebar button (⇧⌘L) folds the sidebar into a strip of site icons and back. New tabs open the Start Page, with your Favorites and the sites you visit most."))
+        .child(heading(t, tr("settings.language.heading")))
+        .child(group(t, "g-language", vec![language_row(ui, t)]))
+}
+
+/// The interface language: Automatic (the macOS language) or one of the two Hail has. Picking one
+/// changes the window, the menu bar and the Start Page at once.
+fn language_row(ui: &Ui, t: &Theme) -> El {
+    let options = [("auto", tr("settings.language.auto")), ("en", tr("settings.language.en")), ("pt", tr("settings.language.pt"))];
+    let current = options.iter().find(|(value, _)| *value == ui.prefs.language).map_or(options[0].1, |(_, name)| *name);
+    let picker = popup(t, "language", current, move |ui, tx| {
+        let items: Vec<(String, String)> = options.iter().map(|(value, name)| (value.to_string(), name.to_string())).collect();
+        let menu = PopupMenu::picker(items, &ui.prefs.language);
+        tx.popup_menu(menu, "language", |ui: &mut Ui, picked, tx| {
+            if let Some(value) = picked {
+                ui.set_pref("language", json!(value), tx);
+                // The window's title is part of the window, not of its view.
+                tx.set_title(pane_name(ui.settings.pane));
+            }
+        });
+    });
+    setting(t, "language-row", tr("settings.language.title"), Some(tr("settings.language.caption")), picker)
 }
 
 fn appearance(ui: &Ui, t: &Theme) -> El {
