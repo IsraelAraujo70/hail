@@ -30,6 +30,8 @@ const SIDE_W: f32 = 252.0;
 const RAIL_W: f32 = 60.0;
 const PANEL_W: f32 = 320.0;
 const GAP: f32 = 8.0;
+/// Favorites the sidebar lists (and fetches icons for).
+const MAX_FAVORITES: usize = 40;
 
 /// What a status line means, for the HUD's icon and how long it stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,14 +314,20 @@ impl Ui {
         *self.shared.tabs.lock().unwrap() = (self.tabs.iter().map(|t| (t.title.clone(), t.url.clone())).collect(), self.active);
     }
 
+    /// Opens `url` in the active tab and gives the page the keys (a choice the user made).
     pub fn load(&mut self, url: &str) {
+        self.navigate(url);
+        web::focus_page(self.active_id());
+    }
+
+    /// Opens `url` in the active tab, leaving the keyboard where it is: the assistant navigating
+    /// mustn't pull the keys out of the field the user is typing the next request in.
+    pub fn navigate(&mut self, url: &str) {
         self.shared.loading.store(true, Ordering::Relaxed);
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.loading = true;
         }
-        let id = self.active_id();
-        web::with(id, |v| v.load_url(url));
-        web::focus_page(id);
+        web::with(self.active_id(), |v| v.load_url(url));
     }
 
     fn script(&self, js: &str) {
@@ -630,6 +638,16 @@ impl Ui {
         }
     }
 
+    /// Voice › Start or Stop Listening: a press with no release, so push-to-talk toggles holding.
+    pub fn toggle_from_menu(&mut self) {
+        if self.prefs.mic_mode == "push" {
+            let down = !self.holding;
+            self.push(down);
+        } else {
+            self.toggle_listening();
+        }
+    }
+
     pub fn hotkey(&mut self, pressed: bool) {
         match self.prefs.mic_mode.as_str() {
             "push" => self.push(pressed),
@@ -817,7 +835,8 @@ impl Ui {
 
     pub fn refresh_favorites(&mut self) {
         self.favorites = self.shared.library.lock().unwrap().favorites.clone();
-        let favs: Vec<String> = self.favorites.iter().map(|f| favicon_url(&f.url)).collect();
+        // Only the ones the sidebar shows.
+        let favs: Vec<String> = self.favorites.iter().take(MAX_FAVORITES).map(|f| favicon_url(&f.url)).collect();
         for f in favs {
             self.want_icon(&f);
         }
@@ -951,6 +970,11 @@ impl Ui {
 /// Fills a saved login into tab `tab`. The password goes straight into the page; neither the reply
 /// nor any log carries it.
 fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Sender<String>) {
+    // The page checks the origin too, but the password shouldn't reach a page that already left.
+    if web::current_url(tab).and_then(|u| vault::origin_of(&u)).as_deref() != Some(origin) {
+        let _ = reply.send("error: the page moved to another site before the password was filled".into());
+        return;
+    }
     let js = agent::wrap(&format!(
         "fillLogin({}, {}, {})",
         Value::String(username.to_owned()),
@@ -1042,7 +1066,14 @@ fn fetch_icon(url: &str) -> Option<Pixels> {
     let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().new_agent();
     let mut resp = agent.get(url).header("User-Agent", crate::USER_AGENT).call().ok()?;
     let bytes = resp.body_mut().with_config().limit(1 << 20).read_to_vec().ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    // The bytes come from the web: refuse huge images instead of allocating for them.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(16 << 20);
+    reader.limits(limits);
+    let img = reader.decode().ok()?.into_rgba8();
     let img = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Triangle);
     Some(Pixels::from_rgba(64, 64, img.into_raw()))
 }
@@ -1594,7 +1625,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
     }
     if !ui.favorites.is_empty() {
         list = list.child(if rail { el().key("fav-sep").w(44.0).h(0.5).my(6.0).fill(t.sep) } else { section_title(t, "Favorites") });
-        for (i, f) in ui.favorites.iter().take(40).enumerate() {
+        for (i, f) in ui.favorites.iter().take(MAX_FAVORITES).enumerate() {
             let url = f.url.clone();
             let title = if f.title.is_empty() { host_of(&f.url) } else { f.title.clone() };
             let mut r = sb_row(t, &format!("fav{i}"), rail)

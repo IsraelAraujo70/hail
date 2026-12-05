@@ -85,11 +85,13 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
             a1.update(move |ui, _| ui.page_load(id, url, finished));
         })
         .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
-        // Start-page chips are links to vb://command/?q=…: run them instead of navigating.
+        // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
+        // start page may: any other page could otherwise talk to the assistant as the user.
         .with_navigation_handler(move |url| match crate::command_link(&url) {
             Some(text) => {
                 // The assistant clicking a chip (it reads the start page too) would ask itself again.
-                if !s2.working.load(std::sync::atomic::Ordering::Relaxed) {
+                let from_start = current_url(id).is_some_and(|u| u.starts_with(crate::START));
+                if from_start && !s2.working.load(std::sync::atomic::Ordering::Relaxed) {
                     crate::request(&s2, &text, false);
                 }
                 false
@@ -147,6 +149,11 @@ pub fn layout(rect: [f32; 4], radius: f64) {
             round_corners(view, radius);
         }
     });
+}
+
+/// The URL tab `id` shows now (None if the registry is busy or the tab is gone).
+pub fn current_url(id: u64) -> Option<String> {
+    WEB.with(|w| w.try_borrow().ok()?.views.iter().find(|(v, _)| *v == id).and_then(|(_, view)| view.url().ok()))
 }
 
 pub fn with<R>(id: u64, f: impl FnOnce(&WebView) -> R) -> Option<R> {

@@ -135,7 +135,7 @@ impl Browser for PageHandle {
     fn navigate(&self, url: &str) {
         self.0.loading.store(true, Ordering::Relaxed);
         let url = url.to_owned();
-        self.0.ui(move |ui, _| ui.load(&url));
+        self.0.ui(move |ui, _| ui.navigate(&url));
     }
 
     fn settle(&self) {
@@ -471,7 +471,8 @@ fn menu() -> Vec<MenuItem<Ui>> {
         item("File", "New Tab", Some("cmd+t"), |ui, tx| ui.open_tab(None, true, tx)),
         item("File", "Open Location…", Some("cmd+l"), |ui, tx| ui.focus_address(tx)),
         MenuItem::separator().menu("File"),
-        item("File", "Close Tab", Some("cmd+w"), |ui, _| ui.close(ui.active)),
+        // ⌘W closes Settings when it's the window in front, a tab otherwise.
+        item("File", "Close Tab", Some("cmd+w"), |ui, tx| if tx.window_key() == Some("settings") { tx.close_window() } else { ui.close(ui.active) }),
         item("View", "Toggle Sidebar", Some("cmd+shift+l"), |ui, tx| {
             let v = !ui.prefs.sidebar;
             ui.set_pref("sidebar", json!(v), tx);
@@ -488,7 +489,7 @@ fn menu() -> Vec<MenuItem<Ui>> {
         item("History", "Start Page", Some("cmd+shift+h"), |ui, _| ui.load(START)),
         MenuItem::separator().menu("History"),
         item("History", "Add to Favorites", Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
-        item("Voice", "Start or Stop Listening", Some("cmd+shift+m"), |ui, _| ui.hotkey(true)),
+        item("Voice", "Start or Stop Listening", Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
         MenuItem::separator().menu("Window"),
         item("Window", "Show Next Tab", Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len())),
         item("Window", "Show Previous Tab", Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len() - 1) % ui.tabs.len())),
@@ -620,6 +621,9 @@ fn main() {
         let urls = urls.clone();
         if let Some(app) = shared.app.get() {
             app.update(move |ui, tx| {
+                if let Some(e) = &mic_error {
+                    ui.set_status(format!("Microphone unavailable: {e}"), Kind::Error, tx);
+                }
                 ui.mic_error = mic_error;
                 for u in urls {
                     ui.open_tab(Some(u), false, tx);
