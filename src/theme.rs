@@ -1,0 +1,353 @@
+//! Colors, type sizes and icons for every window the app draws, in light and dark.
+//!
+//! Tokens are written as the sRGB values and alphas a designer reads (`Rgba`), composited the way
+//! a browser does (Rune windows blend in sRGB). The contrast test at the bottom holds every text
+//! token to WCAG 2.2 minimums on the surfaces it sits on.
+
+use rune::{Color, El, Icon, SystemMaterial};
+
+/// An sRGB color with straight alpha, as written in a design file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgba(pub u8, pub u8, pub u8, pub f32);
+
+impl Rgba {
+    /// `top` composited over this opaque color, as a browser blends.
+    pub fn mix_over(self, top: Rgba) -> Rgba {
+        let m = |b: u8, t: u8| (t as f32 * top.3 + b as f32 * (1.0 - top.3)).round() as u8;
+        Rgba(m(self.0, top.0), m(self.1, top.1), m(self.2, top.2), 1.0)
+    }
+
+    pub fn color(self) -> Color {
+        let d = |c: u8| rune::color::srgb_decode(c as f32 / 255.0);
+        Color { r: d(self.0), g: d(self.1), b: d(self.2), a: self.3 }
+    }
+}
+
+const fn black(a: f32) -> Rgba {
+    Rgba(0, 0, 0, a)
+}
+const fn white(a: f32) -> Rgba {
+    Rgba(255, 255, 255, a)
+}
+
+/// One appearance's tokens, as sRGB.
+#[derive(Clone, Copy, Debug)]
+pub struct Tokens {
+    /// What the window's vibrancy looks like behind everything (measured), then the window's own
+    /// tint over it.
+    pub behind: Rgba,
+    pub tint: Rgba,
+    pub text: Rgba,
+    pub text2: Rgba,
+    pub text3: Rgba,
+    pub sep: Rgba,
+    /// Toolbar capsules and chips.
+    pub glass: Rgba,
+    pub glass_edge: Rgba,
+    pub glass_hi: Rgba,
+    pub field: Rgba,
+    pub hover: Rgba,
+    pub press: Rgba,
+    /// The sidebar and assistant sheets.
+    pub panel: Rgba,
+    /// Menus, the address suggestions and the voice HUD.
+    pub popover: Rgba,
+    pub tab_active: Rgba,
+    pub bubble: Rgba,
+    /// Settings: grouped rows and controls.
+    pub group: Rgba,
+    pub ctl: Rgba,
+    pub shadow: Rgba,
+    pub red: Rgba,
+    pub orange: Rgba,
+    pub green: Rgba,
+    pub yellow: Rgba,
+}
+
+pub const LIGHT: Tokens = Tokens {
+    behind: Rgba(233, 233, 235, 1.0),
+    tint: white(0.0),
+    text: black(0.86),
+    text2: black(0.6),
+    text3: black(0.44),
+    sep: black(0.09),
+    glass: white(0.62),
+    glass_edge: black(0.075),
+    glass_hi: white(0.9),
+    field: white(0.78),
+    hover: black(0.055),
+    press: black(0.1),
+    panel: Rgba(252, 252, 253, 0.7),
+    popover: Rgba(252, 252, 253, 0.985),
+    tab_active: white(0.92),
+    bubble: Rgba(233, 233, 238, 1.0),
+    group: white(0.7),
+    ctl: black(0.06),
+    shadow: black(0.12),
+    red: Rgba(255, 59, 48, 1.0),
+    orange: Rgba(255, 149, 0, 1.0),
+    green: Rgba(40, 205, 65, 1.0),
+    yellow: Rgba(255, 204, 0, 1.0),
+};
+
+pub const DARK: Tokens = Tokens {
+    behind: Rgba(38, 38, 40, 1.0),
+    tint: Rgba(18, 18, 20, 0.6),
+    text: white(0.9),
+    text2: Rgba(235, 235, 245, 0.64),
+    text3: Rgba(235, 235, 245, 0.42),
+    sep: white(0.09),
+    glass: white(0.075),
+    glass_edge: white(0.1),
+    glass_hi: white(0.14),
+    field: white(0.09),
+    hover: white(0.075),
+    press: white(0.13),
+    panel: Rgba(36, 36, 38, 0.6),
+    popover: Rgba(44, 44, 47, 0.985),
+    tab_active: white(0.1),
+    bubble: Rgba(58, 58, 60, 1.0),
+    group: white(0.055),
+    ctl: white(0.12),
+    shadow: black(0.4),
+    red: Rgba(255, 69, 58, 1.0),
+    orange: Rgba(255, 159, 10, 1.0),
+    green: Rgba(50, 215, 75, 1.0),
+    yellow: Rgba(255, 214, 10, 1.0),
+};
+
+/// The macOS accent colors Settings offers; "multicolor" follows the system's.
+pub const ACCENTS: [(&str, Rgba); 8] = [
+    ("blue", Rgba(10, 122, 255, 1.0)),
+    ("purple", Rgba(165, 80, 167, 1.0)),
+    ("pink", Rgba(247, 79, 158, 1.0)),
+    ("red", Rgba(255, 82, 87, 1.0)),
+    ("orange", Rgba(247, 130, 27, 1.0)),
+    ("yellow", Rgba(255, 198, 0, 1.0)),
+    ("green", Rgba(98, 186, 70, 1.0)),
+    ("graphite", Rgba(140, 140, 140, 1.0)),
+];
+
+/// The tokens a view paints with, resolved for one appearance and accent.
+#[derive(Clone, Copy, Debug)]
+pub struct Theme {
+    pub dark: bool,
+    pub accent: Color,
+    pub on_accent: Color,
+    pub tint: Color,
+    /// The window's tint over its measured vibrancy, opaque: the fill when the user turns on
+    /// Reduce Transparency.
+    pub window: Color,
+    pub text: Color,
+    pub text2: Color,
+    pub text3: Color,
+    pub sep: Color,
+    pub glass: Color,
+    pub glass_edge: Color,
+    pub glass_hi: Color,
+    pub field: Color,
+    pub hover: Color,
+    pub press: Color,
+    pub panel: Color,
+    pub popover: Color,
+    pub tab_active: Color,
+    pub bubble: Color,
+    pub group: Color,
+    pub ctl: Color,
+    pub shadow: Color,
+    pub red: Color,
+    pub orange: Color,
+    pub green: Color,
+    pub yellow: Color,
+}
+
+impl Theme {
+    /// `accent` is a name from [`ACCENTS`]; anything else uses `system` (the user's macOS accent).
+    pub fn new(dark: bool, accent: &str, system: Color) -> Self {
+        let t = if dark { DARK } else { LIGHT };
+        let accent = ACCENTS.iter().find(|(n, _)| *n == accent).map(|(_, c)| c.color()).unwrap_or(system);
+        Theme {
+            dark,
+            accent,
+            on_accent: Color::WHITE,
+            tint: t.tint.color(),
+            window: t.behind.mix_over(t.tint).color(),
+            text: t.text.color(),
+            text2: t.text2.color(),
+            text3: t.text3.color(),
+            sep: t.sep.color(),
+            glass: t.glass.color(),
+            glass_edge: t.glass_edge.color(),
+            glass_hi: t.glass_hi.color(),
+            field: t.field.color(),
+            hover: t.hover.color(),
+            press: t.press.color(),
+            panel: t.panel.color(),
+            popover: t.popover.color(),
+            tab_active: t.tab_active.color(),
+            bubble: t.bubble.color(),
+            group: t.group.color(),
+            ctl: t.ctl.color(),
+            shadow: t.shadow.color(),
+            red: t.red.color(),
+            orange: t.orange.color(),
+            green: t.green.color(),
+            yellow: t.yellow.color(),
+        }
+    }
+}
+
+impl Theme {
+    /// AppKit's push and pop-up button face: white in light mode, the control fill in dark.
+    pub fn button(&self) -> Color {
+        if self.dark { self.ctl } else { Color::WHITE }
+    }
+}
+
+/// A window's background: its tint over the system's sidebar vibrancy, or the same color opaque
+/// under Reduce Transparency.
+pub trait WindowFill {
+    fn window_fill(self, t: &Theme, reduced_transparency: bool) -> Self;
+}
+
+impl WindowFill for El {
+    fn window_fill(self, t: &Theme, reduced_transparency: bool) -> El {
+        if reduced_transparency { self.fill(t.window) } else { self.fill(t.tint).system_material(SystemMaterial::Sidebar) }
+    }
+}
+
+/// macOS type ramp, in points.
+pub mod size {
+    /// Body text, labels and menus.
+    pub const BODY: f32 = 13.0;
+    /// Secondary lines under a label.
+    pub const CAPTION: f32 = 11.0;
+    /// Tab titles and pills.
+    pub const SMALL: f32 = 12.0;
+    pub const TITLE: f32 = 15.0;
+}
+
+// ── Icons ───────────────────────────────────────────────────────────────────
+// 24-point line icons drawn in the element's color, matching SF Symbols' regular weight at 17 pt.
+
+macro_rules! line_icon {
+    ($name:ident, $body:literal) => {
+        pub static $name: Icon = Icon {
+            name: stringify!($name),
+            view: 24.0,
+            body: concat!(
+                r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">"#,
+                $body,
+                "</g>"
+            ),
+        };
+    };
+}
+
+macro_rules! fill_icon {
+    ($name:ident, $body:literal) => {
+        pub static $name: Icon =
+            Icon { name: stringify!($name), view: 24.0, body: concat!(r#"<g fill="currentColor" stroke="none">"#, $body, "</g>") };
+    };
+}
+
+pub mod icons {
+    use super::Icon;
+    line_icon!(SIDEBAR, r#"<rect x="3" y="4.5" width="18" height="15" rx="3.5"/><path d="M9.5 4.5v15"/><path d="M5.6 8.2h1.6M5.6 11h1.6"/>"#);
+    line_icon!(BACK, r#"<path d="M14.5 5.5 8 12l6.5 6.5"/>"#);
+    line_icon!(FORWARD, r#"<path d="M9.5 5.5 16 12l-6.5 6.5"/>"#);
+    line_icon!(RELOAD, r#"<path d="M19.2 12.6A7.3 7.3 0 1 1 17 7.1"/><path d="M17.6 3.6v4.1h-4.1"/>"#);
+    line_icon!(CLOSE, r#"<path d="M7 7l10 10M17 7 7 17"/>"#);
+    line_icon!(PLUS, r#"<path d="M12 5v14M5 12h14"/>"#);
+    line_icon!(SEARCH, r#"<circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.6 15.6 4.4 4.4"/>"#);
+    line_icon!(GLOBE, r#"<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.6 3.5 5.4 3.5 8.5s-1.1 5.9-3.5 8.5c-2.4-2.6-3.5-5.4-3.5-8.5s1.1-5.9 3.5-8.5z"/>"#);
+    line_icon!(SPARKLES, r#"<path d="M11 3.5c.6 3.9 2.6 5.9 6.5 6.5-3.9.6-5.9 2.6-6.5 6.5-.6-3.9-2.6-5.9-6.5-6.5 3.9-.6 5.9-2.6 6.5-6.5z"/><path d="M18 14.5c.3 1.9 1.1 2.7 3 3-1.9.3-2.7 1.1-3 3-.3-1.9-1.1-2.7-3-3 1.9-.3 2.7-1.1 3-3z"/>"#);
+    line_icon!(GEAR, r#"<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2 5.5 5.5"/><circle cx="12" cy="12" r="6.6"/>"#);
+    line_icon!(MIC, r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6"/>"#);
+    line_icon!(MIC_OFF, r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6M4 4l16 16"/>"#);
+    fill_icon!(MIC_FILL, r#"<rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 10.5a7 7 0 0 0 14 0h-1.8a5.2 5.2 0 0 1-10.4 0zM11.1 18.9h1.8V21h-1.8z"/>"#);
+    line_icon!(UP, r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#);
+    line_icon!(STAR, r#"<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>"#);
+    fill_icon!(STAR_FILL, r#"<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>"#);
+    line_icon!(CLOCK, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#);
+    line_icon!(CHECK, r#"<circle cx="12" cy="12" r="8.5"/><path d="m8.3 12.2 2.5 2.5 5-5"/>"#);
+    line_icon!(TICK, r#"<path d="m6 12.5 4 4 8-9"/>"#);
+    line_icon!(ARROW, r#"<circle cx="12" cy="12" r="8.5"/><path d="m11 8.5 3.5 3.5-3.5 3.5"/>"#);
+    line_icon!(WARN, r#"<path d="M12 4 3 19.5h18z"/><path d="M12 10v4.2M12 16.8v.2"/>"#);
+    line_icon!(ASK, r#"<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.3 2.4c-.6.2-.9.7-.9 1.3v.6M12 16.7v.2"/>"#);
+    line_icon!(TRASH, r#"<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>"#);
+    line_icon!(KEY, r#"<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>"#);
+    line_icon!(COMPOSE, r#"<path d="M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.6 14.3 9 15l.7-3.6z"/>"#);
+    line_icon!(EXPAND, r#"<path d="M9 6l6 6-6 6"/>"#);
+    line_icon!(CHEVRONS, r#"<path d="M8.5 9.5 12 6l3.5 3.5M8.5 14.5 12 18l3.5-3.5"/>"#);
+    line_icon!(APPEARANCE, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>"#);
+    line_icon!(IMPORT, r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>"#);
+    pub static LOCK: Icon = Icon {
+        name: "LOCK",
+        view: 24.0,
+        body: r#"<rect x="5.5" y="10.5" width="13" height="9.5" rx="2.2" fill="currentColor"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn over(top: Rgba, base: [f64; 3]) -> [f64; 3] {
+        let a = top.3 as f64;
+        [top.0, top.1, top.2].map(f64::from).iter().zip(base).map(|(t, b)| t * a + b * (1.0 - a)).collect::<Vec<_>>().try_into().unwrap()
+    }
+
+    fn luminance(rgb: [f64; 3]) -> f64 {
+        let l = rgb.map(|c| {
+            let c = c / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+    }
+
+    fn ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (x, y) = (luminance(a), luminance(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Every text token on every surface it is drawn on, composited over the window as macOS
+    /// draws it: WCAG 2.2 text 4.5:1, secondary text 4.5:1, tertiary text (placeholders, hints) 3:1.
+    fn failures(t: &Tokens) -> Vec<String> {
+        let window = over(t.tint, [t.behind.0, t.behind.1, t.behind.2].map(f64::from));
+        let surfaces = [
+            ("window", None),
+            ("panel", Some(t.panel)),
+            ("field", Some(t.field)),
+            ("bubble", Some(t.bubble)),
+            ("popover", Some(t.popover)),
+            ("group", Some(t.group)),
+            ("glass", Some(t.glass)),
+        ];
+        let texts = [("text", t.text, 4.5), ("text2", t.text2, 4.5), ("text3", t.text3, 3.0)];
+        let mut out = Vec::new();
+        for (name, surface) in surfaces {
+            let s = surface.map_or(window, |c| over(c, window));
+            for (tname, tc, min) in texts {
+                let r = ratio(over(tc, s), s);
+                if r < min {
+                    out.push(format!("{tname} on {name}: {r:.2} (min {min})"));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn text_meets_wcag_contrast_in_light_and_dark() {
+        let light = failures(&LIGHT);
+        let dark = failures(&DARK);
+        assert!(light.is_empty() && dark.is_empty(), "light: {light:?}\ndark: {dark:?}");
+    }
+
+    #[test]
+    fn the_gate_catches_a_faded_token() {
+        let faded = Tokens { text2: black(0.4), ..LIGHT };
+        assert!(failures(&faded).iter().any(|f| f.starts_with("text2 on window")));
+    }
+}

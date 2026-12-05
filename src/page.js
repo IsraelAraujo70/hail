@@ -94,6 +94,8 @@ function snapshot() {
   for (const el of document.querySelectorAll(INTERACTIVE)) {
     if (els.length >= 180) break;
     if (!visible(el)) continue;
+    // The start page's suggestion chips are requests for the assistant itself, not page actions.
+    if (el.href && el.href.startsWith('vb://command')) continue;
     // Skip elements nested in an already listed clickable parent with the same text.
     let p = el.parentElement, dup = false;
     while (p) { if (seen.has(p) && clean(p.innerText, 80) === clean(el.innerText, 80)) { dup = true; break; } p = p.parentElement; }

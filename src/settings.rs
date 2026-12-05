@@ -1,0 +1,1064 @@
+//! The Settings window: a second Rune window over the main window's state, laid out like Safari's
+//! Settings (a centered title, a row of pane icons, grouped rows with macOS control metrics) and
+//! sized to the pane it shows.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use rune::{Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
+use serde_json::json;
+
+use crate::theme::{ACCENTS, Theme, WindowFill, icons, size};
+use crate::ui::{UpdateState, Ui, font, glyph, label};
+use crate::config::Config;
+use crate::providers::{self, Provider};
+use crate::{chrome, library, vault};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pane {
+    #[default]
+    General,
+    Appearance,
+    Voice,
+    Assistant,
+    Passwords,
+    Import,
+    Updates,
+}
+
+const PANES: [(Pane, &str, &Icon); 7] = [
+    (Pane::General, "General", &icons::GEAR),
+    (Pane::Appearance, "Appearance", &icons::APPEARANCE),
+    (Pane::Voice, "Voice", &icons::MIC),
+    (Pane::Assistant, "Assistant", &icons::SPARKLES),
+    (Pane::Passwords, "Passwords", &icons::KEY),
+    (Pane::Import, "Import", &icons::IMPORT),
+    (Pane::Updates, "Updates", &icons::RELOAD),
+];
+
+/// The two things a provider can do for the app: drive the browser (chat with tools) or turn
+/// speech into text. Each has its own provider, model and Settings group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Chat,
+    Speech,
+}
+
+impl Backend {
+    fn index(self) -> usize {
+        self as usize
+    }
+    fn provider_pref(self) -> &'static str {
+        match self {
+            Backend::Chat => "agent_provider",
+            Backend::Speech => "voice_provider",
+        }
+    }
+    fn model_pref(self) -> &'static str {
+        match self {
+            Backend::Chat => "model",
+            Backend::Speech => "voice_model",
+        }
+    }
+    /// The provider and model the config picks for this side.
+    fn current(self, c: &Config) -> (&str, &str) {
+        match self {
+            Backend::Chat => (&c.agent_provider, &c.model),
+            Backend::Speech => (&c.voice_provider, &c.voice_model),
+        }
+    }
+    fn models(self, p: &Provider) -> Option<&'static [providers::Model]> {
+        match self {
+            Backend::Chat => p.chat.as_ref().map(|c| c.models),
+            Backend::Speech => p.speech.as_ref().map(|c| c.models),
+        }
+    }
+    fn custom_help(self) -> &'static str {
+        match self {
+            Backend::Chat => "Any model of this provider that supports tool calling.",
+            Backend::Speech => "Any speech model this provider offers.",
+        }
+    }
+}
+
+const IMPORTS: [(&str, &str); 4] = [
+    ("bookmarks", "Bookmarks"),
+    ("history", "History"),
+    ("passwords", "Passwords"),
+    ("cookies", "Stay signed in to websites (cookies)"),
+];
+
+/// The Settings window's own state, inside `Ui`.
+#[derive(Default)]
+pub struct SettingsUi {
+    pub open: bool,
+    /// Settings is the key window (menu actions can't tell which window is in front).
+    pub focused: bool,
+    pub window: Option<rune::WindowHandle>,
+    pub pane: Pane,
+    /// Saved logins (origin, username), once read from the Keychain.
+    pub logins: Option<Vec<(String, String)>>,
+    pub search: TextEdit,
+    pub profiles: Vec<chrome::Profile>,
+    pub profile: usize,
+    pub import: [bool; 4],
+    pub importing: bool,
+    pub import_status: Option<(bool, String)>,
+    pub recording: bool,
+    pub hotkey_error: Option<String>,
+    /// Per backend: "Other…" picked, and the typed model ID.
+    pub custom: [bool; 2],
+    pub model_ids: [TextEdit; 2],
+    /// Provider settings being typed ("provider.setting" → field), and which saved ones the user
+    /// chose to change.
+    pub creds: HashMap<String, TextEdit>,
+    pub changing: HashSet<String>,
+    pub notes: TextEdit,
+    pub icon: Option<Pixels>,
+}
+
+impl SettingsUi {
+    /// Fills the fields from the saved settings when the window opens.
+    pub fn prepare(&mut self, prefs: &crate::config::Config) {
+        self.profiles = chrome::profiles();
+        self.profile = 0;
+        self.import = [true; 4];
+        self.import_status = None;
+        for b in [Backend::Chat, Backend::Speech] {
+            let (provider, model) = b.current(prefs);
+            let listed = providers::get(provider).and_then(|p| b.models(p)).is_some_and(|ms| ms.iter().any(|m| m.id == model));
+            self.custom[b.index()] = !listed;
+            self.model_ids[b.index()] = TextEdit::new(model);
+        }
+        self.creds.clear();
+        self.changing.clear();
+        self.notes = TextEdit::new(prefs.instructions.clone());
+        self.search = TextEdit::new("");
+        if self.icon.is_none() {
+            self.icon = image::load_from_memory(include_bytes!("../packaging/AppIcon.png")).ok().map(|i| {
+                let i = image::imageops::resize(&i.into_rgba8(), 128, 128, image::imageops::FilterType::Lanczos3);
+                Pixels::from_rgba(128, 128, i.into_raw())
+            });
+        }
+    }
+}
+
+fn pane_name(p: Pane) -> &'static str {
+    PANES.iter().find(|x| x.0 == p).map_or("Settings", |x| x.1)
+}
+
+pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
+    SharedWindowSpec::new("settings", pane_name(ui.settings.pane), (700.0, 560.0), view)
+        .titlebar(Titlebar::new(28.0))
+        .options(WindowOptions { transparent: true, resizable: false, ..Default::default() })
+        .color_scheme(crate::color_scheme(&ui.prefs.theme))
+        .fit_content_height()
+        .on_key_capture(record_key)
+        .on_focus(|ui, focused, tx| {
+            ui.settings.focused = focused;
+            if !focused {
+                commit_pending(ui, tx);
+            }
+        })
+        .on_close(|ui, tx| {
+            commit_pending(ui, tx);
+            ui.settings.focused = false;
+            ui.settings.open = false;
+            ui.settings.window = None;
+            if ui.settings.recording {
+                ui.settings.recording = false;
+                ui.register_hotkey();
+            }
+        })
+}
+
+/// Shortcut recorder: the next key combination with at least one modifier (or an F key) becomes
+/// the global shortcut, in the saved `alt+Space` form.
+fn record_key(ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !ui.settings.recording {
+        return false;
+    }
+    if ev.key == rune::Key::Escape {
+        stop_recording(ui);
+        return true;
+    }
+    if matches!(ev.key, rune::Key::Modifier { .. }) {
+        return true;
+    }
+    let Some(code) = tx.physical_key() else { return true };
+    let code = format!("{code:?}");
+    let m = ev.mods;
+    let mods: Vec<&str> = [(m.ctrl, "ctrl"), (m.alt, "alt"), (m.shift, "shift"), (m.cmd || m.logo, "super")].into_iter().filter(|x| x.0).map(|x| x.1).collect();
+    let fkey = code.starts_with('F') && code[1..].parse::<u8>().is_ok();
+    if mods.is_empty() && !fkey {
+        ui.settings.hotkey_error = Some("Use at least one modifier (⌃ ⌥ ⇧ ⌘), or an F key.".into());
+        return true;
+    }
+    ui.settings.recording = false;
+    let spec = [mods.join("+"), code].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("+");
+    ui.set_pref("hotkey", json!(spec), tx);
+    true
+}
+
+fn stop_recording(ui: &mut Ui) {
+    ui.settings.recording = false;
+    ui.register_hotkey();
+}
+
+// ── Controls, at macOS metrics ───────────────────────────────────────────────
+
+fn group(t: &Theme, key: &str, rows: Vec<El>) -> El {
+    let n = rows.len();
+    let mut g = col().key(key).w_full().radius(10.0).fill(t.group).border(0.5, t.glass_edge);
+    for (i, r) in rows.into_iter().enumerate() {
+        g = g.child(r);
+        if i + 1 < n {
+            g = g.child(el().key(format!("{key}-sep{i}")).h(0.5).mx(12.0).fill(t.sep));
+        }
+    }
+    g
+}
+
+fn heading(t: &Theme, s: &str) -> El {
+    el().key(format!("h-{s}")).pt(18.0).pb(7.0).px(4.0).child(text(s).font(font(size::BODY, 600.0)).color(t.text))
+}
+
+fn note(t: &Theme, s: &str) -> El {
+    label(s, size::CAPTION, t.text2).key(format!("note-{}", s.len())).wrap().w_full().px(4.0).pt(7.0)
+}
+
+/// A row: a label (with an optional caption under it) on the left, a control on the right.
+fn setting(t: &Theme, key: &str, title: &str, caption: Option<&str>, control: El) -> El {
+    let mut lbl = col().grow(1.0).min_w(0.0).gap(2.0).child(text(title).font(font(size::BODY, 400.0)).color(t.text));
+    if let Some(c) = caption {
+        lbl = lbl.child(label(c, size::CAPTION, t.text2).wrap());
+    }
+    row().key(key).w_full().min_h(40.0).px(12.0).py(8.0).gap(14.0).center_y().child(lbl).child(control)
+}
+
+fn push_button(t: &Theme, key: &str, title: &str, primary: bool, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    el().key(key)
+        .role("button")
+        .label(title)
+        .h(24.0)
+        .px(12.0)
+        .radius(6.0)
+        .center()
+        .fill(if primary { t.accent } else { t.button() })
+        .border(0.5, if primary { Color::TRANSPARENT } else { t.glass_edge })
+        .shadow(0.5, 1.0, t.shadow.alpha(0.08))
+        .hover_brightness(1.06)
+        .press(t.press)
+        .on_press_tx(f)
+        .child(text(title).font(font(size::BODY, 400.0)).color(if primary { t.on_accent } else { t.text }))
+}
+
+/// A pop-up button: the current choice with up/down chevrons; opens a native menu.
+fn popup(t: &Theme, key: &str, current: &str, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(current)
+        .h(24.0)
+        .pl(10.0)
+        .pr(5.0)
+        .gap(6.0)
+        .radius(6.0)
+        .center_y()
+        .fill(t.button())
+        .border(0.5, t.glass_edge)
+        .shadow(0.5, 1.0, t.shadow.alpha(0.08))
+        .hover_brightness(1.06)
+        .on_press_tx(f)
+        .child(text(current).font(font(size::BODY, 400.0)).color(t.text))
+        .child(el().size(16.0, 16.0).radius(4.0).center().fill(t.accent).child(glyph(&icons::CHEVRONS, 11.0, t.on_accent)))
+}
+
+fn switch(t: &Theme, key: &str, on: bool, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    let (w, h, k) = (32.0, 19.0, 15.0);
+    let inset = (h - k) / 2.0;
+    el().key(key)
+        .role("switch")
+        .checked(on)
+        .focusable(true)
+        .size(w, h)
+        .radius(h / 2.0)
+        .fill(if on { t.accent } else { t.ctl })
+        .motion(Spring::new(0.25, 0.1))
+        .on_press_tx(f)
+        .child(el().key("knob").size(k, k).absolute(if on { w - k - inset } else { inset }, inset).radius(k / 2.0).fill(Color::WHITE).shadow(0.5, 2.0, Color::BLACK.alpha(0.3)))
+}
+
+fn radio(t: &Theme, on: bool) -> El {
+    let r = el().size(14.0, 14.0).radius(7.0).center();
+    if on { r.fill(t.accent).child(el().size(5.0, 5.0).radius(2.5).fill(Color::WHITE)) } else { r.fill(t.field).border(1.0, t.text3) }
+}
+
+fn checkbox(t: &Theme, on: bool) -> El {
+    let b = el().size(14.0, 14.0).radius(3.5).center();
+    if on { b.fill(t.accent).child(glyph(&icons::TICK, 11.0, Color::WHITE)) } else { b.fill(t.field).border(1.0, t.text3) }
+}
+
+fn field(t: &Theme, edit: &TextEdit, key: &str, placeholder: &str, w: f32) -> El {
+    text_input(edit, font(size::BODY, 400.0))
+        .key(key)
+        .label(placeholder)
+        .single_line()
+        .w(w)
+        .h(24.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(t.field)
+        .border(0.5, t.glass_edge)
+        .focus_ring(3.0, 0.0, t.accent.alpha(0.4))
+        .color(t.text)
+        .placeholder(placeholder, t.text3)
+}
+
+/// A pictured choice (layout, theme), with the accent ring around the chosen one.
+fn choice(t: &Theme, key: &str, title: &str, on: bool, pic: El, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    col()
+        .key(key)
+        .role("radio")
+        .label(title)
+        .checked(on)
+        .gap(7.0)
+        .items_center()
+        .w(136.0)
+        .on_press_tx(f)
+        .child(
+            el().size(132.0, 87.0).radius(11.0).padding(6.0).border(3.0, if on { t.accent } else { Color::TRANSPARENT }).child(
+                el().size(120.0, 75.0)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .child(pic)
+                    // The hairline goes over the art so the thumbnail's edge shows on a light group.
+                    .child(el().absolute(0.0, 0.0).size(120.0, 75.0).radius(8.0).border(1.0, t.glass_edge)),
+            ),
+        )
+        .child(text(title).font(font(size::SMALL, if on { 600.0 } else { 400.0 })).color(t.text))
+}
+
+fn swatch(t: &Theme, name: &str, color: Option<Color>, on: bool) -> El {
+    let title = format!("{}{}", name[..1].to_uppercase(), &name[1..]);
+    let name = name.to_owned();
+    let s = el()
+        .key(format!("sw-{name}"))
+        .role("radio")
+        .label(title.clone())
+        .help(title)
+        .checked(on)
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .center()
+        .border(0.5, Color::BLACK.alpha(0.15))
+        .on_press_tx(move |ui: &mut Ui, tx| ui.set_pref("accent", json!(name), tx));
+    let s = match color {
+        Some(c) => s.fill(c),
+        None => s.conic_gradient(
+            [0.5, 0.5],
+            0.0,
+            [(0.0, rgb(255, 82, 87)), (0.15, rgb(247, 130, 27)), (0.3, rgb(255, 198, 0)), (0.45, rgb(98, 186, 70)), (0.6, rgb(10, 122, 255)), (0.75, rgb(165, 80, 167)), (0.9, rgb(247, 79, 158)), (1.0, rgb(255, 82, 87))],
+        ),
+    };
+    let _ = t;
+    if on { s.child(el().size(6.0, 6.0).radius(3.0).fill(Color::WHITE)) } else { s }
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color {
+    crate::theme::Rgba(r, g, b, 1.0).color()
+}
+
+/// A little window drawn with rectangles, for the layout and theme pictures.
+fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, side: bool) -> El {
+    let dots = row().gap(3.0).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(255, 95, 87))).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(254, 188, 46))).child(el().size(5.0, 5.0).radius(2.5).fill(rgb(40, 200, 64)));
+    let toolbar = row().h(16.0).w_full().px(6.0).gap(10.0).center_y().fill(bar).child(dots).child(el().h(7.0).grow(1.0).mr(20.0).radius(3.5).fill(page));
+    let lines = col().grow(1.0).padding(12.0).gap(6.0).fill(page).child(el().h(5.0).w(44.0).radius(2.5).fill(accent)).child(el().h(4.0).w(60.0).radius(2.0).fill(line)).child(el().h(4.0).w(40.0).radius(2.0).fill(line));
+    let body = if side {
+        row().grow(1.0).w_full().child(col().w(30.0).h_full().padding(4.0).gap(4.0).fill(bar.mix(line, 0.3)).child(el().h(5.0).w_full().radius(2.0).fill(page)).child(el().h(5.0).w_full().radius(2.0).fill(line)).child(el().h(5.0).w_full().radius(2.0).fill(line))).child(lines)
+    } else {
+        col()
+            .grow(1.0)
+            .w_full()
+            .child(row().h(7.0).w_full().px(6.0).gap(3.0).fill(bar).child(el().h(5.0).grow(1.0).radius(1.5).fill(page)).child(el().h(5.0).grow(1.0).radius(1.5).fill(line)).child(el().h(5.0).grow(1.0).radius(1.5).fill(line)))
+            .child(lines)
+    };
+    col().w_full().h_full().fill(bg).child(toolbar).child(body)
+}
+
+// ── The window ───────────────────────────────────────────────────────────────
+
+fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
+    let mut t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    if t.dark {
+        // A deeper tint than the browser's, so the grouped rows stand off the window in dark mode.
+        t.tint = rgb(18, 18, 20).alpha(0.75);
+    }
+    let s = &ui.settings;
+    let mut bar = row().key("bar").w_full().h(56.0).center().gap(2.0).window_drag();
+    for (p, name, ic) in PANES {
+        let on = s.pane == p;
+        bar = bar.child(
+            col()
+                .key(format!("pane-{name}"))
+                .role("tab")
+                .label(name)
+                .checked(on)
+                .w(76.0)
+                .h(50.0)
+                .radius(9.0)
+                .center()
+                .gap(3.0)
+                .fill(if on { t.ctl } else { Color::TRANSPARENT })
+                .hover(if on { t.ctl } else { t.hover })
+                .on_press_tx(move |ui: &mut Ui, tx| {
+                    ui.settings.pane = p;
+                    tx.set_title(name);
+                })
+                .child(glyph(ic, 22.0, if on { t.accent } else { t.text2 }))
+                .child(text(name).font(font(size::CAPTION, 400.0)).color(if on { t.text } else { t.text2 })),
+        );
+    }
+    let body = match s.pane {
+        Pane::General => general(ui, &t),
+        Pane::Appearance => appearance(ui, &t),
+        Pane::Voice => voice(ui, &t),
+        Pane::Assistant => assistant(ui, &t),
+        Pane::Passwords => passwords(ui, &t),
+        Pane::Import => import(ui, &t),
+        Pane::Updates => updates(ui, &t),
+    };
+    col()
+        .key("settings")
+        .w_full()
+        .window_fill(&t, cx.system_reduced_transparency())
+        .child(row().key("title").h(28.0).w_full().center().window_drag().child(text(pane_name(s.pane)).font(font(size::BODY, 600.0)).color(t.text)))
+        .child(bar)
+        .child(el().key("bar-sep").h(0.5).w_full().fill(t.sep))
+        .child(col().key("pane").w_full().px(28.0).pt(4.0).pb(24.0).items_center().child(col().key(format!("pane-body-{}", pane_name(s.pane))).w_full().max_w(600.0).child(body)))
+}
+
+fn general(ui: &Ui, t: &Theme) -> El {
+    let layout = ui.prefs.layout.as_str();
+    let (bg, bar, page, line) = if t.dark { (rgb(28, 28, 30), rgb(58, 58, 60), rgb(44, 44, 46), rgb(72, 72, 74)) } else { (rgb(142, 155, 176), rgb(233, 235, 239), rgb(246, 247, 249), rgb(223, 226, 231)) };
+    let pics = row()
+        .key("layout")
+        .w_full()
+        .center()
+        .gap(22.0)
+        .pt(16.0)
+        .pb(14.0)
+        .child(choice(t, "top", "Tabs on Top", layout == "top", mini_window(bg, bar, page, line, t.accent, false), |ui, tx| ui.set_pref("layout", json!("top"), tx)))
+        .child(choice(t, "side", "Tabs in Sidebar", layout == "side", mini_window(bg, bar, page, line, t.accent, true), |ui, tx| ui.set_pref("layout", json!("side"), tx)));
+    col()
+        .child(heading(t, "Tabs"))
+        .child(group(t, "g-tabs", vec![pics]))
+        .child(note(t, "The sidebar button (⇧⌘L) folds the sidebar into a strip of site icons and back. New tabs open the Start Page, with your Favorites and the sites you visit most."))
+}
+
+fn appearance(ui: &Ui, t: &Theme) -> El {
+    let theme = ui.prefs.theme.as_str();
+    let light = mini_window(rgb(242, 242, 247), rgb(255, 255, 255), rgb(255, 255, 255), rgb(229, 229, 234), t.accent, false);
+    let dark = mini_window(rgb(28, 28, 30), rgb(58, 58, 60), rgb(44, 44, 46), rgb(72, 72, 74), t.accent, false);
+    let auto = row().w_full().h_full().child(el().w(60.0).h_full().clip_rounded(0.0).child(mini_window(rgb(242, 242, 247), rgb(255, 255, 255), rgb(255, 255, 255), rgb(229, 229, 234), t.accent, false).w(120.0))).child(el().w(60.0).h_full().clip_rounded(0.0).child(mini_window(rgb(28, 28, 30), rgb(58, 58, 60), rgb(44, 44, 46), rgb(72, 72, 74), t.accent, false).w(120.0).ml(-60.0)));
+    let pics = row()
+        .key("theme")
+        .w_full()
+        .center()
+        .gap(22.0)
+        .pt(16.0)
+        .pb(14.0)
+        .child(choice(t, "system", "Automatic", theme == "system", auto, |ui, tx| ui.set_pref("theme", json!("system"), tx)))
+        .child(choice(t, "light", "Light", theme == "light", light, |ui, tx| ui.set_pref("theme", json!("light"), tx)))
+        .child(choice(t, "dark", "Dark", theme == "dark", dark, |ui, tx| ui.set_pref("theme", json!("dark"), tx)));
+    let mut swatches = row().key("accent").gap(8.0).center_y().child(swatch(t, "multicolor", None, ui.prefs.accent == "multicolor"));
+    for (name, c) in ACCENTS {
+        swatches = swatches.child(swatch(t, name, Some(c.color()), ui.prefs.accent == name));
+    }
+    col()
+        .child(heading(t, "Theme"))
+        .child(group(t, "g-theme", vec![pics, setting(t, "accent-row", "Accent color", None, swatches)]))
+        .child(note(t, "Pages that support it follow the same light or dark choice."))
+}
+
+fn voice(ui: &Ui, t: &Theme) -> El {
+    let modes = [
+        ("always", "Always listening", "Speak any time; it acts when you pause."),
+        ("toggle", "Toggle with a shortcut", "Press the shortcut to start listening, press it again to stop."),
+        ("push", "Push to talk", "Hold the shortcut while you speak. Letting go sends it right away."),
+    ];
+    let rows = modes
+        .into_iter()
+        .map(|(v, title, caption)| {
+            let on = ui.prefs.mic_mode == v;
+            row()
+                .key(format!("mode-{v}"))
+                .role("radio")
+                .label(title)
+                .checked(on)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(10.0)
+                .on_press_tx(move |ui: &mut Ui, tx| ui.set_pref("mic_mode", json!(v), tx))
+                .child(el().pt(1.0).child(radio(t, on)))
+                .child(col().gap(2.0).child(text(title).font(font(size::BODY, 400.0)).color(t.text)).child(label(caption, size::CAPTION, t.text2)))
+        })
+        .collect();
+    let s = &ui.settings;
+    let help = s.hotkey_error.clone().unwrap_or_else(|| "Works in any app. Click, then press the keys.".into());
+    let shortcut_row = row()
+        .key("shortcut-row")
+        .w_full()
+        .min_h(40.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(14.0)
+        .center_y()
+        .child(col().grow(1.0).gap(2.0).child(text("Keyboard shortcut").font(font(size::BODY, 400.0)).color(t.text)).child(label(help, size::CAPTION, if s.hotkey_error.is_some() { t.red } else { t.text2 })))
+        .child(el().key("rec-wrap").child(
+            el().key("rec")
+                .role("button")
+                .label("Keyboard shortcut")
+                .w(120.0)
+                .h(24.0)
+                .radius(6.0)
+                .center()
+                .fill(t.field)
+                .border(if s.recording { 1.0 } else { 0.5 }, if s.recording { t.accent } else { t.glass_edge })
+                .on_press(|ui: &mut Ui| {
+                    if ui.settings.recording {
+                        stop_recording(ui);
+                    } else {
+                        ui.settings.recording = true;
+                        ui.settings.hotkey_error = None;
+                        ui.pause_hotkey();
+                    }
+                })
+                .child(text(if s.recording { "Type shortcut…".to_owned() } else { crate::hotkey_label(&ui.prefs.hotkey) }).font(font(size::BODY, 500.0)).color(if s.recording { t.accent } else { t.text })),
+        ));
+    col()
+        .child(heading(t, "Microphone"))
+        .child(group(t, "g-mic", rows))
+        .child(el().h(12.0))
+        .child(group(t, "g-shortcut", vec![shortcut_row]))
+        .child(heading(t, "Speech to text"))
+        .child(group(t, "g-speech", backend_rows(ui, t, Backend::Speech)))
+}
+
+fn assistant(ui: &Ui, t: &Theme) -> El {
+    let panel = ui.prefs.panel;
+    let seg = |v: bool, title: &'static str| {
+        let on = panel == v;
+        el().key(format!("seg-{title}"))
+            .role("radio")
+            .label(title)
+            .checked(on)
+            .h(20.0)
+            .px(10.0)
+            .radius(5.0)
+            .center()
+            .fill(if on { if t.dark { rgb(108, 108, 112) } else { Color::WHITE } } else { Color::TRANSPARENT })
+            .shadow(if on { 0.5 } else { 0.0 }, if on { 2.0 } else { 0.0 }, Color::BLACK.alpha(if on { 0.25 } else { 0.0 }))
+            .on_press_tx(move |ui: &mut Ui, tx| ui.set_pref("panel", json!(v), tx))
+            .child(text(title).font(font(size::BODY, 400.0)).color(t.text))
+    };
+    let segmented = row().key("panel-seg").padding(2.0).radius(7.0).fill(t.ctl).child(seg(false, "Floating status")).child(seg(true, "Side panel"));
+    let display = vec![
+        setting(t, "show-as", "Show the assistant as", Some("Floating status takes the place of the address bar while you talk and it works; the panel lets you type and read the whole conversation."), segmented),
+        setting(t, "speak", "Speak answers out loud", None, switch(t, "speak-switch", ui.prefs.speak, |ui, tx| {
+            let v = !ui.prefs.speak;
+            ui.set_pref("speak", json!(v), tx);
+        })),
+    ];
+    let notes = text_input(&ui.settings.notes, font(size::BODY, 400.0).lh(18.0))
+        .key("notes")
+        .label("Notes for the assistant")
+        .w_full()
+        .min_h(96.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(t.group)
+        .border(0.5, t.glass_edge)
+        .focus_ring(3.0, 0.0, t.accent.alpha(0.4))
+        .color(t.text)
+        .placeholder("How your sites work, e.g. “On the stock form, ‘next’ means Save & next.”", t.text3)
+        .on_edit(|ui: &mut Ui| &mut ui.settings.notes)
+        .on_focus_change(|ui: &mut Ui, focused, tx| {
+            if !focused && ui.settings.notes.text != ui.prefs.instructions {
+                let v = ui.settings.notes.text.clone();
+                ui.set_pref("instructions", json!(v), tx);
+            }
+        });
+    col()
+        .child(heading(t, "Display"))
+        .child(group(t, "g-display", display))
+        .child(heading(t, "Intelligence"))
+        .child(group(t, "g-intel", backend_rows(ui, t, Backend::Chat)))
+        .child(heading(t, "Notes for the assistant"))
+        .child(notes)
+        .child(note(t, "Notes are added to every request, so the assistant follows your own words for your own sites."))
+}
+
+/// A backend's rows, drawn from the provider registry: the provider, its model (curated list plus
+/// "Other…" for any ID) and what the provider needs from the user (a key, saved or to type).
+fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
+    let s = &ui.settings;
+    let i = b.index();
+    let (provider_id, model) = b.current(&ui.prefs);
+    let Some(provider) = providers::get(provider_id) else { return Vec::new() };
+    let prefix = ["a", "v"][i];
+    let pick_provider = popup(t, &format!("{prefix}-prov"), provider.name, move |ui, tx| {
+        let items: Vec<(String, String)> = providers::REGISTRY.iter().filter(|p| b.models(p).is_some()).map(|p| (p.id.to_owned(), p.name.to_owned())).collect();
+        let menu = PopupMenu::picker(items, b.current(&ui.prefs).0);
+        tx.popup_menu(menu, format!("{prefix}-prov"), move |ui: &mut Ui, picked, tx| {
+            if let Some(id) = picked {
+                ui.settings.custom[b.index()] = false;
+                ui.set_pref(b.provider_pref(), json!(id), tx);
+                ui.settings.model_ids[b.index()] = TextEdit::new(b.current(&ui.prefs).1);
+            }
+        });
+    });
+    let mut rows = Vec::new();
+    rows.push(setting(t, &format!("{prefix}-prov-row"), "Provider", None, pick_provider));
+    let models = b.models(provider).unwrap_or(&[]);
+    let known = models.iter().find(|m| m.id == model && !s.custom[i]);
+    let pick_model = popup(t, &format!("{prefix}-pick"), known.map_or("Other…", |m| m.name), move |ui, tx| {
+        let (pid, model) = b.current(&ui.prefs);
+        let models = providers::get(pid).and_then(|p| b.models(p)).unwrap_or(&[]);
+        let mut items: Vec<(String, String)> = models.iter().map(|m| (m.id.to_owned(), m.name.to_owned())).collect();
+        items.push((String::new(), "Other…".into()));
+        let selected = if ui.settings.custom[b.index()] { String::new() } else { model.to_owned() };
+        tx.popup_menu(PopupMenu::picker(items, &selected), format!("{prefix}-pick"), move |ui: &mut Ui, picked, tx| match picked {
+            Some("") => {
+                ui.settings.custom[b.index()] = true;
+                tx.focus_when_shown(format!("{prefix}-model"), true);
+            }
+            Some(id) => {
+                ui.settings.custom[b.index()] = false;
+                ui.settings.model_ids[b.index()] = TextEdit::new(id);
+                ui.set_pref(b.model_pref(), json!(id), tx);
+            }
+            None => {}
+        });
+    });
+    rows.push(setting(t, &format!("{prefix}-model-row"), "Model", Some(known.map_or("Not on the list: enter its ID below.", |m| m.note)), pick_model));
+    if known.is_none() {
+        rows.push(setting(
+            t,
+            &format!("{prefix}-custom-row"),
+            "Model ID",
+            Some(b.custom_help()),
+            field(t, &s.model_ids[i], &format!("{prefix}-model"), "provider/model", 260.0)
+                .on_edit(move |ui: &mut Ui| &mut ui.settings.model_ids[b.index()])
+                .on_submit(move |ui: &mut Ui, tx| commit_model(ui, b, tx))
+                .on_focus_change(move |ui: &mut Ui, focused, tx| {
+                    if !focused {
+                        commit_model(ui, b, tx);
+                    }
+                }),
+        ));
+    }
+    for setting_def in provider.settings {
+        let id = format!("{}.{}", provider.id, setting_def.name);
+        let filled = !ui.prefs.setting(provider.id, setting_def.name).is_empty();
+        let key = format!("{prefix}-cred-{}", setting_def.name);
+        let control = if filled && !s.changing.contains(&id) {
+            let id2 = id.clone();
+            let key2 = key.clone();
+            row().key(format!("{key}-saved")).gap(10.0).center_y().child(label("•••••••• Saved", size::BODY, t.text2)).child(push_button(t, &format!("{key}-change"), "Change…", false, move |ui, tx| {
+                ui.settings.changing.insert(id2.clone());
+                tx.focus_when_shown(key2.clone(), true);
+            }))
+        } else {
+            let empty = TextEdit::new("");
+            let edit = s.creds.get(&id).unwrap_or(&empty);
+            let (id_edit, id_submit, id_blur) = (id.clone(), id.clone(), id.clone());
+            field(t, edit, &key, setting_def.placeholder, 260.0)
+                .secure()
+                .on_edit(move |ui: &mut Ui| ui.settings.creds.entry(id_edit.clone()).or_insert_with(|| TextEdit::new("")))
+                .on_submit(move |ui: &mut Ui, tx| commit_cred(ui, &id_submit, tx))
+                .on_focus_change(move |ui: &mut Ui, focused, tx| {
+                    if !focused {
+                        commit_cred(ui, &id_blur, tx);
+                    }
+                })
+        };
+        rows.push(setting(t, &format!("{key}-row"), setting_def.label, Some(if filled { "Stored only on this Mac." } else { setting_def.help }), control));
+    }
+    rows
+}
+
+/// Saves what's typed in Settings but not committed yet: a focused field gets no blur when the
+/// window closes or loses focus.
+fn commit_pending(ui: &mut Ui, tx: &mut Tx) {
+    if ui.settings.notes.text != ui.prefs.instructions {
+        let v = ui.settings.notes.text.clone();
+        ui.set_pref("instructions", json!(v), tx);
+    }
+    for b in [Backend::Chat, Backend::Speech] {
+        if ui.settings.custom[b.index()] {
+            commit_model(ui, b, tx);
+        }
+    }
+    let ids: Vec<String> = ui.settings.creds.keys().cloned().collect();
+    for id in ids {
+        commit_cred(ui, &id, tx);
+    }
+}
+
+fn commit_model(ui: &mut Ui, b: Backend, tx: &mut Tx) {
+    let v = ui.settings.model_ids[b.index()].text.trim().to_owned();
+    if v != b.current(&ui.prefs).1 {
+        ui.set_pref(b.model_pref(), json!(v), tx);
+    }
+}
+
+/// Saves a typed provider setting ("provider.setting"); an empty field changes nothing.
+fn commit_cred(ui: &mut Ui, id: &str, tx: &mut Tx) {
+    let Some((provider, name)) = id.split_once('.') else { return };
+    let v = ui.settings.creds.get(id).map(|e| e.text.trim().to_owned()).unwrap_or_default();
+    if v.is_empty() {
+        return;
+    }
+    ui.settings.creds.remove(id);
+    ui.settings.changing.remove(id);
+    ui.set_pref("provider_setting", json!({"provider": provider, "name": name, "value": v}), tx);
+}
+
+fn passwords(ui: &Ui, t: &Theme) -> El {
+    let s = &ui.settings;
+    let all = s.logins.clone().unwrap_or_default();
+    let count = if all.is_empty() { String::new() } else { format!("({})", all.len()) };
+    let mut out = col().child(
+        row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).child(text("Saved passwords").font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2)),
+    );
+    let bare = |o: &str| o.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").to_owned();
+    let list: El = if s.logins.is_none() {
+        col().key("pw-loading").w_full().padding(26.0).center().child(label("Reading the Keychain…", size::BODY, t.text2))
+    } else if all.is_empty() {
+        col()
+            .key("pw-empty")
+            .w_full()
+            .padding(26.0)
+            .gap(14.0)
+            .center()
+            .child(label("No saved passwords yet.", size::BODY, t.text2))
+            .child(push_button(t, "to-import", "Import from Chrome…", false, |ui, tx| {
+                ui.settings.pane = Pane::Import;
+                tx.set_title("Import");
+            }))
+    } else {
+        out = out.child(field(t, &s.search, "loginsearch", "Search", 600.0).w_full().mb(10.0).on_edit(|ui: &mut Ui| &mut ui.settings.search));
+        let q = s.search.text.trim().to_lowercase();
+        let mut shown: Vec<(String, String)> = all.iter().filter(|(o, u)| q.is_empty() || o.to_lowercase().contains(&q) || u.to_lowercase().contains(&q)).cloned().collect();
+        shown.sort_by_key(|(o, _)| bare(o));
+        if shown.is_empty() {
+            col().key("pw-nomatch").w_full().padding(26.0).center().child(label("No matches.", size::BODY, t.text2))
+        } else {
+            let rows: Vec<El> = shown
+                .into_iter()
+                .enumerate()
+                .map(|(i, (origin, user))| {
+                    let host = bare(&origin);
+                    let letter = host.chars().next().unwrap_or('?').to_uppercase().to_string();
+                    let hue = host.chars().fold(7u32, |a, c| (a * 31 + c as u32) % 360);
+                    let (o2, u2) = (origin.clone(), user.clone());
+                    row()
+                        .key(format!("login{i}"))
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(12.0)
+                        .center_y()
+                        .hover_group()
+                        .child(el().size(28.0, 28.0).radius(7.0).center().fill(letter_tile(hue)).child(text(letter).font(font(13.0, 600.0)).color(Color::WHITE)))
+                        .child(col().grow(1.0).min_w(0.0).child(text(host).font(font(size::BODY, 500.0)).color(t.text).truncate()).child(label(if user.is_empty() { "(no username)".to_owned() } else { user }, size::CAPTION, t.text2)))
+                        .child(
+                            el().key("del")
+                                .role("button")
+                                .label("Delete")
+                                .help("Delete")
+                                .size(26.0, 26.0)
+                                .radius(6.0)
+                                .center()
+                                .hover(t.hover)
+                                .on_press(move |ui: &mut Ui| remove_login(ui, o2.clone(), u2.clone()))
+                                .child(glyph(&icons::TRASH, 15.0, t.text2)),
+                        )
+                })
+                .collect();
+            let mut g = col().key("logins").w_full();
+            let n = rows.len();
+            for (i, r) in rows.into_iter().enumerate() {
+                g = g.child(r);
+                if i + 1 < n {
+                    g = g.child(el().h(0.5).ml(52.0).mr(12.0).fill(t.sep));
+                }
+            }
+            g
+        }
+    };
+    out.child(col().key("g-logins").w_full().max_h(380.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
+        .child(note(t, "Passwords live in your macOS Keychain. The assistant can sign you in (“sign me in”) but never sees a password; it only fills the form."))
+}
+
+fn letter_tile(hue: u32) -> Color {
+    // Same hue rule as the tab icons' letter tiles.
+    let h = hue as f32;
+    let (s, l) = (0.45f32, 0.52f32);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let e = |v: f32| ((v + m) * 255.0).round() as u8;
+    rgb(e(r), e(g), e(b))
+}
+
+fn remove_login(ui: &mut Ui, origin: String, username: String) {
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = vault::remove(&origin, &username) {
+            eprintln!("[vault] {e}");
+        }
+        crate::refresh_logins(&shared);
+    });
+}
+
+fn import(ui: &Ui, t: &Theme) -> El {
+    let s = &ui.settings;
+    let current = s.profiles.get(s.profile).map_or("Chrome not found".to_owned(), |p| p.name.clone());
+    let picker = popup(t, "profile", &current, |ui, tx| {
+        let items: Vec<(String, String)> = ui.settings.profiles.iter().enumerate().map(|(i, p)| (i.to_string(), p.name.clone())).collect();
+        let menu = PopupMenu::picker(items, &ui.settings.profile.to_string());
+        tx.popup_menu(menu, "profile", |ui: &mut Ui, picked, _| {
+            if let Some(i) = picked.and_then(|p| p.parse().ok()) {
+                ui.settings.profile = i;
+            }
+        });
+    });
+    let mut rows = vec![setting(t, "profile-row", "Profile", None, picker)];
+    for (i, (_, title)) in IMPORTS.iter().enumerate() {
+        let on = s.import[i];
+        rows.push(
+            row()
+                .key(format!("check-{i}"))
+                .role("checkbox")
+                .label(*title)
+                .checked(on)
+                .w_full()
+                .min_h(36.0)
+                .px(12.0)
+                .gap(9.0)
+                .center_y()
+                .on_press(move |ui: &mut Ui| ui.settings.import[i] = !ui.settings.import[i])
+                .child(checkbox(t, on))
+                .child(text(*title).font(font(size::BODY, 400.0)).color(t.text)),
+        );
+    }
+    let status = match (&s.import_status, s.importing) {
+        (_, true) if s.import[2] || s.import[3] => label("Waiting for Keychain permission…", size::CAPTION, t.text2),
+        (_, true) => label("Importing…", size::CAPTION, t.text2),
+        (Some((ok, msg)), _) => label(msg.clone(), size::CAPTION, if *ok { t.green } else { t.red }).wrap(),
+        _ => el(),
+    };
+    let can = !s.importing && !s.profiles.is_empty() && s.import.iter().any(|x| *x);
+    rows.push(
+        row()
+            .key("import-row")
+            .w_full()
+            .min_h(40.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(14.0)
+            .center_y()
+            .child(col().grow(1.0).min_w(0.0).child(status))
+            .child(push_button(t, "impbtn", "Import", true, start_import).dim(if can { 1.0 } else { 0.4 })),
+    );
+    col()
+        .child(heading(t, "Import from Google Chrome"))
+        .child(group(t, "g-import", rows))
+        .child(note(t, "Passwords and sign-ins are encrypted by Chrome. macOS will ask for permission to use “Chrome Safe Storage” from your Keychain — choose Allow."))
+}
+
+/// Imports in the background (reading Chrome's key waits on a Keychain prompt); cookies come back
+/// to the UI thread because WebKit's cookie store lives there.
+fn start_import(ui: &mut Ui, _tx: &mut Tx) {
+    let s = &mut ui.settings;
+    if s.importing || !s.import.iter().any(|x| *x) {
+        return;
+    }
+    let Some(profile) = s.profiles.get(s.profile).cloned() else { return };
+    s.importing = true;
+    s.import_status = None;
+    let [bookmarks, history, passwords, cookies] = s.import;
+    let shared = ui.shared.clone();
+    let library = shared.library.clone();
+    std::thread::spawn(move || {
+        let mut done: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        let plural = |n: usize, one: &str, many: &str| format!("{} {}", crate::fmt_count(n), if n == 1 { one } else { many });
+        if bookmarks {
+            match chrome::bookmarks(&profile) {
+                Ok(b) => {
+                    let n = library.lock().unwrap().import_favorites(b.into_iter().map(|b| library::Favorite { title: b.title, url: b.url }).collect());
+                    done.push(plural(n, "favorite", "favorites"));
+                }
+                Err(e) => failed.push(format!("bookmarks ({e})")),
+            }
+        }
+        if history {
+            match chrome::history(&profile, 5000) {
+                Ok(h) => {
+                    let visits = h.into_iter().map(|v| library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect();
+                    let n = library.lock().unwrap().import_history(visits);
+                    done.push(plural(n, "history item", "history items"));
+                    // Chrome's cached icons for the sites the start page will show.
+                    let hosts = library.lock().unwrap().frequent_hosts(40);
+                    if let Ok(icons) = chrome::favicons(&profile, &hosts) {
+                        library.lock().unwrap().import_icons(icons);
+                    }
+                }
+                Err(e) => failed.push(format!("history ({e})")),
+            }
+        }
+        library.lock().unwrap().save();
+        let mut pending_cookies = None;
+        if passwords || cookies {
+            match chrome::safe_storage_key() {
+                Err(e) => failed.push(format!("passwords and sign-ins ({e})")),
+                Ok(key) => {
+                    if passwords {
+                        match chrome::passwords(&profile, &key).and_then(vault::merge) {
+                            Ok((added, updated)) => done.push(plural(added + updated, "password", "passwords")),
+                            Err(e) => failed.push(format!("passwords ({e})")),
+                        }
+                    }
+                    if cookies {
+                        match chrome::cookies(&profile, &key) {
+                            Ok(c) => pending_cookies = Some(c.iter().map(chrome::CookieRecord::to_cookie).collect::<Vec<_>>()),
+                            Err(e) => failed.push(format!("sign-ins ({e})")),
+                        }
+                    }
+                }
+            }
+        }
+        let mut text = if done.is_empty() { String::new() } else { format!("Imported {}", done.join(", ")) };
+        if !failed.is_empty() {
+            text.push_str(&format!("{}Couldn't import {}.", if text.is_empty() { "" } else { ". " }, failed.join("; ")));
+        }
+        let ok = failed.is_empty();
+        let inner = Arc::clone(&shared);
+        shared.ui(move |ui, _| {
+            let text = match pending_cookies {
+                Some(c) => {
+                    let set = crate::web::set_cookies(&c);
+                    format!("{}{}{} sign-ins.", text, if text.is_empty() { "Imported " } else { ", " }, crate::fmt_count(set))
+                }
+                None if text.is_empty() => "Nothing to import.".into(),
+                None if ok => format!("{text}."),
+                None => text,
+            };
+            ui.settings.importing = false;
+            ui.settings.import_status = Some((ok, text));
+            ui.refresh_favorites();
+            crate::refresh_logins(&inner);
+        });
+    });
+}
+
+fn updates(ui: &Ui, t: &Theme) -> El {
+    let mut app = row().key("app").w_full().px(14.0).py(16.0).gap(14.0).center_y();
+    if let Some(p) = &ui.settings.icon {
+        app = app.child(el().size(56.0, 56.0).pixels(p));
+    }
+    app = app.child(col().gap(2.0).child(text("Voice Browser").font(font(size::TITLE, 600.0)).color(t.text)).child(label(format!("Version {}", crate::VERSION), size::SMALL, t.text2)));
+    let status = if ui.update_text.is_empty() { "Not checked yet.".to_owned() } else { ui.update_text.clone() };
+    let color = match ui.update_state {
+        UpdateState::Error => t.red,
+        UpdateState::Ready => t.green,
+        _ => t.text2,
+    };
+    let mut actions = row().gap(8.0).center_y().child(push_button(t, "upcheck", "Check Now", false, |ui, _| ui.check_updates(true)));
+    if ui.update_state == UpdateState::Ready {
+        actions = actions.child(push_button(t, "upinstall", "Restart to Update", true, |ui, tx| ui.install_update(tx)));
+    }
+    let rows = vec![
+        app,
+        setting(t, "auto", "Install updates automatically", Some("Updates come from the project’s GitHub releases and are checked for a valid signature."), switch(t, "auto-switch", ui.prefs.auto_update, |ui, tx| {
+            let v = !ui.prefs.auto_update;
+            ui.set_pref("auto_update", json!(v), tx);
+        })),
+        row().key("up-row").w_full().min_h(40.0).px(12.0).py(8.0).gap(14.0).center_y().child(col().grow(1.0).min_w(0.0).child(label(status, size::CAPTION, color).wrap())).child(actions),
+    ];
+    col().pt(18.0).child(group(t, "g-updates", rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt(pane: Pane) -> rune::Runtime<Ui> {
+        let mut ui = Ui::headless();
+        ui.settings.pane = pane;
+        ui.settings.prepare(&ui.prefs.clone());
+        let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn typed_notes_are_saved_when_settings_loses_focus_without_a_blur() {
+        let mut r = rt(Pane::Assistant);
+        r.state.settings.notes = TextEdit::new("On the stock form, next means Save & next.");
+        r.update(|ui, tx| commit_pending(ui, tx));
+        assert_eq!(r.state.prefs.instructions, "On the stock form, next means Save & next.");
+    }
+
+    #[test]
+    fn the_model_menu_picks_a_listed_model_or_takes_any_id() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-pick");
+        r.frame(0.1);
+        assert!(r.popup_menu().is_some(), "the model menu opens");
+        r.resolve_popup(Some("anthropic/claude-haiku-5.5")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.model, "anthropic/claude-haiku-5.5");
+        assert!(r.find("a-model").is_none(), "a listed model needs no ID field");
+
+        r.click("a-pick");
+        r.frame(0.3);
+        r.resolve_popup(Some("")).unwrap();
+        r.frame(0.4);
+        assert!(r.find("a-model").is_some(), "Other… shows the model ID field");
+    }
+
+    #[test]
+    fn both_panes_show_their_provider_and_the_providers_key() {
+        let r = rt(Pane::Assistant);
+        assert!(r.find("a-prov").is_some() && r.find("a-cred-key").is_some());
+        let r = rt(Pane::Voice);
+        assert!(r.find("v-prov").is_some() && r.find("v-pick").is_some() && r.find("v-cred-key").is_some());
+    }
+
+    #[test]
+    fn a_typed_key_is_saved_under_its_provider_and_the_field_empties() {
+        let mut r = rt(Pane::Assistant);
+        r.update(|ui, tx| {
+            ui.settings.creds.insert("openrouter.key".into(), TextEdit::new(" sk-or-test "));
+            commit_cred(ui, "openrouter.key", tx);
+        });
+        r.frame(0.1);
+        assert_eq!(r.state.prefs.setting("openrouter", "key"), "sk-or-test");
+        assert!(r.state.settings.creds.is_empty());
+        assert!(r.find("a-cred-key-change").is_some(), "the saved key shows as Saved with Change…");
+    }
+}
