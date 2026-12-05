@@ -122,7 +122,7 @@ mod webkit {
         check("the fixture lists its controls", signin >= 0 && go >= 0 && before["elements"].as_array().unwrap().len() >= 5);
 
         let wait = page.eval(&format!("aim({signin})")).as_i64().unwrap();
-        check("aiming waits for the glide (300 ms, or 120 ms with Reduce Motion)", wait == 300 || wait == 120);
+        check("aiming waits for the glide (200 to 320 ms, or 120 ms with Reduce Motion)", (200..=320).contains(&wait) || wait == 120);
         check("the overlay is in the page", page.eval("document.querySelectorAll('vb-assistant').length") == 1);
         check("the glow is on", page.eval("window.__vbHands.glow.classList.contains('on')") == true);
 

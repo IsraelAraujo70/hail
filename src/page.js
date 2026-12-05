@@ -154,7 +154,6 @@ function click(i) {
 // inline !important no page stylesheet outranks), so the user's clicks, elementFromPoint and the
 // snapshot never meet it; it has no text; and after it's added nothing outside the shadow root
 // changes, so pageState's MutationObserver never sees it move. Its state is in window.__vbHands.
-const GLIDE_MS = 300;
 const HANDS_CSS = `
 * { pointer-events: none !important; box-sizing: border-box; }
 .glow { position: fixed; inset: 0; opacity: 0; transition: opacity .25s ease;
@@ -223,14 +222,16 @@ function aim(i) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
   // The first time, it drifts in from below and to the right, toward where you are.
   const from = h.x == null ? [x + 60, y + 80] : [h.x, h.y];
+  // 200 ms for the next field down a form, up to 320 ms across the page: short, so it stays fast.
+  const glide = Math.round(200 + Math.min(120, Math.hypot(x - from[0], y - from[1]) * 0.3));
   const to = 'translate(' + x + 'px,' + y + 'px)';
   h.cursor.style.transform = to;
   h.cursor.style.opacity = '1';
-  if (!still) h.cursor.animate([{ transform: 'translate(' + from[0] + 'px,' + from[1] + 'px)' }, { transform: to }], { duration: GLIDE_MS, easing: 'cubic-bezier(.3,.7,.2,1)' });
+  if (!still) h.cursor.animate([{ transform: 'translate(' + from[0] + 'px,' + from[1] + 'px)' }, { transform: to }], { duration: glide, easing: 'cubic-bezier(.3,.7,.2,1)' });
   h.x = x;
   h.y = y;
   // With Reduce Motion it doesn't travel; the ring still fades in before the action.
-  return still ? 120 : GLIDE_MS;
+  return still ? 120 : glide;
 }
 
 // Whether you clicked or typed in the page since the assistant put its hands on it.
