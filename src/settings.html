@@ -34,7 +34,7 @@
   h4:first-child { margin-top: 0; }
   .group { border-radius: 12px; background: var(--group); box-shadow: inset 0 0 0 .5px var(--edge); }
   .row { min-height: 46px; display: flex; align-items: center; gap: 14px; padding: 9px 14px; }
-  .row + .row { border-top: .5px solid var(--sep); }
+  .row + .row, .creds > .row:first-child { border-top: .5px solid var(--sep); }
   .row .lbl { flex: 1; min-width: 0; }
   .row .lbl small { display: block; color: var(--text-2); font-size: 11.5px; margin-top: 2px; }
   .note { color: var(--text-2); font-size: 11.5px; margin: 7px 4px 0; line-height: 1.45; }
@@ -146,6 +146,13 @@
     <div class="group" style="margin-top:12px">
       <div class="row"><div class="lbl">Keyboard shortcut<small id="hkhelp">Works in any app. Click, then press the keys.</small></div><button class="field" id="rec"></button></div>
     </div>
+    <h4>Speech to text</h4>
+    <div class="group">
+      <div class="row"><div class="lbl">Provider</div><select class="field" id="v-prov"></select></div>
+      <div class="row"><div class="lbl">Model<small id="v-info"></small></div><select class="field" id="v-pick"></select></div>
+      <div class="row" id="v-customrow"><div class="lbl">Model ID<small>Any speech model this provider offers.</small></div><input class="field" id="v-model" spellcheck="false"></div>
+      <div class="creds" id="v-creds"></div>
+    </div>
   </section>
 
   <section class="pane" id="assistant">
@@ -157,11 +164,10 @@
     </div>
     <h4>Intelligence</h4>
     <div class="group">
-      <div class="row"><div class="lbl">Model<small id="modelinfo"></small></div><select class="field" id="modelpick"></select></div>
-      <div class="row" id="customrow"><div class="lbl">Model ID<small>Any OpenRouter model that supports tool calling.</small></div><input class="field" id="model" spellcheck="false" placeholder="provider/model"></div>
-      <div class="row"><div class="lbl">OpenRouter key<small id="keyinfo">Stored only on this Mac.</small></div>
-        <span id="keysaved" class="status">•••••••• Saved</span><button class="pb" id="keychange">Change…</button>
-        <input class="field" id="key" type="password" spellcheck="false" placeholder="sk-or-…"></div>
+      <div class="row"><div class="lbl">Provider</div><select class="field" id="a-prov"></select></div>
+      <div class="row"><div class="lbl">Model<small id="a-info"></small></div><select class="field" id="a-pick"></select></div>
+      <div class="row" id="a-customrow"><div class="lbl">Model ID<small>Any model of this provider that supports tool calling.</small></div><input class="field" id="a-model" spellcheck="false" placeholder="provider/model"></div>
+      <div class="creds" id="a-creds"></div>
     </div>
     <h4>Notes for the assistant</h4>
     <div><textarea class="field notes" id="notes" spellcheck="false" placeholder="How your sites work, e.g. “On the stock form, ‘next’ means Save & next.”"></textarea></div>
@@ -236,26 +242,74 @@ $$('#accent .sw').forEach((b) => b.addEventListener('click', () => pref('accent'
 $$('#micmode .mode').forEach((b) => b.addEventListener('click', () => pref('mic_mode', b.dataset.v)));
 $$('#panel button').forEach((b) => b.addEventListener('click', () => pref('panel', b.dataset.v === 'true')));
 ['speak', 'auto_update'].forEach((k) => $('#' + k).addEventListener('click', () => pref(k, !C[k])));
-// Curated models (checked to support tool calling on OpenRouter); "Other…" takes any ID.
-const MODELS = [
-  ['deepseek/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash', 'Fastest. The default.'],
-  ['anthropic/claude-haiku-5.5', 'Claude Haiku 5.5', 'Fast and careful.'],
-  ['openai/gpt-5.6-luna-pro', 'GPT-5.6 Luna Pro', 'Fast, good at forms.'],
-  ['google/gemini-4-hydrogen', 'Gemini 4 Hydrogen', 'Balanced.'],
-  ['anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5', 'Smartest. Slower and pricier.'],
+// The assistant's and speech-to-text's provider, model and credentials are drawn from the registry
+// the app sends in its config; `kind` is which side of a provider the pane uses.
+const BACKENDS = [
+  { id: 'a', kind: 'chat', provider: 'agent_provider', model: 'model', custom: false },
+  { id: 'v', kind: 'speech', provider: 'voice_provider', model: 'voice_model', custom: false },
 ];
-$('#modelpick').innerHTML = MODELS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('') + '<option value="">Other…</option>';
-let customModel = false;
-$('#modelpick').addEventListener('change', () => {
-  const v = $('#modelpick').value;
-  customModel = !v;
-  if (v) pref('model', v); else { render(); $('#model').focus(); }
-});
-$('#model').addEventListener('change', () => pref('model', $('#model').value));
-let changingKey = false;
-$('#keychange').addEventListener('click', () => { changingKey = true; render(); $('#key').focus(); });
+const provider = (id) => (C.registry || []).find((p) => p.id === id);
+for (const b of BACKENDS) {
+  $(`#${b.id}-prov`).addEventListener('change', () => { b.custom = false; pref(b.provider, $(`#${b.id}-prov`).value); });
+  $(`#${b.id}-pick`).addEventListener('change', () => {
+    const v = $(`#${b.id}-pick`).value;
+    b.custom = !v;
+    if (v) pref(b.model, v); else { render(); $(`#${b.id}-model`).focus(); }
+  });
+  $(`#${b.id}-model`).addEventListener('change', () => pref(b.model, $(`#${b.id}-model`).value));
+}
+const changing = {};
+function renderCreds(box, p) {
+  if (box.dataset.p !== p.id) {
+    box.dataset.p = p.id;
+    box.innerHTML = p.settings.map((s) => `<div class="row" data-s="${esc(s.name)}"><div class="lbl">${esc(s.label)}<small>Stored only on this Mac.</small></div>
+      <span class="status">•••••••• Saved</span><button class="pb">Change…</button><input class="field" type="password" spellcheck="false" placeholder="${esc(s.placeholder)}"></div>`).join('');
+    box.querySelectorAll('.row').forEach((row) => {
+      const input = row.querySelector('input'), id = p.id + '.' + row.dataset.s;
+      row.querySelector('button').addEventListener('click', () => { changing[id] = true; render(); input.focus(); });
+      input.addEventListener('change', () => {
+        if (!input.value.trim()) return;
+        send({ type: 'pref', name: 'provider_setting', value: { provider: p.id, name: row.dataset.s, value: input.value.trim() } });
+        input.value = '';
+        changing[id] = false;
+      });
+    });
+  }
+  box.querySelectorAll('.row').forEach((row) => {
+    const s = p.settings.find((x) => x.name === row.dataset.s);
+    const filled = !!(C.providers && C.providers[p.id] && C.providers[p.id][s.name]);
+    const editing = changing[p.id + '.' + s.name] || !filled;
+    row.querySelector('input').style.display = editing ? '' : 'none';
+    row.querySelector('.status').style.display = row.querySelector('button').style.display = editing ? 'none' : '';
+    row.querySelector('small').textContent = filled ? 'Stored only on this Mac.' : s.help;
+  });
+}
+function renderBackend(b) {
+  const el = (n) => $(`#${b.id}-${n}`);
+  const offers = (C.registry || []).filter((p) => p[b.kind]);
+  const sel = C[b.provider];
+  const sig = offers.map((p) => p.id).join();
+  if (el('prov').dataset.sig !== sig) {
+    el('prov').dataset.sig = sig;
+    el('prov').innerHTML = offers.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  }
+  el('prov').value = sel;
+  const p = provider(sel);
+  if (!p) return;
+  const models = p[b.kind].models;
+  const psig = sel + models.map((m) => m.id).join();
+  if (el('pick').dataset.sig !== psig) {
+    el('pick').dataset.sig = psig;
+    el('pick').innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.name)}</option>`).join('') + '<option value="">Other…</option>';
+  }
+  if (document.activeElement !== el('model')) el('model').value = C[b.model] || '';
+  const known = models.find((m) => m.id === C[b.model]);
+  el('pick').value = known && !b.custom ? C[b.model] : '';
+  el('customrow').style.display = known && !b.custom ? 'none' : '';
+  el('info').textContent = known && !b.custom ? known.note : 'Not on the list: enter its ID below.';
+  renderCreds(el('creds'), p);
+}
 $('#notes').addEventListener('change', () => pref('instructions', $('#notes').value));
-$('#key').addEventListener('change', () => { if ($('#key').value.trim()) { send({ type: 'pref', name: 'key', value: $('#key').value.trim() }); $('#key').value = ''; changingKey = false; } });
 
 // Shortcut recorder: the next key combination with at least one modifier becomes the shortcut.
 const hk = (h) => (h || '').split('+').map((p) => ({ alt: '⌥', shift: '⇧', ctrl: '⌃', control: '⌃', super: '⌘', cmd: '⌘' }[p.toLowerCase()] || p.replace(/^Key|^Digit/, ''))).join('');
@@ -296,16 +350,8 @@ function render() {
   $('#auto_update').classList.toggle('on', !!C.auto_update);
   $('#rec').textContent = recording ? 'Type shortcut…' : hk(C.hotkey);
   $('#rec').classList.toggle('recording', recording);
-  if (document.activeElement !== $('#model')) $('#model').value = C.model || '';
-  const known = MODELS.find((m) => m[0] === C.model);
-  $('#modelpick').value = known && !customModel ? C.model : '';
-  $('#customrow').style.display = known && !customModel ? 'none' : '';
-  $('#modelinfo').textContent = known && !customModel ? known[2] : 'Not on the list: enter its ID below.';
-  const editingKey = changingKey || !C.hasKey;
-  $('#key').style.display = editingKey ? '' : 'none';
-  $('#keysaved').style.display = $('#keychange').style.display = editingKey ? 'none' : '';
+  BACKENDS.forEach(renderBackend);
   if (document.activeElement !== $('#notes')) $('#notes').value = C.instructions || '';
-  $('#keyinfo').textContent = C.hasKey ? 'Stored only on this Mac.' : 'Required. Get one at openrouter.ai/keys.';
   document.documentElement.style.setProperty('--accent', ACCENTS[C.accent] || 'AccentColor');
 }
 let LOGINS = [];
