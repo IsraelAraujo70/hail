@@ -1319,7 +1319,9 @@ fn address(ui: &Ui, t: &Theme) -> El {
                     .on_input_change(|ui: &mut Ui, _| ui.address_changed())
                     .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| ui.address_key(ev, tx))
                     .on_focus_change(|ui: &mut Ui, focused, _| {
-                        if !focused && ui.addr_focus {
+                        if focused {
+                            web::focus_chrome();
+                        } else if ui.addr_focus {
                             ui.end_address();
                         }
                     }),
@@ -1706,6 +1708,12 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
                 .color(t.text)
                 .placeholder("Ask, or tell it what to do", t.text2)
                 .on_edit(|ui: &mut Ui| &mut ui.composer)
+                // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
+                .on_focus_change(|_: &mut Ui, focused, _| {
+                    if focused {
+                        web::focus_chrome();
+                    }
+                })
                 .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.key == Key::Enter && !ev.mods.shift {
                         ui.submit(tx);
@@ -1894,6 +1902,12 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("rail", |ui| {
         demo_tabs(ui);
         ui.prefs.layout = "side".into();
+    }),
+    ("rail-panel", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.panel = true;
+        demo_log(ui);
     }),
     ("hud-listening", |ui| {
         demo_tabs(ui);
@@ -2086,3 +2100,4 @@ mod tests {
         assert_ne!(letter_color("github.com"), letter_color("news.ycombinator.com"));
     }
 }
+
