@@ -16,6 +16,7 @@ mod config;
 mod library;
 mod mascot;
 mod media;
+mod memory;
 mod providers;
 mod settings;
 mod theme;
