@@ -44,6 +44,22 @@ jobs:
           (for i in $(seq 1 25); do sleep 4; screencapture -x "e2e/stock-$(printf %02d $i).png" || true; done) &
           scripts/e2e-stock.sh "dist/Hail.app/Contents/MacOS/voice-browser" | tee e2e/stock.log
 
+      - name: Quitting through AppKit (what ⌘Q and the Dock send) ends cleanly
+        run: |
+          reports() { ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i voice-browser | sort; }
+          before=$(reports)
+          VOICE_BROWSER_BACKGROUND=1 "dist/Hail.app/Contents/MacOS/voice-browser" > quit.log 2>&1 &
+          pid=$!
+          sleep 12
+          osascript -e 'tell application id "dev.voicebrowser.app" to quit'
+          for i in $(seq 1 40); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+          if kill -0 $pid 2>/dev/null; then cat quit.log; kill -9 $pid; echo "still running 20 s after the quit"; exit 1; fi
+          wait $pid && code=0 || code=$?
+          sleep 5
+          new=$(comm -13 <(echo "$before") <(reports))
+          echo "exit $code, new crash reports: ${new:-none}"
+          test "$code" = 0 && test -z "$new"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -87,20 +103,9 @@ jobs:
             for r in $new; do cp ~/Library/Logs/DiagnosticReports/$r probe/; done
           }
           run panic env VB_PROBE=panic $bin
-          for c in ok empty-name empty-value empty-path empty-host host-no-dot ip-host localhost session far-future past value-semicolon value-quote value-unicode value-newline name-space name-equals samesite-none partitioned-host; do
+          for c in ok empty-name empty-value empty-path empty-host host-no-dot ip-host localhost session far-future past value-semicolon value-quote value-unicode value-newline name-space name-equals samesite-none partitioned-host value-cr value-tab value-ctrl value-del value-long name-newline name-semicolon path-newline host-newline; do
             run "cookie-$c" env VB_PROBE=cookie:$c $bin
           done
-          # A plain quit through AppKit (what ⌘Q and the Dock's Quit send).
-          VOICE_BROWSER_BACKGROUND=1 $bin > probe/quit.log 2>&1 &
-          pid=$!
-          sleep 10
-          before=$(reports)
-          osascript -e 'tell application "System Events" to set p to first process whose unix id is '$pid -e 'tell application "System Events" to set n to name of p' -e 'return n' || true
-          osascript -e "tell application id \"$(osascript -e 'tell application "System Events" to get bundle identifier of first process whose unix id is '$pid 2>/dev/null)\" to quit" || kill -TERM $pid
-          for i in $(seq 1 20); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
-          kill -0 $pid 2>/dev/null && { echo "quit: still running"; kill -9 $pid; }
-          wait $pid; echo "== quit: exit $?, new crash reports: $(comm -13 <(echo "$before") <(sleep 3; reports))"
-          tail -5 probe/quit.log
           exit 0
       - uses: actions/upload-artifact@v4
         if: always()

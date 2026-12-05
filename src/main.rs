@@ -703,10 +703,20 @@ fn main() {
                         "name-equals" => c.name = "a=b".into(),
                         "samesite-none" => c.same_site = Some(cookie::SameSite::None),
                         "partitioned-host" => c.host = "__Host-x".into(),
+                        "value-cr" => c.value = "a\rb".into(),
+                        "value-tab" => c.value = "a\tb".into(),
+                        "value-ctrl" => c.value = "a\u{1}b".into(),
+                        "value-del" => c.value = "a\u{7f}b".into(),
+                        "value-long" => c.value = "x".repeat(8000),
+                        "name-newline" => c.name = "a\nb".into(),
+                        "name-semicolon" => c.name = "a;b".into(),
+                        "path-newline" => c.path = "/a\nb".into(),
+                        "host-newline" => c.host = ".exa\nmple.com".into(),
                         other => eprintln!("[probe] unknown case {other}"),
                     }
-                    let n = web::set_cookies(&[c.to_cookie()]);
-                    eprintln!("[probe] {case} set {n}");
+                    // Straight to wry, past `set_cookies`'s filter: what WebKit itself takes.
+                    let n = web::with(ui.active_id(), |v| v.set_cookie(&c.to_cookie()).is_ok());
+                    eprintln!("[probe] {case} set {n:?}");
                     ui.quit(tx);
                 });
             });

@@ -30,8 +30,15 @@ struct Web {
     media: Vec<(u64, crate::media::Hooks)>,
 }
 
+/// The registry is never dropped. A quit ends the process without running destructors (Rune's
+/// fast exit), but a panic Rune re-raises out of `main` ends it through libc `exit`, which runs
+/// this thread's thread-local destructors, newest first: wry's own registry goes before this one,
+/// and dropping a page after it aborts the process (issue #27). The OS takes the pages back.
+type Registry = std::mem::ManuallyDrop<RefCell<Web>>;
+const _: () = assert!(!std::mem::needs_drop::<Registry>(), "the page registry must never run a destructor at exit");
+
 thread_local! {
-    static WEB: RefCell<Web> = RefCell::new(Web::default());
+    static WEB: Registry = std::mem::ManuallyDrop::new(RefCell::new(Web::default()));
 }
 
 struct Raw<'a>(WindowHandle<'a>);
@@ -264,12 +271,21 @@ pub fn page_has_focus() -> bool {
 }
 
 /// Puts imported cookies into WebKit's store (shared by every tab); returns how many it took.
+/// Cookies WebKit can't hold are skipped.
 pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
     WEB.with(|w| {
         let w = w.borrow();
         let Some((_, view)) = w.views.first() else { return 0 };
-        cookies.iter().filter(|c| view.set_cookie(c).is_ok()).count()
+        cookies.iter().filter(|c| webkit_can_store(c) && view.set_cookie(c).is_ok()).count()
     })
+}
+
+/// Whether WebKit can make an `NSHTTPCookie` of `c`. When it can't, wry panics instead of
+/// returning an error, and Chrome keeps such cookies: nameless ones, and values holding a line
+/// break (issue #27). A control character has no place in a cookie anyway (RFC 6265).
+fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
+    let clean = |s: &str| !s.chars().any(char::is_control);
+    !c.name().is_empty() && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
 }
 
 /// A debug run in the background (`VOICE_BROWSER_BACKGROUND=1`: an agent testing while you work)
@@ -305,4 +321,30 @@ fn round_corners(view: &WebView, radius: f64) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (view, radius);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webkit_can_store;
+
+    fn cookie(name: &str, value: &str) -> cookie::Cookie<'static> {
+        cookie::Cookie::build((name.to_owned(), value.to_owned())).domain("..example.com").path("/").build()
+    }
+
+    // The shapes a macOS runner's WebKit refused (wry panicked on them), from issue #27's CI probe.
+    #[test]
+    fn cookies_webkit_refuses_are_skipped() {
+        assert!(!webkit_can_store(&cookie("", "1")), "nameless");
+        assert!(!webkit_can_store(&cookie("a", "line\nbreak")), "a line break in the value");
+        assert!(!webkit_can_store(&cookie("a", "carriage\rreturn")));
+        assert!(!webkit_can_store(&cookie("a\n", "1")));
+    }
+
+    // Shapes the same WebKit stored, which must still go through.
+    #[test]
+    fn ordinary_cookies_still_go_through() {
+        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓")] {
+            assert!(webkit_can_store(&cookie(name, value)), "{name:?}={value:?}");
+        }
+    }
 }
