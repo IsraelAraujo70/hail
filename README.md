@@ -41,7 +41,14 @@ There are two ways to follow along (Settings → Assistant):
 | "scroll down" / "go to the top" / "go back" | moves around |
 | "what does this page say?" / "read the first headline" | answers out loud |
 | "open YouTube in a new tab" / "switch to tab two" / "close this tab" | tabs |
-| "sign me in" | fills the password saved for this site, then signs in |
+| "open Gmail as Work" / "open this in Personal" | opens it in a tab of that persona |
+| "move this tab to Personal" | reopens the page there and closes this one; says "Reopened in Personal. You may need to sign in." |
+| "switch to Work" / "show my work stuff" | goes to that persona's last tab |
+| "which account is this?" | names the tab's persona and, when the page shows it, who you're signed in as |
+| "sign me in" | fills from the tab's persona; says the account and source |
+| "sign me in as work" (in a Personal tab) | opens the page in Work, fills there |
+| "use my personal password here" | shows the cross-persona confirmation; "yes, fill here" confirms |
+| "create a work persona" | opens Settings → Personas with the name filled in |
 | "stop" / "cancel" | stops what it's doing |
 | "stop listening" | turns the mic off; the mic button or the shortcut turns it back on, and a muted mic stays muted after a relaunch |
 
@@ -103,6 +110,7 @@ cargo run -- url1 url2         # opens each URL in a tab
 cargo test
 cargo run -- --simulate tests/fixtures/*.wav   # plays recorded commands instead of the mic, then quits
 cargo run -- --url http://127.0.0.1:8765/ --simulate tests/fixtures/stock/*.wav   # the stock-entry session
+cargo run -- --simulate tests/fixtures/personas/*.wav   # persona commands (add a Work persona in Settings → Personas first)
 scripts/bundle-macos.sh        # builds dist/Hail.app (universal) and both release zips on a Mac
 target/debug/voice-browser --rune --snap out.png --scene side-panel   # draws the window headless (debug builds; scenes in src/ui.rs)
 scripts/render-icon.sh         # renders packaging/icon.svg to the PNG the app bundle uses

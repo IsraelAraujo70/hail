@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn chat_request_translates_tools_system_thinking_and_thought_signatures() {
-        let tools = agent::tools();
+        let tools = agent::tools(&["Personal".into(), "Work".into()]);
         let messages = vec![
             json!({"role": "system", "content": "Be fast."}),
             json!({"role": "user", "content": "Open Hacker News"}),
@@ -760,7 +760,7 @@ mod tests {
 
         let client = GoogleChat::with_base(&format!("http://{addr}/v1beta"), "test-key-123".into());
         let msg = client
-            .chat("gemini-4-hydrogen", &[json!({"role": "user", "content": "scroll down"})], &agent::tools())
+            .chat("gemini-4-hydrogen", &[json!({"role": "user", "content": "scroll down"})], &agent::tools(&["Personal".into()]))
             .unwrap();
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "scroll");
         handle.join().unwrap();

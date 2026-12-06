@@ -68,11 +68,13 @@ pub struct Shared {
     /// The agent is working on a request.
     pub working: AtomicBool,
     pub loading: AtomicBool,
-    /// Title and URL of each tab and the active index, for the agent.
-    pub tabs: Mutex<(Vec<(String, String)>, usize)>,
+    /// Title, URL and persona of each tab and the active index, for the agent.
+    pub tabs: Mutex<(Vec<agent::TabInfo>, usize)>,
     /// Origins with a saved password and the personas that have one there (no passwords, no
     /// usernames), so page loads never touch the Keychain.
     pub login_origins: Mutex<HashMap<String, Vec<String>>>,
+    /// A cross-persona (or unasked) login fill waiting for the user's explicit confirmation.
+    pub pending_fill: Mutex<Option<fill::PendingFill>>,
     /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
     pub memory: Arc<Mutex<memory::Store>>,
     pub commands: Sender<(String, bool)>,
@@ -233,8 +235,12 @@ impl Browser for PageHandle {
         self.0.mic.muted.store(false, Ordering::Relaxed);
     }
 
-    fn tabs(&self) -> (Vec<(String, String)>, usize) {
+    fn tabs(&self) -> (Vec<agent::TabInfo>, usize) {
         self.0.tabs.lock().unwrap().clone()
+    }
+
+    fn personas(&self) -> Vec<String> {
+        self.0.config.lock().unwrap().personas.iter().map(persona::Persona::label).collect()
     }
 
     fn new_tab(&self, url: Option<&str>) {
@@ -251,11 +257,54 @@ impl Browser for PageHandle {
         self.0.ui(move |ui, _| ui.close(index.unwrap_or(ui.active)));
     }
 
-    fn fill_login(&self, username: Option<&str>) -> String {
+    fn open_in_persona(&self, persona: &str, url: Option<&str>, close_current: bool) -> String {
         let (tx, rx) = mpsc::channel();
-        let username = username.map(str::to_owned);
-        self.0.ui(move |ui, _| ui.fill_login(username, tx));
-        self.ask_ui(rx, Duration::from_secs(30)).unwrap_or_else(|e| format!("error: {e}"))
+        let persona = persona.to_owned();
+        let url = url.map(str::to_owned);
+        self.0.loading.store(true, Ordering::Relaxed);
+        self.0.ui(move |ui, rtx| {
+            let res = ui.open_in_persona(&persona, url, close_current, rtx);
+            let _ = tx.send(res);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn switch_persona(&self, persona: &str) -> String {
+        let (tx, rx) = mpsc::channel();
+        let persona = persona.to_owned();
+        self.0.ui(move |ui, rtx| {
+            let res = ui.switch_persona(&persona, rtx);
+            let _ = tx.send(res);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn fill_login(&self, persona: Option<&str>, account: Option<&str>, require_confirm: bool) -> agent::FillOutcome {
+        let (tx, rx) = mpsc::channel();
+        let persona = persona.map(str::to_owned);
+        let account = account.map(str::to_owned);
+        self.0.ui(move |ui, _| ui.fill_login(persona, account, require_confirm, tx));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| agent::FillOutcome::Message("error: the page didn't answer".into()))
+    }
+
+    fn pending_fill(&self) -> Option<(String, bool)> {
+        self.0.pending_fill.lock().unwrap().as_ref().map(|p| (p.their_label.clone(), p.crossing))
+    }
+
+    fn answer_fill(&self, answer: fill::CrossAnswer) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.0.ui(move |ui, rtx| ui.answer_pending_fill(answer, tx, rtx));
+        rx.recv_timeout(Duration::from_secs(30)).ok().flatten()
+    }
+
+    fn open_new_persona_settings(&self, name: Option<&str>) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.map(str::to_owned);
+        self.0.ui(move |ui, rtx| {
+            let res = ui.open_new_persona_settings(name, rtx);
+            let _ = tx.send(res);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
     fn lock_passwords(&self) -> String {
@@ -334,6 +383,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
         }
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
+            shared.pending_fill.lock().unwrap().take();
             // "Cancel" answers a skill waiting for a yes, too.
             // (Let go of the store before logging: the log writes to it too.)
             let dropped = shared.memory.lock().unwrap().answer(false);
@@ -800,6 +850,7 @@ fn main() {
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
         login_origins: Mutex::new(Default::default()),
+        pending_fill: Mutex::new(None),
         // A simulated run (tests, CI) keeps its conversations and memories to itself.
         memory: Arc::new(Mutex::new(if simulating { memory::Store::default() } else { memory::Store::open(&config::dir()) })),
         commands: cmd_tx,

@@ -708,7 +708,7 @@ for line in sys.stdin:
             json!({"role": "system", "content": "You are a browser assistant."}),
             json!({"role": "user", "content": "Click button 2"}),
         ];
-        let msg = proc.chat_turn("gemini-4-hydrogen-low", &messages, &agent::tools()).unwrap();
+        let msg = proc.chat_turn("gemini-4-hydrogen-low", &messages, &agent::tools(&["Personal".into(), "Work".into()])).unwrap();
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "click");
         let args: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["index"], 2);
@@ -802,12 +802,12 @@ for line in sys.stdin:
         let messages = vec![json!({"role": "user", "content": "Go back"})];
 
         // Turn 1: `session/set_model` rejects combined ID, falls back to `configOptions` (`llm_model` + updated `thinking_v2`).
-        let msg = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools()).unwrap();
+        let msg = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools(&["Personal".into()])).unwrap();
         let args: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["selected"], json!([["config", "llm_model", "gemini-4-neon"], ["config", "thinking_v2", "high"]]));
 
         // Turn 2: `configOptions` has no `model` option; falls back to `session/set_model` with base family + `effort` config option.
-        let msg2 = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools()).unwrap();
+        let msg2 = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools(&["Personal".into()])).unwrap();
         let args2: Value = serde_json::from_str(msg2["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args2["selected"], json!([["set_model", "gemini-4-neon"], ["config", "effort", "high"]]));
 
