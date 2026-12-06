@@ -9,6 +9,9 @@ license = "MIT"
 wry = "0.58"
 cpal = "0.18"
 ureq = { version = "3.5", features = ["json"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+base64 = "0.22"
+libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Local dates for the conversation history (localtime_r); already linked through std and wry.
