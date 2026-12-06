@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
 use rune::{
@@ -225,6 +225,11 @@ pub struct Ui {
     /// A page holds the microphone, and listening paused for it (to resume when it lets go).
     page_mic: bool,
     paused_for_page: bool,
+    /// Typing a Bitwarden master password or secret pauses the mic until focus leaves.
+    secret_typing: bool,
+    paused_for_secret: bool,
+    /// Horizontal shake start time on wrong Bitwarden master password or 2FA code.
+    pub bw_shake: Option<Instant>,
     // Assistant.
     pub log: Vec<Entry>,
     next_entry: u64,
@@ -283,6 +288,9 @@ impl Ui {
             hotkey: None,
             page_mic: false,
             paused_for_page: false,
+            secret_typing: false,
+            paused_for_secret: false,
+            bw_shake: None,
             log: Vec::new(),
             next_entry: 1,
             busy: false,
@@ -353,6 +361,29 @@ impl Ui {
             self.prefs = c.clone();
             r
         };
+        crate::bitwarden::sync_config(&self.prefs);
+        if let Err(e) = saved {
+            self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
+        }
+    }
+
+    /// Updates Bitwarden accounts or bindings in `config.json`, normalizes, and syncs the manager.
+    pub fn edit_bitwarden_config(&mut self, f: impl FnOnce(&mut Config), tx: &mut Tx) {
+        let saved = {
+            let mut c = self.shared.config.lock().unwrap();
+            f(&mut c);
+            crate::persona::normalize(&mut c.personas);
+            let ids: Vec<String> = c.bitwarden_accounts.iter().map(|a| a.id.clone()).collect();
+            for p in &mut c.personas {
+                if p.bitwarden.as_ref().is_some_and(|b| !ids.contains(&b.account_id)) {
+                    p.bitwarden = None;
+                }
+            }
+            let r = c.save();
+            self.prefs = c.clone();
+            r
+        };
+        crate::bitwarden::sync_config(&self.prefs);
         if let Err(e) = saved {
             self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
         }
@@ -795,19 +826,30 @@ impl Ui {
         self.want_icon(&icon);
     }
 
-    /// The key button: hidden unless the page has a login form and a password is saved for its
-    /// site; solid when the tab's persona has one, hollow when only other personas do.
+    /// The key button: hidden unless the page has a login form and either the tab's persona uses
+    /// Bitwarden (on https) or a password is saved for its site. Shows a lock badge while
+    /// Bitwarden is locked, solid when the tab's persona has a source/login, hollow when only
+    /// other personas do.
     fn key_button(&self, t: &Tab) -> Option<KeyLook> {
         if !t.login {
             return None;
         }
         let origin = vault::origin_of(&t.url)?;
+        let own = self.persona(&t.persona).id.clone();
+        if origin.starts_with("https://")
+            && let Some(lock) = crate::bitwarden::manager().persona_lock_state(&own)
+        {
+            return Some(match lock {
+                crate::bitwarden::LockState::Locked => KeyLook::Locked,
+                crate::bitwarden::LockState::NeedsMasterPassword => KeyLook::NeedsMasterPassword,
+                crate::bitwarden::LockState::Unlocked => KeyLook::Own,
+            });
+        }
         let origins = self.shared.login_origins.lock().unwrap();
         let personas: Vec<String> = origins.get(&origin)?.iter().filter(|p| self.prefs.persona(p).is_some()).cloned().collect();
         if personas.is_empty() {
             return None;
         }
-        let own = self.persona(&t.persona).id.clone();
         Some(if personas.contains(&own) { KeyLook::Own } else { KeyLook::Elsewhere(personas) })
     }
 
@@ -995,9 +1037,10 @@ impl Ui {
             "always" => self.simulating || !self.prefs.mic_paused,
             _ => true,
         };
-        // A mode picked mid-call follows the call's pause like the old one did.
+        // A mode picked mid-call or while typing a master password follows that pause.
         self.paused_for_page = self.page_mic && listening && self.prefs.mic_mode != "push";
-        if self.paused_for_page {
+        self.paused_for_secret = self.secret_typing && listening && !self.paused_for_page && self.prefs.mic_mode != "push";
+        if self.paused_for_page || self.paused_for_secret {
             listening = false;
         }
         self.shared.listening.store(listening, Ordering::Relaxed);
@@ -1014,6 +1057,7 @@ impl Ui {
     pub fn set_listening(&mut self, on: bool) {
         // Your choice wins over resuming when a page lets go of the microphone.
         self.paused_for_page = false;
+        self.paused_for_secret = false;
         self.shared.listening.store(on, Ordering::Relaxed);
         if !on {
             self.shared.cancel.store(true, Ordering::Relaxed);
@@ -1097,11 +1141,64 @@ impl Ui {
                 self.sync_stream();
                 self.set_status(tr_with("status.paused_for_page", &[("site", &site)]), Kind::Done, tx);
             }
-        } else if std::mem::take(&mut self.paused_for_page) && !listening {
+        } else if std::mem::take(&mut self.paused_for_page) && !listening && !self.secret_typing {
             self.shared.listening.store(true, Ordering::Relaxed);
             self.sync_stream();
             self.set_status(tr("status.resumed_after_page").into(), Kind::Done, tx);
         }
+    }
+
+    /// Pauses the microphone while the user types a Bitwarden master password or API secret,
+    /// and resumes listening when focus leaves (if listening wasn't paused for another reason).
+    pub fn set_secret_typing(&mut self, typing: bool) {
+        if self.secret_typing == typing {
+            return;
+        }
+        self.secret_typing = typing;
+        let listening = self.shared.listening.load(Ordering::Relaxed);
+        if typing {
+            if listening && self.prefs.mic_mode != "push" {
+                self.paused_for_secret = true;
+                self.shared.listening.store(false, Ordering::Relaxed);
+                self.shared.cancel.store(true, Ordering::Relaxed);
+                self.sync_stream();
+            }
+        } else if std::mem::take(&mut self.paused_for_secret) && !listening && !self.page_mic {
+            self.shared.listening.store(true, Ordering::Relaxed);
+            self.sync_stream();
+        }
+    }
+
+    /// Locks every external password source (menu bar, voice, or Settings) so the next fill asks
+    /// for Touch ID again.
+    pub fn lock_passwords(&mut self, tx: &mut Tx) {
+        crate::bitwarden::lock_all();
+        self.set_status(tr("bw.status.locked").into(), Kind::Done, tx);
+        self.add_log(Role::Note, tr("bw.status.locked").into(), false);
+    }
+
+    /// Triggers a short horizontal shake on the Bitwarden password / 2FA input in Settings.
+    pub fn shake_bw_field(&mut self, tx: &mut Tx) {
+        self.bw_shake = Some(Instant::now());
+        tx.wake_after(Duration::from_millis(16));
+    }
+
+    /// Current horizontal offset in points for the Bitwarden error shake animation.
+    pub fn bw_shake_offset(&self) -> f32 {
+        let Some(started) = self.bw_shake else { return 0.0 };
+        let t = started.elapsed().as_secs_f32() / 0.38;
+        if t >= 1.0 {
+            return 0.0;
+        }
+        (t * 6.0 * std::f32::consts::PI).sin() * 8.0 * (1.0 - t)
+    }
+
+    /// Opens Settings → Passwords focused on re-unlocking `account_id` with its master password.
+    pub fn open_bitwarden_unlock(&mut self, account_id: String, tx: &mut Tx) {
+        self.settings.bw_unlock_id = Some(account_id);
+        self.settings.bw_unlock_error = Some(tr("bw.err.session_expired").into());
+        self.open_settings(Some(Pane::Passwords), tx);
+        tx.focus_when_shown("bw-unlock-pw", true);
     }
 
     /// The tab whose capture the address bar shows: the active one's, else another tab's.
@@ -1298,6 +1395,9 @@ impl Ui {
         if let Err(e) = saved {
             self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
         }
+        if matches!(name, "bw_path" | "lock_timeout_mins") {
+            crate::bitwarden::sync_config(&self.prefs);
+        }
         match name {
             "theme" => {
                 let scheme = crate::color_scheme(&self.prefs.theme);
@@ -1377,8 +1477,9 @@ impl Ui {
     // ── Logins ────────────────────────────────────────────
 
     /// The assistant's fill: reads the accounts saved for the active tab's site off the UI thread
-    /// (the Keychain may ask the user), then fills the tab's persona's one (`username` picks among
-    /// several). It never crosses personas: a login saved only elsewhere is reported, not filled.
+    /// (the Keychain or Bitwarden Touch ID may ask the user), then fills the tab's persona's one
+    /// (`username` picks among several). It never crosses personas: a login saved only elsewhere is
+    /// reported, not filled.
     pub fn fill_login(&mut self, username: Option<String>, reply: Sender<String>) {
         let Some(t) = self.active_tab() else { return };
         if t.loading() {
@@ -1388,8 +1489,10 @@ impl Ui {
         let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
         let (shared, known, names) = (self.shared.clone(), self.persona_ids(), self.persona_names());
         std::thread::spawn(move || {
-            let accounts = known_accounts(&url, &known);
-            match fill::plan(&accounts, &persona, username.as_deref()) {
+            let outcome = crate::bitwarden::manager().lookup_for_fill(&url, &persona, &known);
+            let accounts = outcome.accounts;
+            let plan = fill::plan(&accounts, &persona, username.as_deref());
+            match plan {
                 fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, reply),
                 // What only the model reads stays in English, like its other tool results.
                 fill::Plan::Choose(several) => {
@@ -1405,8 +1508,23 @@ impl Ui {
                     }
                     let _ = reply.send(format!("no {} login for this site; one is saved in {}. Nothing was filled: crossing personas is the user's choice, from the key button in the address bar.", names(&persona), where_.join(", ")));
                 }
-                fill::Plan::Nothing if username.is_some() => drop(reply.send(format!("no saved account named {} in {} for this site", username.unwrap_or_default(), names(&persona)))),
-                fill::Plan::Nothing => drop(reply.send(tr_with("fill.none", &[("site", &library::host(&url))]))),
+                fill::Plan::Nothing => {
+                    if let Some(err) = outcome.bw_error {
+                        let msg = match err {
+                            crate::bitwarden::BwError::SessionExpired => {
+                                "error: Bitwarden needs your master password again. Tell the user to unlock Bitwarden in Settings → Passwords (never ask for the master password aloud).".to_owned()
+                            }
+                            other => format!("error: {}", other.user_message()),
+                        };
+                        let _ = reply.send(msg);
+                    } else if username.is_some() {
+                        let _ = reply.send(format!("no saved account named {} in {} for this site", username.unwrap_or_default(), names(&persona)));
+                    } else if outcome.persona_uses_bitwarden && url.starts_with("https://") {
+                        let _ = reply.send(tr_with("bw.fill.none", &[("persona", &names(&persona))]));
+                    } else {
+                        let _ = reply.send(tr_with("fill.none", &[("site", &library::host(&url))]));
+                    }
+                }
             }
         });
     }
@@ -1422,22 +1540,53 @@ impl Ui {
         move |id: &str| list.iter().find(|p| p.id == id).unwrap_or(&list[0]).label()
     }
 
-    /// The key button: the tab's own login fills at once; several, or only other personas' ones,
-    /// open a menu of accounts (account · source), where another persona's are under "Also saved
-    /// in …" and choosing one asks before crossing.
+    /// The key button: unlocks Bitwarden via Touch ID if locked, fills when unambiguous, opens a
+    /// menu of accounts (account · source) when several or cross-persona, and keeps offering the
+    /// Hail Keychain if Bitwarden hangs or fails.
     fn fill_from_key_button(&mut self) {
         let Some(t) = self.active_tab() else { return };
         let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
+        let bw_account_id = self.persona(&persona).bitwarden.as_ref().map(|b| b.account_id.clone());
         let (shared, known) = (self.shared.clone(), self.persona_ids());
         std::thread::spawn(move || {
-            let accounts = known_accounts(&url, &known);
+            let outcome = crate::bitwarden::manager().lookup_for_fill(&url, &persona, &known);
             shared.clone().ui(move |ui, tx| {
                 if ui.active_id() != tab {
                     return;
                 }
+                let accounts = outcome.accounts;
+                // If Bitwarden errored (e.g. 10 s timeout or session ended elsewhere), show its
+                // message while STILL offering any Hail Keychain accounts saved for this site.
+                if let Some(ref err) = outcome.bw_error {
+                    ui.set_status(err.user_message(), Kind::Error, tx);
+                    if !accounts.is_empty() {
+                        ui.key_menu(tab, accounts, tx);
+                        return;
+                    }
+                    match err {
+                        crate::bitwarden::BwError::SessionExpired => {
+                            if let Some(id) = bw_account_id {
+                                ui.open_bitwarden_unlock(id, tx);
+                            }
+                        }
+                        crate::bitwarden::BwError::NotInstalled => {
+                            ui.settings.bw_connecting = true;
+                            ui.open_settings(Some(Pane::Passwords), tx);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 match fill::plan(&accounts, &persona, None) {
                     fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, status_reply(&ui.shared)),
-                    fill::Plan::Nothing => ui.set_status(tr_with("fill.none", &[("site", &library::host(&url))]), Kind::Error, tx),
+                    fill::Plan::Nothing => {
+                        let msg = if outcome.persona_uses_bitwarden && url.starts_with("https://") {
+                            tr_with("bw.fill.none", &[("persona", &ui.persona(&persona).label())])
+                        } else {
+                            tr_with("fill.none", &[("site", &library::host(&url))])
+                        };
+                        ui.set_status(msg, Kind::Error, tx);
+                    }
                     _ => ui.key_menu(tab, accounts, tx),
                 }
             });
@@ -1631,10 +1780,13 @@ impl Ui {
     }
 }
 
-/// The key button's look: the tab's persona has a login for the site, or only these others do.
+/// The key button's look: the tab's persona has a login (or unlocked Bitwarden), its Bitwarden
+/// source is locked (or needs the master password again), or only other personas have a login.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyLook {
     Own,
+    Locked,
+    NeedsMasterPassword,
     Elsewhere(Vec<String>),
 }
 
@@ -1660,12 +1812,6 @@ fn status_reply(shared: &Arc<Shared>) -> Sender<String> {
         }
     });
     tx
-}
-
-/// The accounts saved for `url` in personas that still exist: a deleted persona's logins, still on
-/// their way out of the Keychain, belong to nobody.
-fn known_accounts(url: &str, known: &[String]) -> Vec<vault::Account> {
-    vault::find(url).into_iter().filter(|a| known.contains(&a.persona)).collect()
 }
 
 /// Deletes a deleted persona's emptied data store a second from now, when the objects its pages
@@ -1764,6 +1910,19 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
     {
         ui.flash = None;
         changed = true;
+    }
+    if let Some(started) = ui.bw_shake {
+        if started.elapsed() >= Duration::from_millis(380) {
+            ui.bw_shake = None;
+        } else {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed = true;
+    }
+    if crate::bitwarden::check_idle_lock(ui.prefs.lock_timeout_mins) {
+        changed = true;
+    } else if ui.prefs.lock_timeout_mins > 0 && crate::bitwarden::manager().any_unlocked() {
+        tx.wake_after(Duration::from_secs(15));
     }
     // The page can also take the keys itself (the assistant focusing a link); a Rune field that
     // still looked focused would then lose Space and Return to the page.
@@ -2205,9 +2364,12 @@ fn address(ui: &Ui, t: &Theme) -> El {
             );
         }
         if let Some(look) = ui.key_button(&tab) {
-            // Hollow when only another persona has a login here: "No Work login. Saved in Personal."
+            // Solid key when ready, key with padlock when Bitwarden is locked, hollow when only
+            // another persona has a login here: "No Work login. Saved in Personal."
             let (help, ic, color) = match &look {
                 KeyLook::Own => (tr("address.fill_password").to_owned(), &icons::KEY, t.accent),
+                KeyLook::Locked => (tr("address.fill_locked").to_owned(), &icons::KEY_LOCKED, t.text2),
+                KeyLook::NeedsMasterPassword => (tr("bw.err.session_expired").to_owned(), &icons::KEY_LOCKED, t.orange),
                 KeyLook::Elsewhere(others) => {
                     let names = others.iter().map(|p| ui.persona(p).label()).collect::<Vec<_>>().join(", ");
                     (tr_with("address.fill_elsewhere", &[("persona", &ui.persona(&tab.persona).label()), ("others", &names)]), &icons::KEY_HOLLOW, t.text2)
@@ -3036,7 +3198,7 @@ pub fn demo_tabs(ui: &mut Ui) {
 /// Two personas, Personal and Work, with tabs in each and a Work tab in front.
 pub fn demo_personas(ui: &mut Ui) {
     demo_tabs(ui);
-    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None };
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
     ui.prefs.personas.push(work.clone());
     ui.tabs.push(Tab { id: 4, persona: work.id.clone(), url: "https://mail.google.com/mail/u/0/".into(), title: "Inbox – Gmail".into(), zoom: 1.0, ..Tab::default() });
     ui.tabs.push(Tab { id: 5, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() });
@@ -3758,6 +3920,26 @@ mod tests {
         ui.shared.login_origins.lock().unwrap().insert("https://news.ycombinator.com".into(), vec!["0123456789abcdef4123456789abcdef".into()]);
         ui.tabs[1].login = true;
         assert_eq!(ui.key_button(&ui.tabs[1]), None, "a persona that's gone has no logins to offer");
+    }
+
+    #[test]
+    fn typing_a_master_password_pauses_the_mic_and_resumes_when_focus_leaves() {
+        let mut ui = Ui::headless();
+        ui.shared.listening.store(true, Ordering::Relaxed);
+        ui.shared.cancel.store(false, Ordering::Relaxed);
+
+        ui.set_secret_typing(true);
+        assert!(!ui.shared.listening.load(Ordering::Relaxed), "mic pauses while typing master password");
+        assert!(ui.shared.cancel.load(Ordering::Relaxed), "in-flight voice capture cancels");
+
+        ui.set_secret_typing(false);
+        assert!(ui.shared.listening.load(Ordering::Relaxed), "mic resumes once focus leaves");
+
+        // If the user explicitly muted the mic beforehand, leaving the password field keeps it muted.
+        ui.shared.listening.store(false, Ordering::Relaxed);
+        ui.set_secret_typing(true);
+        ui.set_secret_typing(false);
+        assert!(!ui.shared.listening.load(Ordering::Relaxed), "an already-muted mic stays muted");
     }
 
     #[test]

@@ -284,6 +284,8 @@ pub mod icons {
     line_icon!(KEY, r#"<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>"#);
     // A login saved only in another persona: the same key, dashed.
     line_icon!(KEY_HOLLOW, r#"<circle cx="8" cy="12" r="4" stroke-dasharray="2.2 2"/><path d="M12 12h9M18 12v3M21 12v2" stroke-dasharray="2.2 2"/>"#);
+    // Locked external password source (e.g. Bitwarden): key with a small padlock badge.
+    line_icon!(KEY_LOCKED, r#"<circle cx="7.5" cy="10" r="3.5"/><path d="M11 10h8M17 10v2.2"/><rect x="13.5" y="14.5" width="7" height="5.5" rx="1.2"/><path d="M15 14.5v-1.2a2 2 0 0 1 4 0v1.2"/>"#);
     // Persona icons (Settings → Personas).
     line_icon!(PERSON, r#"<circle cx="12" cy="8.5" r="3.8"/><path d="M4.8 20c.8-3.9 3.6-6 7.2-6s6.4 2.1 7.2 6"/>"#);
     line_icon!(BRIEFCASE, r#"<rect x="3.5" y="7.5" width="17" height="12" rx="2.5"/><path d="M9 7.5V5.8c0-.7.6-1.3 1.3-1.3h3.4c.7 0 1.3.6 1.3 1.3v1.7M3.5 12.5h17"/>"#);

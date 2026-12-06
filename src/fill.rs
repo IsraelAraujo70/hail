@@ -58,7 +58,7 @@ mod tests {
     const PERSONAL: &str = "default";
 
     fn acct(user: &str, persona: &str) -> Account {
-        Account { origin: "https://mail.example.com".into(), username: user.into(), persona: persona.into(), source: "Hail Keychain" }
+        Account { origin: "https://mail.example.com".into(), username: user.into(), persona: persona.into(), source: "Hail Keychain", item_id: None }
     }
 
     #[test]
