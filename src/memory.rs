@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{tkey, tr, tr_with};
+
 /// Requests a continued conversation hands back to the agent, like its own short log.
 const RECENT: usize = 8;
 /// A memory is one short fact, not a document.
@@ -59,7 +61,7 @@ pub struct Session {
 impl Session {
     /// Its first request.
     pub fn title(&self) -> &str {
-        self.lines.iter().find(|l| l.role == "user").map_or("Conversation", |l| l.text.as_str())
+        self.lines.iter().find(|l| l.role == "user").map_or(tr("history.untitled"), |l| l.text.as_str())
     }
 
     pub fn updated(&self) -> i64 {
@@ -197,9 +199,9 @@ pub fn host_of(url: &str) -> String {
 pub fn confirmation(text: &str) -> Option<bool> {
     // A short answer made only of these words. "Save it" or "delete it" isn't one: said to the
     // other question it would do the opposite.
-    const YES: [&str; 8] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm"];
-    const NO: [&str; 9] = ["no", "nope", "nah", "don", "dont", "cancel", "not", "never", "mind"];
-    const FILLER: [&str; 9] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "keep"];
+    const YES: [&str; 14] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "sim", "claro", "beleza", "confirmar", "confirma", "confirmo"];
+    const NO: [&str; 14] = ["no", "nope", "nah", "don", "dont", "cancel", "not", "never", "mind", "não", "nao", "cancelar", "cancela", "nunca"];
+    const FILLER: [&str; 16] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "keep", "por", "favor", "obrigado", "obrigada", "valeu", "pode", "vai"];
     let w = words(text);
     let known = |x: &String| YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str());
     if w.is_empty() || w.len() > 5 || !w.iter().all(known) {
@@ -395,7 +397,7 @@ impl Store {
             return self.forget(id).map(|_| ());
         }
         let text = checked(text, MEMORY_CHARS)?;
-        let m = self.memories.iter_mut().find(|m| m.id == id).ok_or("error: that memory is gone")?;
+        let m = self.memories.iter_mut().find(|m| m.id == id).ok_or_else(|| format!("error: {}", tr("memory.err.gone")))?;
         m.text = text;
         self.save_memories();
         Ok(())
@@ -411,16 +413,17 @@ impl Store {
     pub fn propose_save(&mut self, skill: Skill) -> Result<String, String> {
         let skill = Skill { enabled: true, ..skill }.checked()?;
         self.same_file(&skill.name, &skill.name)?;
-        let verb = if self.skill(&skill.name).is_some() { "Update" } else { "Save" };
-        let site = if skill.site.is_empty() { String::new() } else { format!(" (on {})", skill.site) };
-        let q = format!("{verb} the skill “{}”{site}? Use it for: {}. Steps: {} — say yes to save it, or no.", skill.name, skill.when, skill.steps.split_whitespace().collect::<Vec<_>>().join(" "));
+        let key = if self.skill(&skill.name).is_some() { tkey("memory.skill.confirm_update") } else { tkey("memory.skill.confirm_save") };
+        let site = if skill.site.is_empty() { String::new() } else { tr_with("memory.skill.on_site", &[("site", &skill.site)]) };
+        let steps = skill.steps.split_whitespace().collect::<Vec<_>>().join(" ");
+        let q = tr_with(key, &[("name", &skill.name), ("site", &site), ("when", &skill.when), ("steps", &steps)]);
         self.pending = Some(Pending::Save(skill));
         Ok(q)
     }
 
     pub fn propose_delete(&mut self, name: &str) -> Result<String, String> {
         let skill = self.skill(name).ok_or(format!("error: there is no skill “{name}”"))?;
-        let q = format!("Delete the skill “{}”? Say yes to delete it, or no.", skill.name);
+        let q = tr_with("memory.skill.confirm_delete", &[("name", &skill.name)]);
         self.pending = Some(Pending::Delete(skill.name.clone()));
         Ok(q)
     }
@@ -436,14 +439,14 @@ impl Store {
             (Pending::Save(s), true) => {
                 let name = s.name.clone();
                 let updated = self.put_skill(None, s);
-                format!("{} the skill “{name}”", if updated { "Updated" } else { "Saved" })
+                tr_with(if updated { tkey("memory.skill.updated") } else { tkey("memory.skill.saved") }, &[("name", &name)])
             }
             (Pending::Delete(name), true) => {
                 self.delete_skill(&name);
-                format!("Deleted the skill “{name}”")
+                tr_with("memory.skill.deleted", &[("name", &name)])
             }
-            (Pending::Save(s), false) => format!("Didn't save the skill “{}”", s.name),
-            (Pending::Delete(name), false) => format!("Kept the skill “{name}”"),
+            (Pending::Save(s), false) => tr_with("memory.skill.not_saved", &[("name", &s.name)]),
+            (Pending::Delete(name), false) => tr_with("memory.skill.kept", &[("name", &name)]),
         })
     }
 
@@ -472,7 +475,7 @@ impl Store {
     pub fn edit_skill(&mut self, old: &str, skill: Skill) -> Result<(), String> {
         let skill = skill.checked()?;
         if !skill.name.eq_ignore_ascii_case(old) && self.skill(&skill.name).is_some() {
-            return Err(format!("error: there is already a skill “{}”", skill.name));
+            return Err(format!("error: {}", tr_with("memory.err.skill_exists", &[("name", &skill.name)])));
         }
         self.same_file(&skill.name, old)?;
         self.put_skill(Some(old), skill);
@@ -484,7 +487,7 @@ impl Store {
     fn same_file(&self, name: &str, replacing: &str) -> Result<(), String> {
         let file = Skill { name: name.into(), when: String::new(), site: String::new(), steps: String::new(), enabled: true }.file_name();
         match self.skills.iter().find(|s| s.file_name() == file && !s.name.eq_ignore_ascii_case(replacing)) {
-            Some(s) => Err(format!("error: that name is too close to the skill “{}”; pick another", s.name)),
+            Some(s) => Err(format!("error: {}", tr_with("memory.err.skill_name_clash", &[("name", &s.name)]))),
             None => Ok(()),
         }
     }
@@ -576,13 +579,19 @@ fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 fn checked(text: &str, max: usize) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Err("error: nothing to save".into());
+        return Err(format!("error: {}", tr("memory.err.empty")));
     }
     if let Some(what) = secret(text) {
-        return Err(format!("error: not saved, it looks like {what}. Passwords, card numbers, one-time codes and keys are never stored."));
+        let what = match what {
+            "a card number" => tr("memory.secret.card"),
+            "a password" => tr("memory.secret.password"),
+            "a one-time code" => tr("memory.secret.code"),
+            _ => tr("memory.secret.token"),
+        };
+        return Err(format!("error: {}", tr_with("memory.err.secret", &[("what", &what)])));
     }
     if text.chars().count() > max {
-        return Err(format!("error: too long (at most {max} characters)"));
+        return Err(format!("error: {}", tr_with("memory.err.too_long", &[("max", &max)])));
     }
     Ok(text.to_owned())
 }
@@ -815,16 +824,29 @@ pub fn local_date(t: i64) -> (i32, u32, u32, i32) {
 
 /// "Today", "Yesterday", or "December 3" (with the year when it isn't this one).
 pub fn day_label(t: i64, now: i64) -> String {
-    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const MONTHS: [&str; 12] = [
+        tkey("date.month_1"),
+        tkey("date.month_2"),
+        tkey("date.month_3"),
+        tkey("date.month_4"),
+        tkey("date.month_5"),
+        tkey("date.month_6"),
+        tkey("date.month_7"),
+        tkey("date.month_8"),
+        tkey("date.month_9"),
+        tkey("date.month_10"),
+        tkey("date.month_11"),
+        tkey("date.month_12"),
+    ];
     let d = local_date(t);
     if d == local_date(now) {
-        "Today".into()
+        tr("date.today").into()
     } else if d == local_date(now - 86_400) {
-        "Yesterday".into()
+        tr("date.yesterday").into()
     } else if d.0 == local_date(now).0 {
-        format!("{} {}", MONTHS[d.1 as usize - 1], d.2)
+        tr_with("date.month_day", &[("month", &tr(MONTHS[d.1 as usize - 1])), ("day", &d.2)])
     } else {
-        format!("{} {}, {}", MONTHS[d.1 as usize - 1], d.2, d.0)
+        tr_with("date.month_day_year", &[("month", &tr(MONTHS[d.1 as usize - 1])), ("day", &d.2), ("year", &d.0)])
     }
 }
 
@@ -1144,5 +1166,43 @@ mod tests {
         assert_eq!(day_label(now, now), "Today");
         assert_eq!(day_label(now - 86_400, now), "Yesterday");
         assert!(day_label(now - 40 * 86_400, now).chars().next().unwrap().is_alphabetic());
+    }
+
+    #[test]
+    fn portuguese_dates_confirmations_and_skill_messages() {
+        for yes in ["sim", "Sim.", "sim, por favor", "claro", "beleza", "confirmar"] {
+            assert_eq!(confirmation(yes), Some(true), "{yes}");
+        }
+        for no in ["não", "nao", "Não, obrigado", "cancelar", "nunca"] {
+            assert_eq!(confirmation(no), Some(false), "{no}");
+        }
+        for other in ["salva isso", "apaga isso", "sim, não", "sim e abre o youtube"] {
+            assert_eq!(confirmation(other), None, "{other}");
+        }
+
+        for lang in ["en", "pt"] {
+            crate::i18n::apply(lang);
+            assert_eq!(confirmation(tr("confirm.yes")), Some(true), "{lang}");
+            assert_eq!(confirmation(tr("confirm.no")), Some(false), "{lang}");
+        }
+
+        crate::i18n::apply("pt");
+        let now = now();
+        assert_eq!(day_label(now, now), "Hoje");
+        assert_eq!(day_label(now - 86_400, now), "Ontem");
+        assert!(day_label(now - 40 * 86_400, now).contains(" de "));
+        assert_eq!(Session { id: 1, lines: Vec::new() }.title(), "Conversa");
+
+        let mut s = Store::default();
+        let q = s.propose_save(comic()).unwrap();
+        assert!(q.starts_with("Salvar a habilidade “register comic” (em 127.0.0.1:8765)?"), "{q}");
+        assert_eq!(s.answer(true).as_deref(), Some("Habilidade “register comic” salva"));
+        let q = s.propose_delete("register comic").unwrap();
+        assert!(q.starts_with("Excluir a habilidade “register comic”?"), "{q}");
+        assert_eq!(s.answer(false).as_deref(), Some("Habilidade “register comic” mantida"));
+        let err = s.remember("minha senha é hunter2").unwrap_err();
+        assert!(err.contains("não salvo") && err.contains("uma senha"), "{err}");
+
+        crate::i18n::apply("en");
     }
 }

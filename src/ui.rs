@@ -2859,7 +2859,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .on_press(move |ui: &mut Ui| crate::request(&ui.shared, answer, false))
                 .child(text(title).font(font(size::SMALL, 500.0)).color(if primary { t.on_accent } else { t.text }))
         };
-        log = log.child(row().key("confirm").gap(6.0).child(button("confirm-yes", "Yes", "yes", true)).child(button("confirm-no", "No", "no", false)));
+        log = log.child(row().key("confirm").gap(6.0).child(button("confirm-yes", tr("confirm.yes"), tr("confirm.yes"), true)).child(button("confirm-no", tr("confirm.no"), tr("confirm.no"), false)));
     }
     if ui.busy {
         log = log.child(text(tr("status.thinking")).key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
