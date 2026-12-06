@@ -78,6 +78,11 @@ impl Pane {
     }
 }
 
+/// Non-empty sentinel IDs for special popup items (Rune's `PopupMenu::validate` rejects empty IDs).
+const MODEL_OTHER_ID: &str = "__other__";
+const ALL_PERSONAS_ID: &str = "__all__";
+const IMPORT_NEW_PERSONA_ID: &str = "__new__";
+
 /// The two things a provider can do for the app: drive the browser (chat with tools) or turn
 /// speech into text. Each has its own provider, model and Settings group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1085,10 +1090,11 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
         let (pid, model) = b.current(&ui.prefs);
         let models = providers::get(pid).and_then(|p| b.models(p)).unwrap_or(&[]);
         let mut items: Vec<(String, String)> = models.iter().map(|m| (m.id.to_owned(), m.name.to_owned())).collect();
-        items.push((String::new(), tr("settings.model_other").into()));
-        let selected = if ui.settings.custom[b.index()] { String::new() } else { model.to_owned() };
-        tx.popup_menu(PopupMenu::picker(items, &selected), format!("{prefix}-pick"), move |ui: &mut Ui, picked, tx| match picked {
-            Some("") => {
+        items.push((MODEL_OTHER_ID.to_owned(), tr("settings.model_other").into()));
+        let is_other = ui.settings.custom[b.index()] || !models.iter().any(|m| m.id == model);
+        let selected = if is_other { MODEL_OTHER_ID } else { model };
+        tx.popup_menu(PopupMenu::picker(items, selected), format!("{prefix}-pick"), move |ui: &mut Ui, picked, tx| match picked {
+            Some(MODEL_OTHER_ID) => {
                 ui.settings.custom[b.index()] = true;
                 tx.focus_when_shown(format!("{prefix}-model"), true);
             }
@@ -1201,12 +1207,12 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
     if several {
         let current = filter.map_or(tr("settings.passwords.all_personas").to_owned(), |p| ui.persona(p).label());
         head = head.child(el().grow(1.0)).child(popup(t, "pw-persona", &current, |ui, tx| {
-            let mut items = vec![(String::new(), tr("settings.passwords.all_personas").to_owned())];
+            let mut items = vec![(ALL_PERSONAS_ID.to_owned(), tr("settings.passwords.all_personas").to_owned())];
             items.extend(ui.prefs.personas.iter().map(|p| (p.id.clone(), p.label())));
-            let menu = PopupMenu::picker(items, ui.settings.login_persona.as_deref().unwrap_or(""));
+            let menu = PopupMenu::picker(items, ui.settings.login_persona.as_deref().unwrap_or(ALL_PERSONAS_ID));
             tx.popup_menu(menu, "pw-persona", |ui: &mut Ui, picked, _| {
                 if let Some(id) = picked {
-                    ui.settings.login_persona = (!id.is_empty()).then(|| id.to_owned());
+                    ui.settings.login_persona = (id != ALL_PERSONAS_ID).then(|| id.to_owned());
                 }
             });
         }));
@@ -1627,16 +1633,16 @@ fn import(ui: &Ui, t: &Theme) -> El {
     let into_picker = popup(t, "into", &into_label, |ui, tx| {
         let mut items: Vec<(String, String)> = Vec::new();
         if let Some(p) = ui.settings.profiles.get(ui.settings.profile) {
-            items.push((String::new(), tr_with("settings.import.new_persona", &[("name", &p.name)])));
+            items.push((IMPORT_NEW_PERSONA_ID.to_owned(), tr_with("settings.import.new_persona", &[("name", &p.name)])));
         }
         items.extend(ui.prefs.personas.iter().map(|p| (p.id.clone(), p.label())));
         let selected = match effective_import_into(ui) {
-            ImportInto::New => String::new(),
+            ImportInto::New => IMPORT_NEW_PERSONA_ID.to_owned(),
             ImportInto::Existing(id) => id,
         };
         tx.popup_menu(PopupMenu::picker(items, &selected), "into", |ui: &mut Ui, picked, _| {
             if let Some(id) = picked {
-                ui.settings.import_into = if id.is_empty() { ImportInto::New } else { ImportInto::Existing(id.to_owned()) };
+                ui.settings.import_into = if id == IMPORT_NEW_PERSONA_ID { ImportInto::New } else { ImportInto::Existing(id.to_owned()) };
             }
         });
     });
@@ -2246,7 +2252,7 @@ mod tests {
 
         r.click("a-pick");
         r.frame(0.3);
-        r.resolve_popup(Some("")).unwrap();
+        r.resolve_popup(Some(MODEL_OTHER_ID)).unwrap();
         r.frame(0.4);
         assert!(r.find("a-model").is_some(), "Other… shows the model ID field");
     }
@@ -2420,7 +2426,7 @@ mod tests {
         // And switch back to New persona.
         r.click("into");
         r.frame(0.6);
-        r.resolve_popup(Some("")).unwrap();
+        r.resolve_popup(Some(IMPORT_NEW_PERSONA_ID)).unwrap();
         r.frame(0.7);
         assert_eq!(label_of(&r, "into"), "New persona “Acme”");
 
@@ -2660,5 +2666,113 @@ mod tests {
         assert_eq!(vault_store.lock().unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn validated_rt(init: impl FnOnce() -> Ui + Send + 'static) -> rune::Runtime<Ui> {
+        let mut r = rune::App::new(rune::AppSpec::new("settings", (700.0, 640.0), Ui::headless, view))
+            .init(init)
+            .in_window_popup_menus(true)
+            .on_popup_menu(|_ui: &mut Ui, _req: rune::PopupMenuRequest, _| {})
+            .headless_runtime((700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        r
+    }
+
+    #[test]
+    fn switching_antigravity_model_passes_popup_validation_and_persists() {
+        crate::i18n::apply("en");
+        let mut r = validated_rt(|| {
+            let mut ui = Ui::headless();
+            ui.settings.pane = Pane::Assistant;
+            ui.settings.prepare(&ui.prefs.clone(), true);
+            ui
+        });
+
+        r.click("a-prov");
+        r.frame(0.1);
+        assert!(r.popup_menu().is_some(), "provider popup opens after validation");
+        r.update(|_, tx| tx.resolve_popup_menu(Some("antigravity")));
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "antigravity");
+        assert_eq!(r.state.prefs.model, "gemini-4-hydrogen-low");
+        assert_eq!(label_of(&r, "a-pick"), "Gemini 4 Hydrogen (Low)");
+
+        r.click("a-pick");
+        r.frame(0.3);
+        let menu = r.popup_menu().expect("Antigravity model popup must pass validation and open");
+        assert_eq!(menu.selected_id(), Some("gemini-4-hydrogen-low"));
+        r.update(|_, tx| tx.resolve_popup_menu(Some("gemini-4-neon-high")));
+        r.frame(0.4);
+        assert_eq!(r.state.prefs.model, "gemini-4-neon-high");
+        assert_eq!(label_of(&r, "a-pick"), "Gemini 4 Neon (High)");
+        assert_eq!(r.state.shared.config().model, "gemini-4-neon-high");
+        assert!(r.state.flash.is_none(), "saving the selected model to config.json succeeded");
+
+        // Reopening Settings / relaunching from saved config.json JSON keeps the chosen Antigravity model.
+        let saved_json = serde_json::to_string(&r.state.shared.config()).unwrap();
+        let reloaded: Config = serde_json::from_str(&saved_json).unwrap();
+        assert_eq!((reloaded.agent_provider.as_str(), reloaded.model.as_str()), ("antigravity", "gemini-4-neon-high"));
+        let mut r2 = validated_rt(move || {
+            let mut ui = Ui::headless();
+            *ui.shared.config.lock().unwrap() = reloaded.clone();
+            ui.prefs = reloaded;
+            ui.settings.pane = Pane::Assistant;
+            ui.settings.prepare(&ui.prefs.clone(), true);
+            ui
+        });
+        assert_eq!(label_of(&r2, "a-pick"), "Gemini 4 Neon (High)");
+        assert!(r2.find("a-model").is_none(), "a listed Antigravity model needs no custom ID field");
+
+        // Choosing "Other…" also passes validation, lets the user enter a custom ID, and persists it.
+        r2.click("a-pick");
+        r2.frame(0.1);
+        assert!(r2.popup_menu().is_some(), "model popup opens again");
+        r2.update(|_, tx| tx.resolve_popup_menu(Some(MODEL_OTHER_ID)));
+        r2.frame(0.2);
+        assert!(r2.find("a-model").is_some(), "Other… reveals the custom model ID field");
+        r2.state.settings.model_ids[Backend::Chat.index()] = TextEdit::new("claude-opus-4-6-thinking");
+        r2.update(|ui, tx| commit_model(ui, Backend::Chat, tx));
+        r2.frame(0.3);
+        assert_eq!(r2.state.prefs.model, "claude-opus-4-6-thinking");
+        assert_eq!(r2.state.shared.config().model, "claude-opus-4-6-thinking");
+
+        // Switching back from a custom ID to a listed Antigravity model works and persists.
+        r2.click("a-pick");
+        r2.frame(0.4);
+        assert_eq!(r2.popup_menu().and_then(|m| m.selected_id()), Some(MODEL_OTHER_ID));
+        r2.update(|_, tx| tx.resolve_popup_menu(Some("claude-sonnet-5-5-low")));
+        r2.frame(0.5);
+        assert_eq!(r2.state.prefs.model, "claude-sonnet-5-5-low");
+        assert_eq!(label_of(&r2, "a-pick"), "Claude Sonnet 5.5 (Low)");
+        assert!(r2.find("a-model").is_none());
+        assert_eq!(r2.state.shared.config().model, "claude-sonnet-5-5-low");
+    }
+
+    #[test]
+    fn passwords_persona_filter_popup_passes_validation() {
+        crate::i18n::apply("en");
+        let mut r = validated_rt(|| {
+            let mut ui = Ui::headless();
+            crate::ui::demo_personas(&mut ui);
+            ui.settings.pane = Pane::Passwords;
+            ui.settings.prepare(&ui.prefs.clone(), true);
+            ui.settings.logins = Some(vec![SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() }]);
+            ui
+        });
+        let work = r.state.prefs.personas[1].id.clone();
+
+        r.click("pw-persona");
+        r.frame(0.1);
+        assert_eq!(r.popup_menu().and_then(|m| m.selected_id()), Some(ALL_PERSONAS_ID), "persona filter popup must pass validation and open");
+        r.update(move |_, tx| tx.resolve_popup_menu(Some(&work)));
+        r.frame(0.2);
+        assert!(r.state.settings.login_persona.is_some());
+
+        r.click("pw-persona");
+        r.frame(0.3);
+        assert!(r.popup_menu().is_some());
+        r.update(|_, tx| tx.resolve_popup_menu(Some(ALL_PERSONAS_ID)));
+        r.frame(0.4);
+        assert_eq!(r.state.settings.login_persona, None);
     }
 }
