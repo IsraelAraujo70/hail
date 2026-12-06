@@ -283,7 +283,7 @@ pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
 /// When WebKit can't make an `NSHTTPCookie` of a cookie, wry panics instead of returning an error
 /// (issue #27). It does so before touching the page, so a shape `webkit_can_store` doesn't know
 /// yet is skipped here rather than ending the app.
-pub fn set_cookie(view: &WebView, c: &cookie::Cookie<'static>) -> bool {
+fn set_cookie(view: &WebView, c: &cookie::Cookie<'static>) -> bool {
     matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.set_cookie(c))), Ok(Ok(())))
 }
 
