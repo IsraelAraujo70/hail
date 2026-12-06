@@ -25,7 +25,7 @@ use crate::mascot::{self, Mood};
 use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
-use crate::{START, Shared, agent, library, updater, vault, web};
+use crate::{START, Shared, agent, library, load, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -108,7 +108,8 @@ pub struct Tab {
     pub id: u64,
     pub url: String,
     pub title: String,
-    pub loading: bool,
+    /// The load line under the address field, which also knows whether the page is loading.
+    pub line: load::Line,
     /// The page's icon URL, once it has loaded.
     pub icon: String,
     /// The page has a login form.
@@ -116,6 +117,12 @@ pub struct Tab {
     pub zoom: f64,
     /// The camera and microphone the page holds right now.
     pub capture: Capture,
+}
+
+impl Tab {
+    pub fn loading(&self) -> bool {
+        self.line.loading()
+    }
 }
 
 /// The voice HUD over the address field (status line mode).
@@ -301,10 +308,14 @@ impl Ui {
         let id = self.next_id;
         self.next_id += 1;
         if let Err(e) = web::create(id, &url, &self.shared) {
+            // The assistant marked the page loading when it asked for this tab.
+            self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
             self.set_status(format!("Couldn't open a tab: {e}"), Kind::Error, tx);
             return;
         }
-        self.tabs.push(Tab { id, url, loading: true, zoom: 1.0, ..Tab::default() });
+        let mut tab = Tab { id, url, zoom: 1.0, ..Tab::default() };
+        tab.line.start(web::progress(id));
+        self.tabs.push(tab);
         self.select(self.tabs.len() - 1);
         if focus_address {
             self.focus_address(tx);
@@ -323,7 +334,7 @@ impl Ui {
             self.end_address();
         }
         web::focus_page(id);
-        self.shared.loading.store(self.tabs[index].loading, Ordering::Relaxed);
+        self.shared.loading.store(self.tabs[index].loading(), Ordering::Relaxed);
         self.sync_tabs();
     }
 
@@ -360,10 +371,11 @@ impl Ui {
     /// mustn't pull the keys out of the field the user is typing the next request in.
     pub fn navigate(&mut self, url: &str) {
         self.shared.loading.store(true, Ordering::Relaxed);
+        let id = self.active_id();
+        web::with(id, |v| v.load_url(url));
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.loading = true;
+            t.line.start(web::progress(id));
         }
-        web::with(self.active_id(), |v| v.load_url(url));
     }
 
     fn script(&self, js: &str) {
@@ -393,16 +405,60 @@ impl Ui {
         web::with(t.id, |v| v.zoom(z));
     }
 
-    pub fn page_load(&mut self, id: u64, url: String, finished: bool) {
-        let active = self.active_id();
+    /// A link was followed in tab `id` (maybe in a frame): show its load the moment WebKit starts
+    /// it, rather than when wry reports it (`load`).
+    pub fn watch_load(&mut self, id: u64, tx: &mut Tx) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.line.watch(tx.clock());
+            tx.request_poll();
+        }
+    }
+
+    /// Follows each tab's load with WebKit's own progress (`load`), asking for frames while a line
+    /// moves.
+    fn track_loads(&mut self, tx: &mut Tx) -> bool {
+        let (now, active) = (tx.clock(), self.active_id());
+        let (mut changed, mut line_moved, mut busy) = (false, false, false);
+        for t in &mut self.tabs {
+            if !t.line.busy(now) {
+                continue;
+            }
+            let (was_loading, was_shown) = (t.line.loading(), t.line.shown());
+            t.line.tick(now, web::progress(t.id));
+            let ended_or_began = t.line.loading() != was_loading;
+            if t.id == active {
+                // Only on a change: the assistant may have just asked for a load this tab hasn't
+                // started yet (`PageHandle::navigate`).
+                if ended_or_began {
+                    self.shared.loading.store(t.line.loading(), Ordering::Relaxed);
+                }
+                line_moved |= t.line.shown() != was_shown;
+            }
+            // A background tab's line doesn't show; whether it loads does (its icon pulses).
+            changed |= ended_or_began;
+            busy |= t.line.busy(now);
+        }
+        if busy {
+            tx.wake_after(Duration::from_millis(33));
+        }
+        if line_moved {
+            // A poll's commit lands at once; the line should glide to its new length and fade out.
+            tx.animated();
+        }
+        changed || line_moved
+    }
+
+    /// wry's load events: the page committed (`finished` false) or finished. Whether it is
+    /// loading is WebKit's to say (`track_loads`); the events only tell the line to look.
+    pub fn page_load(&mut self, id: u64, url: String, finished: bool, tx: &mut Tx) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
-        t.loading = !finished;
+        if !finished {
+            t.line.watch(tx.clock());
+        }
+        tx.request_poll();
         t.url = url.clone();
         if !finished {
             t.login = false;
-        }
-        if id == active {
-            self.shared.loading.store(!finished, Ordering::Relaxed);
         }
         if finished {
             self.shared.library.lock().unwrap().visit(&url, &t.title);
@@ -1006,7 +1062,7 @@ impl Ui {
     /// itself checks it is still on that origin when the password arrives (see `fillLogin`).
     pub fn fill_login(&mut self, reply: Sender<String>) {
         let Some(t) = self.active_tab() else { return };
-        if t.loading {
+        if t.loading() {
             let _ = reply.send("error: the page is still loading; try again once it has loaded".into());
             return;
         }
@@ -1192,7 +1248,7 @@ fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Send
 /// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
 /// a Rune field (Rune never sees a click on the page).
 pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = ui.track_loads(tx);
     if let Hud::Answer { until: Some(u), .. } = ui.hud
         && tx.clock() >= u
     {
@@ -1657,15 +1713,18 @@ fn address(ui: &Ui, t: &Theme) -> El {
         }
         field = field.child(trail);
     }
-    if tab.loading && !start {
-        // Load progress: an accent segment sweeping along the field's bottom edge.
+    // The page's own URL, which WebKit changes as soon as a load starts: `tab.url` still says the
+    // start page until the new one answers, and the line must show from the click.
+    let leaving_start = || !is_start(&web::current_url(tab.id).unwrap_or_else(|| tab.url.clone()));
+    if let Some(p) = tab.line.shown().filter(|_| leaving_start()) {
+        // Load progress, as in Safari: an accent line along the field's bottom edge that fills as
+        // the page loads, then fades (`load`).
         field = field.child(
             el().key("progress-track")
-                .absolute(14.0, 33.5)
+                .pin(Some(14.0), Some(33.5), Some(14.0), None)
                 .h(2.0)
-                .w_full()
                 .clip_rounded(1.0)
-                .child(el().key("progress").h(2.0).w(90.0).radius(1.0).fill(t.accent).looping(LoopSpec::slide(1.6, [-1.0, 0.0], [6.0, 0.0]))),
+                .child(el().key("progress").h(2.0).w_frac(p as f32).radius(1.0).fill(t.accent)),
         );
     }
     field
@@ -1777,7 +1836,7 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
             .on_press(move |ui: &mut Ui| close_id(ui, id))
             .child(glyph(&icons::CLOSE, 10.0, t.text2));
         let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
-        if tab.loading {
+        if tab.loading() {
             fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
         }
         let fg = if active { t.text } else { t.text.alpha(t.text.a * 0.74) };
@@ -1924,7 +1983,7 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
         r = r.fill(t.accent.alpha(0.24));
     }
     let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if rail { 20.0 } else { 16.0 });
-    if tab.loading {
+    if tab.loading() {
         fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
     }
     r = r.child(fav);
@@ -2208,8 +2267,19 @@ fn suggest_view(s: &Suggest, cx: &mut Cx<Suggest>) -> El {
 
 // ── Headless scenes (design review: `voice-browser --rune --snap out.png --scene NAME`) ──
 
+fn demo_load(ui: &mut Ui, p: f64) {
+    demo_tabs(ui);
+    if let Some(t) = ui.tabs.get_mut(ui.active) {
+        t.line.start(Some((true, 0.0)));
+        t.line.tick(0.0, Some((p < 1.0, p)));
+    }
+}
+
 pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("tabs", demo_tabs),
+    // The load line part way, and full (it fades from there).
+    ("loading", |ui| demo_load(ui, 0.62)),
+    ("loaded", |ui| demo_load(ui, 1.0)),
     ("side-panel", |ui| {
         demo_tabs(ui);
         ui.prefs.layout = "side".into();

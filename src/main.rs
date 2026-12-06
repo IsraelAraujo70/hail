@@ -15,6 +15,7 @@ mod chrome;
 mod config;
 mod history;
 mod library;
+mod load;
 mod mascot;
 mod media;
 mod memory;

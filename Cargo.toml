@@ -47,7 +47,7 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKPreferences", "WKWebView", "WKWebViewConfiguration"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKPreferences", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration"] }
 
 # A plain main on the main thread, where WebKit has to run.
 [[test]]
