@@ -11,8 +11,10 @@
 //! 3. On "Restart to update": `target = current_target()?`, `stage = prepare(&release, &target)?`,
 //!    `install(&stage, &target, &release.tag_name, &notice_path())?`, then quit the app. The helper waits
 //!    for this process to exit, swaps the .app, relaunches it, and keeps the old one until it confirms.
-//! 4. A few seconds after startup, before any update starts: `adopt_name()` renames a bundle still called
-//!    "Voice Browser.app" (where installs from before the rename update into) to "Hail.app".
+//! 4. As the app quits: `adopt_name()` renames a bundle still called "Voice Browser.app" (where
+//!    installs from before the rename update into) to "Hail.app". Never while it runs: LaunchServices
+//!    keeps a running app at the path it launched from, so a restarted Dock (which also owns ⌘Tab)
+//!    can't find it and leaves it out of both (issue #26).
 //!
 //! The repository is private, so requests carry a token (see [`token`]); it is only sent to
 //! api.github.com and never logged or written. Only builds signed by the same identity as the running
@@ -142,17 +144,11 @@ pub fn install_target(executable: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Where this process's bundle lives now: the path [`adopt_name`] renamed it to, else the enclosing
-/// .app of the executable. After a rename `current_exe` fails (std canonicalizes the launch path,
-/// which no longer exists), so after startup this is the only way to the bundle.
+/// Where this process's bundle lives: the enclosing .app of the executable ([`adopt_name`] only moves
+/// it as the process ends).
 pub fn current_target() -> Result<PathBuf, String> {
-    match RENAMED.get() {
-        Some(bundle) => Ok(bundle.clone()),
-        None => install_target(&std::env::current_exe().map_err(|e| e.to_string())?),
-    }
+    install_target(&std::env::current_exe().map_err(|e| e.to_string())?)
 }
-
-static RENAMED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Where a bundle should move to become `Hail.app`, if it should. Only a bundle still called
 /// `Voice Browser.app` moves, never a name the user picked, and never onto an existing `Hail.app`.
@@ -165,13 +161,13 @@ fn adopted_name(bundle: &Path, staged: bool, hail_exists: bool) -> Option<PathBu
 }
 
 /// Renames this process's bundle from `Voice Browser.app` to `Hail.app` (see [`adopted_name`]).
-/// The UI calls it once, a few seconds after startup, after [`confirm_start`]. A folder this user
-/// can't write to keeps the old name: taking the lock fails and nothing changes.
+/// The app calls it as it quits, so the next launch starts from the new path. A quit for an update
+/// holds the stage, so the swapped-in version keeps the old name until its own quit. A folder this
+/// user can't write to keeps the old name: taking the lock fails and nothing changes.
 pub fn adopt_name() {
     let Ok(bundle) = current_target() else { return };
     if let Some(renamed) = adopt_in(&bundle) {
         eprintln!("[update] renamed {} to {}", bundle.display(), renamed.display());
-        let _ = RENAMED.set(renamed);
     }
 }
 

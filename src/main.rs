@@ -14,9 +14,12 @@ mod audio;
 mod chrome;
 mod config;
 mod i18n;
+mod history;
 mod library;
+mod load;
 mod mascot;
 mod media;
+mod memory;
 mod providers;
 mod settings;
 mod theme;
@@ -61,6 +64,8 @@ pub struct Shared {
     pub tabs: Mutex<(Vec<(String, String)>, usize)>,
     /// Origins with a saved password (no passwords), so page loads never touch the Keychain.
     pub login_origins: Mutex<HashSet<String>>,
+    /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
+    pub memory: Arc<Mutex<memory::Store>>,
     pub commands: Sender<String>,
     pub app: OnceLock<AppHandle<Ui>>,
 }
@@ -280,6 +285,12 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
         }
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
+            // "Cancel" answers a skill waiting for a yes, too.
+            // (Let go of the store before logging: the log writes to it too.)
+            let dropped = shared.memory.lock().unwrap().answer(false);
+            if let Some(dropped) = dropped {
+                shared.log(Role::Note, &dropped);
+            }
             shared.ui(move |ui, tx| {
                 web::release_all();
                 ui.heard = heard;
@@ -358,6 +369,7 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
         };
         agent.instructions = config.instructions.clone();
+        agent.memory = shared.memory.clone();
         agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::Relaxed);
         shared.working.store(true, Ordering::Relaxed);
@@ -472,6 +484,23 @@ pub fn hotkey_label(spec: &str) -> String {
 pub fn command_link(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
     (u.scheme() == "vb" && u.host_str() == Some("command")).then(|| u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()))?
+}
+
+/// A link another app opened with Hail, if it's a web page (the only schemes the bundle claims).
+fn web_link(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    matches!(u.scheme(), "http" | "https").then(|| u.into())
+}
+
+/// `App::on_open_url`: links the system hands Hail as the default browser open in a new tab. The
+/// one that launched the app arrives before the first tabs open, so it joins them instead.
+fn open_link(ui: &mut Ui, url: &str, tx: &mut Tx) {
+    let Some(url) = web_link(url) else { return };
+    if ui.tabs.is_empty() {
+        ui.launch_urls.push(url);
+    } else {
+        ui.open_tab(Some(url), false, tx);
+    }
 }
 
 pub fn fmt_count(n: usize) -> String {
@@ -643,9 +672,6 @@ fn main() {
         // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
         unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
     }
-    if urls.is_empty() {
-        urls.push(START.into());
-    }
     rune::prewarm_gpu();
 
     let config = Config::load();
@@ -677,6 +703,8 @@ fn main() {
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
         login_origins: Mutex::new(Default::default()),
+        // A simulated run (tests, CI) keeps its conversations and memories to itself.
+        memory: Arc::new(Mutex::new(if simulating { memory::Store::default() } else { memory::Store::open(&config::dir()) })),
         commands: cmd_tx,
         app: OnceLock::new(),
     });
@@ -699,7 +727,15 @@ fn main() {
         .window_options(WindowOptions { transparent: true, ..Default::default() })
         .macos_window(MacWindowOptions::default())
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
-        .on_quit(|ui, _| ui.shared.library.lock().unwrap().save());
+        .on_open_url(open_link)
+        .on_quit(|ui, _| {
+            ui.shared.library.lock().unwrap().save();
+            // Only as the process ends: a running app whose bundle moved drops out of a restarted
+            // Dock and ⌘Tab (issue #26).
+            if !ui.simulating {
+                updater::adopt_name();
+            }
+        });
     // A simulated run (tests, CI) or VOICE_BROWSER_BACKGROUND=1 opens without taking focus from
     // the app you're working in.
     if simulating || std::env::var_os("VOICE_BROWSER_BACKGROUND").is_some() {
@@ -740,6 +776,11 @@ fn main() {
                     ui.set_status(tr_with("mic.unavailable", &[("error", e)]), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
+                let mut urls = urls;
+                urls.append(&mut ui.launch_urls);
+                if urls.is_empty() {
+                    urls.push(START.into());
+                }
                 for u in urls {
                     ui.open_tab(Some(u), false, tx);
                 }
@@ -757,9 +798,6 @@ fn main() {
             let shared = shared.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(8));
-                // By now a helper that installed this version has seen it confirm and left, so the
-                // bundle may take the new name.
-                updater::adopt_name();
                 loop {
                     shared.ui(|ui, _| {
                         if ui.prefs.auto_update {
@@ -830,6 +868,15 @@ mod tests {
         assert!(pt.contains("<html lang=\"pt-BR\">") && pt.contains("<title>Página Inicial</title>") && pt.contains("Para onde?") && pt.contains("Abrir o YouTube"), "{pt}");
         assert!(!pt.contains("__") && !pt.contains("Where to?"), "everything the page says came from the catalog");
         crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn only_web_links_from_other_apps_open() {
+        assert_eq!(super::web_link("https://example.com/a?b=1").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(super::web_link("http://localhost:3000").as_deref(), Some("http://localhost:3000/"));
+        for other in ["file:///etc/passwd", "javascript:alert(1)", "vb://command/?q=x", "not a url"] {
+            assert_eq!(super::web_link(other), None, "{other}");
+        }
     }
 
     #[test]
