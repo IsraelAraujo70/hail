@@ -170,6 +170,19 @@ impl Library {
         added
     }
 
+    /// Takes one page out of the history (the History page's ×).
+    pub fn forget(&mut self, url: &str) {
+        let before = self.history.len();
+        self.history.retain(|v| v.url != url);
+        self.dirty |= self.history.len() != before;
+    }
+
+    /// Empties the history; favorites and site icons stay.
+    pub fn clear_history(&mut self) {
+        self.dirty |= !self.history.is_empty();
+        self.history.clear();
+    }
+
     pub fn import_favorites(&mut self, favorites: Vec<Favorite>) -> usize {
         let before = self.favorites.len();
         for f in favorites {
@@ -356,6 +369,17 @@ mod tests {
         again.remove(&work);
         assert!(!file_of(&work).exists());
         let _ = std::fs::remove_file(file_of(crate::persona::DEFAULT_ID));
+    }
+
+    #[test]
+    fn forgetting_a_page_or_clearing_keeps_favorites() {
+        let mut l = lib();
+        l.toggle_favorite("https://github.com/", "GitHub");
+        l.forget("https://www.youtube.com/");
+        assert!(l.history.iter().all(|v| v.url != "https://www.youtube.com/"));
+        assert_eq!(l.history.len(), 2);
+        l.clear_history();
+        assert!(l.history.is_empty() && l.is_favorite("https://github.com/"));
     }
 
     #[test]

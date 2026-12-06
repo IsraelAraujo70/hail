@@ -107,7 +107,7 @@ pub fn restorable_url(url: &str) -> Option<String> {
     if u.is_empty() || u == "about:blank" || u == START || u == START.trim_end_matches('/') {
         return Some(START.into());
     }
-    if u.starts_with("http://") || u.starts_with("https://") {
+    if u.starts_with("http://") || u.starts_with("https://") || u == crate::HISTORY || u == crate::DOWNLOADS {
         return Some(u.to_owned());
     }
     None

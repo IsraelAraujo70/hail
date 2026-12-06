@@ -117,6 +117,7 @@ pub fn run_stream(on: bool) {
 pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Arc<Shared>) -> Result<(), String> {
     let app = shared.app.get().cloned().ok_or("the app isn't running")?;
     let (a1, a2, a3, a_watch, a_ipc) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let (a_dl, a_dl_end, a_do) = (app.clone(), app.clone(), app.clone());
     let (s1, s2) = (shared.clone(), shared.clone());
     let (p_start, p_open) = (persona.id.clone(), persona.id.clone());
     let ipc_token = crate::save_login::new_ipc_token();
@@ -148,7 +149,7 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
                 }
             });
         if register_vb {
-            builder = builder.with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1, &p_start));
+            builder = builder.with_custom_protocol("vb".into(), move |_, req| crate::vb_page(&s1, &p_start, &req.uri().to_string()));
         }
         let builder = builder
             .with_bounds(bounds(rect))
@@ -164,10 +165,25 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
                 let finished = matches!(ev, PageLoadEvent::Finished);
                 a1.update(move |ui, tx| ui.page_load(id, url, finished, tx));
             })
+            // WebKit saves downloads to ~/Downloads under a free name; the list keeps where each went.
+            .with_download_started_handler(move |url, path| {
+                let path = path.display().to_string();
+                a_dl.update(move |ui, tx| ui.download_started(url, path, tx));
+                true
+            })
+            .with_download_completed_handler(move |url, _, ok| a_dl_end.update(move |ui, tx| ui.download_finished(url, ok, tx)))
             .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
             // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
             // start page may: any other page could otherwise talk to the assistant as the user.
             .with_navigation_handler(move |url| match crate::command_link(&url) {
+                // History and Downloads ask for their buttons with vb://do/ links; no other page may.
+                None if url.starts_with("vb://do/") => {
+                    let internal = current_url(id).is_some_and(|u| u.starts_with(crate::HISTORY) || u.starts_with(crate::DOWNLOADS));
+                    if let (true, Some(action)) = (internal, crate::page_action(&url)) {
+                        a_do.update(move |ui, tx| ui.page_action(id, action, tx));
+                    }
+                    false
+                }
                 Some(text) => {
                     // The assistant clicking a chip (it reads the start page too) would ask itself again.
                     let from_start = current_url(id).is_some_and(|u| u.starts_with(crate::START));

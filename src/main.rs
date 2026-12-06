@@ -14,6 +14,7 @@ mod audio;
 mod bitwarden;
 mod chrome;
 mod config;
+mod downloads;
 mod fill;
 mod groups;
 mod i18n;
@@ -81,6 +82,8 @@ pub struct Shared {
     pub pending_fill: Mutex<Option<fill::PendingFill>>,
     /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
     pub memory: Arc<Mutex<memory::Store>>,
+    /// Files pages downloaded (the Downloads page).
+    pub downloads: Mutex<downloads::Downloads>,
     pub commands: Sender<(String, bool)>,
     pub app: OnceLock<AppHandle<Ui>>,
 }
@@ -627,9 +630,67 @@ fn simulate(files: Vec<String>, audio_tx: Sender<AudioEvent>, idle: Receiver<()>
     });
 }
 
+pub const HISTORY: &str = "vb://history/";
+pub const DOWNLOADS: &str = "vb://downloads/";
+
+type Page = wry::http::Response<std::borrow::Cow<'static, [u8]>>;
+
+fn page(content_type: &str, body: String) -> Page {
+    wry::http::Response::builder().header("Content-Type", content_type).body(std::borrow::Cow::Owned(body.into_bytes())).unwrap()
+}
+
+/// Every `vb://` page a tab in `persona` asks for: History, Downloads (and its live list), or the Start Page.
+pub fn vb_page(shared: &Shared, persona: &str, uri: &str) -> Page {
+    let u = url::Url::parse(uri).ok();
+    match (u.as_ref().and_then(|u| u.host_str()), u.as_ref().map_or("/", |u| u.path())) {
+        (Some("history"), _) => history_page(shared, persona),
+        (Some("downloads"), "/data") => page("application/json", json!(shared.downloads.lock().unwrap().page_rows()).to_string()),
+        (Some("downloads"), _) => downloads_page(shared),
+        _ => start_page(shared, persona),
+    }
+}
+
+/// Fills an internal page's template with its language, title and data.
+fn fill_page(template: &str, title: &str, data: &Value) -> Page {
+    let html = template.replace("__LANG__", i18n::current().tag()).replace("__TITLE__", title).replace("__DATA__", &data.to_string().replace("</", "<\\/"));
+    page("text/html; charset=utf-8", html)
+}
+
+/// `vb://history/`: the persona's visited pages, newest first, by day and searchable.
+fn history_page(shared: &Shared, persona: &str) -> Page {
+    let words = json!({
+        "search": tr("browsing.search"), "clear": tr("browsing.clear"), "confirm": tr("browsing.clear_confirm"),
+        "today": tr("browsing.today"), "yesterday": tr("browsing.yesterday"), "empty": tr("browsing.empty"),
+        "no_match": tr("browsing.no_match"), "remove": tr("browsing.remove"),
+    });
+    let data = {
+        let mut libs = shared.library.lock().unwrap();
+        let lib = libs.get(persona);
+        let rows: Vec<Value> = lib.history.iter().map(|v| json!({"url": v.url, "title": v.title, "last": v.last, "icon": lib.icons.get(library::host(&v.url))})).collect();
+        json!({"history": rows, "t": words})
+    };
+    fill_page(include_str!("history.html"), tr("browsing.title"), &data)
+}
+
+/// `vb://downloads/`: the files pages downloaded, with Open and Show in Finder.
+fn downloads_page(shared: &Shared) -> Page {
+    let words = json!({
+        "clear": tr("downloads.clear"), "open": tr("downloads.open"), "reveal": tr("downloads.reveal"), "remove": tr("downloads.remove"),
+        "active": tr("downloads.active"), "failed": tr("downloads.failed"), "missing": tr("downloads.missing"), "empty": tr("downloads.empty"),
+    });
+    let data = json!({"downloads": shared.downloads.lock().unwrap().page_rows(), "t": words});
+    fill_page(include_str!("downloads.html"), tr("downloads.title"), &data)
+}
+
+/// What a History or Downloads page asked for with a `vb://do/?a=…` link (only those pages may).
+pub fn page_action(url: &str) -> Option<Vec<(String, String)>> {
+    let u = url::Url::parse(url).ok()?;
+    (u.scheme() == "vb" && u.host_str() == Some("do")).then(|| u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect())
+}
+
 /// The `vb://start/` page of a tab in `persona`: that persona's favorites and most visited sites,
 /// under its name when there are several.
-pub fn start_page(shared: &Shared, persona: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+pub fn start_page(shared: &Shared, persona: &str) -> Page {
     let (mode, hotkey, name, a11y, color, ink_light, ink_dark, icon) = {
         let c = shared.config.lock().unwrap();
         let (name, a11y, color, ink_light, ink_dark, icon) = if c.personas.len() > 1 {
@@ -678,11 +739,7 @@ pub fn start_page(shared: &Shared, persona: &str) -> wry::http::Response<std::bo
             "t": words,
         })
     };
-    let html = include_str!("start.html")
-        .replace("__LANG__", i18n::current().tag())
-        .replace("__TITLE__", tr("start.title"))
-        .replace("__DATA__", &data.to_string().replace("</", "<\\/"));
-    wry::http::Response::builder().header("Content-Type", "text/html; charset=utf-8").body(std::borrow::Cow::Owned(html.into_bytes())).unwrap()
+    fill_page(include_str!("start.html"), tr("start.title"), &data)
 }
 
 /// "alt+Space" → "⌥Space", the way macOS writes shortcuts.
@@ -783,9 +840,11 @@ pub fn menu() -> Vec<MenuItem<Ui>> {
         item("History", "back", tr("menu.back"), Some("cmd+bracketleft"), |ui, _| ui.back()),
         item("History", "forward", tr("menu.forward"), Some("cmd+bracketright"), |ui, _| ui.forward()),
         item("History", "start-page", tr("menu.start_page"), Some("cmd+shift+h"), |ui, _| ui.load(START)),
+        item("History", "show-history", tr("menu.show_history"), Some("cmd+y"), |ui, tx| ui.open_internal(HISTORY, tx)),
         MenuItem::separator().menu("History"),
         item("History", "add-favorite", tr("menu.add_favorite"), Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
         item("Voice", "listen", tr("menu.listen"), Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
+        item("Window", "downloads", tr("menu.downloads"), Some("cmd+alt+l"), |ui, tx| ui.open_internal(DOWNLOADS, tx)),
         MenuItem::separator().menu("Window"),
         item("Window", "next-tab", tr("menu.next_tab"), Some("ctrl+tab"), |ui, _| ui.step_tab(1)),
         item("Window", "prev-tab", tr("menu.prev_tab"), Some("ctrl+shift+tab"), |ui, _| ui.step_tab(-1)),
@@ -935,6 +994,7 @@ fn main() {
         pending_fill: Mutex::new(None),
         // A simulated run (tests, CI) keeps its conversations and memories to itself.
         memory: Arc::new(Mutex::new(if simulating { memory::Store::default() } else { memory::Store::open(&config::dir()) })),
+        downloads: Mutex::new(if simulating { Default::default() } else { downloads::Downloads::on_disk() }),
         commands: cmd_tx,
         app: OnceLock::new(),
     });
@@ -1139,6 +1199,13 @@ mod tests {
         assert_eq!(super::command_link("vb://command/?q=Open%20YouTube").as_deref(), Some("Open YouTube"));
         assert_eq!(super::command_link("vb://start/"), None);
         assert_eq!(super::command_link("https://command/?q=x"), None);
+    }
+
+    #[test]
+    fn internal_pages_ask_with_vb_do_links_only() {
+        assert_eq!(super::page_action("vb://do/?a=open&id=3"), Some(vec![("a".into(), "open".into()), ("id".into(), "3".into())]));
+        assert_eq!(super::page_action("https://do/?a=open&id=3"), None);
+        assert_eq!(super::page_action("vb://command/?q=x"), None);
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
 use crate::persona::Persona;
-use crate::{START, Shared, agent, fill, groups, library, load, save_login, session, updater, vault, web};
+use crate::{DOWNLOADS, HISTORY, START, Shared, agent, downloads, fill, groups, library, load, save_login, session, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -355,6 +355,7 @@ impl Ui {
             login_origins: Default::default(),
             pending_fill: Default::default(),
             memory: Default::default(),
+            downloads: Default::default(),
             commands,
             app: Default::default(),
         }))
@@ -2694,6 +2695,75 @@ impl Ui {
         self.set_status(if added { tr("status.fav_added") } else { tr("status.fav_removed") }.into(), Kind::Done, tx);
     }
 
+    /// History or Downloads: the persona's tab that already shows it, or a new one.
+    pub fn open_internal(&mut self, page: &str, tx: &mut Tx) {
+        let persona = self.active_persona();
+        match self.tabs.iter().position(|t| t.persona == persona && t.url.starts_with(page)) {
+            Some(i) => self.select(i),
+            None => self.open_tab(Some(page.to_owned()), false, tx),
+        }
+    }
+
+    /// A button on the History or Downloads page in tab `id` (`crate::page_action`).
+    pub fn page_action(&mut self, id: u64, action: Vec<(String, String)>, _tx: &mut Tx) {
+        let Some(persona) = self.tabs.iter().find(|t| t.id == id).map(|t| t.persona.clone()) else { return };
+        let arg = |k: &str| action.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        let download_id = arg("id").and_then(|i| i.parse::<u64>().ok());
+        let path = download_id.and_then(|i| self.shared.downloads.lock().unwrap().get(i).map(|d| d.path.clone()));
+        match arg("a") {
+            Some("forget") => {
+                let mut libs = self.shared.library.lock().unwrap();
+                libs.get(&persona).forget(arg("url").unwrap_or_default());
+                libs.save();
+            }
+            Some("clear-history") => {
+                let mut libs = self.shared.library.lock().unwrap();
+                libs.get(&persona).clear_history();
+                libs.save();
+            }
+            Some("open") => path.into_iter().for_each(|p| downloads::open(&p, false)),
+            Some("reveal") => path.into_iter().for_each(|p| downloads::open(&p, true)),
+            Some("remove") => {
+                download_id.into_iter().for_each(|i| self.shared.downloads.lock().unwrap().remove(i));
+                self.refresh_downloads();
+            }
+            Some("clear-downloads") => {
+                self.shared.downloads.lock().unwrap().clear();
+                self.refresh_downloads();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn download_started(&mut self, url: String, path: String, tx: &mut Tx) {
+        self.shared.downloads.lock().unwrap().start(&url, &path);
+        // A download link that opened a new tab leaves it blank; it goes, as in Chrome.
+        if self.tabs.len() > 1 {
+            if let Some(i) = self.tabs.iter().position(|t| t.url == url && t.title.is_empty() && !t.pinned) {
+                self.close(i);
+            }
+        }
+        self.set_status(tr_with("status.download_started", &[("name", &downloads::name_of(&path))]), Kind::Done, tx);
+        self.refresh_downloads();
+    }
+
+    pub fn download_finished(&mut self, url: String, ok: bool, tx: &mut Tx) {
+        let Some(d) = self.shared.downloads.lock().unwrap().finish(&url, ok) else { return };
+        let name = downloads::name_of(&d.path);
+        match ok {
+            true => self.set_status(tr_with("status.download_done", &[("name", &name)]), Kind::Done, tx),
+            false => self.set_status(tr_with("status.download_failed", &[("name", &name)]), Kind::Error, tx),
+        }
+        self.refresh_downloads();
+    }
+
+    /// Open Downloads pages redraw their list in place.
+    fn refresh_downloads(&self) {
+        for t in self.tabs.iter().filter(|t| t.loaded && t.url.starts_with(DOWNLOADS)) {
+            web::with(t.id, |v| v.evaluate_script("window.__refresh && window.__refresh()"));
+        }
+    }
+
     pub fn refresh_favorites(&mut self) {
         let persona = self.active_persona();
         self.favorites = self.shared.library.lock().unwrap().get(&persona).favorites.clone();
@@ -3647,6 +3717,10 @@ fn host_of(url: &str) -> String {
 fn tab_title(t: &Tab) -> String {
     if !t.title.is_empty() {
         t.title.clone()
+    } else if t.url.starts_with(HISTORY) {
+        tr("browsing.title").into()
+    } else if t.url.starts_with(DOWNLOADS) {
+        tr("downloads.title").into()
     } else if is_start(&t.url) {
         tr("menu.start_page").into()
     } else {
@@ -3714,6 +3788,10 @@ pub fn glyph(i: &'static Icon, size: f32, color: Color) -> El {
 
 /// A site's icon: its favicon, a letter tile while it has none, or the Start Page's star.
 fn site_icon(ui: &Ui, t: &Theme, url: &str, icon_url: &str, title: &str, px: f32) -> El {
+    let internal = if url.starts_with(HISTORY) { Some(&icons::CLOCK) } else if url.starts_with(DOWNLOADS) { Some(&icons::DOWNLOAD) } else { None };
+    if let Some(i) = internal {
+        return el().size(px, px).radius(px * 0.25).fill(t.accent).center().child(glyph(i, px * 0.7, Color::WHITE));
+    }
     if is_start(url) {
         return el().size(px, px).radius(px * 0.25).fill(t.accent).center().child(glyph(&icons::STAR_FILL, px * 0.62, Color::WHITE));
     }
@@ -3876,10 +3954,32 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool, chrome: rune::C
     bar.child(capsule(t, "actions").child(mic_button(ui, t, "mic", 30.0)).child(divider(t)).child(assist_button(ui, t)))
         .child(
             capsule(t, "ntgroup")
+                .child(tool_button(t, "browse-history", &icons::CLOCK, tr("toolbar.history_help"), |ui, tx| ui.open_internal(HISTORY, tx)))
+                .child(divider(t))
+                .child(downloads_button(ui, t))
+                .child(divider(t))
                 .child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx)))
                 .child(divider(t))
                 .child(tool_button(t, "settings", &icons::GEAR, tr("toolbar.settings_help"), |ui, tx| ui.open_settings(None, tx))),
         )
+}
+
+/// Downloads: tinted with the accent while a file is on its way.
+fn downloads_button(ui: &Ui, t: &Theme) -> El {
+    let active = ui.shared.downloads.lock().unwrap().active() > 0;
+    let help = tr("toolbar.downloads_help");
+    el().key("browse-downloads")
+        .role("button")
+        .label(help)
+        .help(help)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if active { t.accent.alpha(0.16) } else { Color::TRANSPARENT })
+        .hover(t.hover)
+        .press(t.press)
+        .on_press_tx(|ui: &mut Ui, tx| ui.open_internal(DOWNLOADS, tx))
+        .child(glyph(&icons::DOWNLOAD, 17.0, if active { t.accent } else { t.text }))
 }
 
 fn mic_help(ui: &Ui) -> String {
@@ -7201,6 +7301,39 @@ mod tests {
         let mut out = String::new();
         r.update(|ui, tx| out = f(ui, tx));
         out
+    }
+
+    #[test]
+    fn history_and_downloads_open_once_per_persona_and_their_buttons_act() {
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        let mut r = rt(ui);
+        r.click("browse-history");
+        r.click("browse-history");
+        assert_eq!(r.state.tabs.iter().filter(|t| t.url == HISTORY).count(), 1, "the second press goes back to the same tab");
+        assert_eq!(r.state.active_tab().map(|t| t.url.as_str()), Some(HISTORY));
+        r.click("browse-downloads");
+        assert_eq!(r.state.active_tab().map(|t| t.url.as_str()), Some(DOWNLOADS));
+
+        let (history_tab, persona) = r.state.tabs.iter().find(|t| t.url == HISTORY).map(|t| (t.id, t.persona.clone())).unwrap();
+        r.state.shared.library.lock().unwrap().get(&persona).visit("https://github.com/", "GitHub");
+        r.state.shared.library.lock().unwrap().get(&persona).visit("https://news.ycombinator.com/", "HN");
+        let forget = crate::page_action("vb://do/?a=forget&url=https%3A%2F%2Fgithub.com%2F").unwrap();
+        r.update(move |ui, tx| ui.page_action(history_tab, forget, tx));
+        let left = |r: &rune::Runtime<Ui>| r.state.shared.library.lock().unwrap().get(&persona).history.iter().map(|v| v.url.clone()).collect::<Vec<_>>();
+        assert_eq!(left(&r), ["https://news.ycombinator.com/"]);
+        let clear = crate::page_action("vb://do/?a=clear-history").unwrap();
+        r.update(move |ui, tx| ui.page_action(history_tab, clear, tx));
+        assert!(left(&r).is_empty());
+
+        assert_eq!(tab_title(r.state.active_tab().unwrap()), "Downloads");
+        r.update(|ui, tx| ui.open_tab(Some("https://example.com/a.zip".into()), false, tx));
+        let before = r.state.tabs.len();
+        r.update(|ui, tx| ui.download_started("https://example.com/a.zip".into(), "/tmp/a.zip".into(), tx));
+        assert_eq!(r.state.tabs.len(), before - 1, "the blank tab the download link opened closes");
+        assert_eq!(r.state.shared.downloads.lock().unwrap().active(), 1, "the toolbar button lights up while it runs");
+        r.update(|ui, tx| ui.download_finished("https://example.com/a.zip".into(), true, tx));
+        assert_eq!(r.state.shared.downloads.lock().unwrap().active(), 0);
     }
 
     #[test]
