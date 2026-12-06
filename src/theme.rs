@@ -282,6 +282,7 @@ pub mod icons {
     line_icon!(EXPAND, r#"<path d="M9 6l6 6-6 6"/>"#);
     line_icon!(CHEVRONS, r#"<path d="M8.5 9.5 12 6l3.5 3.5M8.5 14.5 12 18l3.5-3.5"/>"#);
     line_icon!(APPEARANCE, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>"#);
+    line_icon!(BOOK, r#"<path d="M12 6.5c-2.2-1.6-4.9-2-7.5-1.5v13c2.6-.5 5.3-.1 7.5 1.5 2.2-1.6 4.9-2 7.5-1.5V5c-2.6-.5-5.3-.1-7.5 1.5zM12 6.5v13"/>"#);
     line_icon!(IMPORT, r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>"#);
     pub static LOCK: Icon = Icon {
         name: "LOCK",

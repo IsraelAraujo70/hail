@@ -1,5 +1,6 @@
 //! page.js in a real WebKit view: the assistant's cursor, ring and glow never reach the page
-//! snapshot, never take a click, and never look like a DOM change to the page. A plain `main`
+//! snapshot, never take a click, and never look like a DOM change to the page. Also
+//! no_passkeys.js, which a build without Apple's passkey entitlement runs in every page. A plain `main`
 //! (harness = false) because WebKit runs on the main thread; the view is never put in a window, so
 //! nothing shows on screen or takes focus.
 
@@ -23,10 +24,11 @@ mod webkit {
     use objc2::runtime::AnyObject;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSRunLoop, NSString, NSURL};
-    use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+    use objc2_web_kit::{WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
     use serde_json::Value;
 
     const PAGE_JS: &str = include_str!("../src/page.js");
+    const NO_PASSKEYS: &str = include_str!("../src/no_passkeys.js");
 
     /// A page that fights back: its stylesheet tries to make everything clickable and on top.
     const FIXTURE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Fixture</title>
@@ -58,10 +60,20 @@ mod webkit {
 
     impl Page {
         fn load(mtm: MainThreadMarker, html: &str) -> Page {
+            Page::load_with(mtm, html, None)
+        }
+
+        /// Loads `html`, running `start_js` at document start in every frame first, as wry's
+        /// initialization scripts do.
+        fn load_with(mtm: MainThreadMarker, html: &str, start_js: Option<&str>) -> Page {
             let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(900.0, 700.0));
             // SAFETY: plain WebKit calls on the main thread with valid arguments.
             let view = unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
+                if let Some(js) = start_js {
+                    let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(mtm.alloc(), &NSString::from_str(js), WKUserScriptInjectionTime::AtDocumentStart, false);
+                    config.userContentController().addUserScript(&script);
+                }
                 let view = WKWebView::initWithFrame_configuration(mtm.alloc(), frame, &config);
                 view.loadHTMLString_baseURL(&NSString::from_str(html), NSURL::URLWithString(&NSString::from_str("https://fixture.test/")).as_deref());
                 view
@@ -101,6 +113,22 @@ mod webkit {
                     return v;
                 }
                 assert!(start.elapsed() < Duration::from_secs(10), "{expr} never answered");
+                spin(0.01);
+            }
+        }
+    }
+
+    impl Page {
+        /// Waits for the promise `expr` evaluates to: `{"v": value}`, or `{"e": error}`.
+        fn resolve(&self, expr: &str) -> Value {
+            self.eval(&format!("(window.__vbDone = null, Promise.resolve().then(() => {expr}).then((v) => (window.__vbDone = {{ v }}), (e) => (window.__vbDone = {{ e: String(e) }})), 0)"));
+            let start = Instant::now();
+            loop {
+                let done = self.eval("window.__vbDone");
+                if !done.is_null() {
+                    return done;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "{expr} never settled");
                 spin(0.01);
             }
         }
@@ -193,5 +221,36 @@ mod webkit {
         check("and the edge still glows", csp.eval("getComputedStyle(window.__vbHands.glow).boxShadow !== 'none'") == true);
         check("and the page's elements are all still there", csp.eval("snapshot().elements.length") == first);
         println!("page.js: all checks passed");
+
+        passkeys(mtm);
+    }
+
+    /// What a sign-in page learns about passkeys, in this unentitled process as in Hail's own build.
+    fn passkeys(mtm: MainThreadMarker) {
+        const UVPAA: &str = "PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()";
+        const CONDITIONAL: &str = "PublicKeyCredential.isConditionalMediationAvailable()";
+        const CAPS: &str = "PublicKeyCredential.getClientCapabilities ? PublicKeyCredential.getClientCapabilities() : 'none'";
+        let plain = Page::load(mtm, FIXTURE);
+        check("a secure page has WebAuthn", plain.eval("typeof PublicKeyCredential") == "function");
+        // What WebKit says on its own, without the entitlement: the reason sites offer passkeys.
+        println!("# WebKit alone: platform authenticator {}, conditional {}, capabilities {}", plain.resolve(UVPAA), plain.resolve(CONDITIONAL), plain.resolve(CAPS));
+
+        check("WebKit alone answers with its own code", plain.eval("/native code/.test(PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable)") == true);
+
+        let page = Page::load_with(mtm, FIXTURE, Some(NO_PASSKEYS));
+        // WebKit itself may already say false on a Mac with no Touch ID (CI): the answer must be ours.
+        check("the page asks no_passkeys.js, not WebKit", page.eval("/native code/.test(PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable)") == false);
+        check("no user-verifying platform authenticator is reported", page.resolve(UVPAA)["v"] == false);
+        check("nor passkeys in autofill", page.resolve(CONDITIONAL)["v"] == false && page.eval("/native code/.test(PublicKeyCredential.isConditionalMediationAvailable)") == false);
+        let caps = page.resolve(CAPS);
+        let webkit_has_caps = plain.eval("typeof PublicKeyCredential.getClientCapabilities") == "function";
+        check(
+            &format!("nor in the client capabilities ({})", caps["v"]),
+            (!webkit_has_caps && caps["v"] == "none") || (caps["v"] != "none" && ["passkeyPlatformAuthenticator", "userVerifyingPlatformAuthenticator", "conditionalGet", "conditionalCreate", "hybridTransport"].iter().all(|k| caps["v"][k] == false)),
+        );
+        check("security keys still go to WebKit", page.eval("navigator.credentials.get === Object.getPrototypeOf(navigator.credentials).get && /native code/.test(navigator.credentials.get)") == true);
+        let frame = page.resolve("new Promise((ok) => { const f = document.createElement('iframe'); f.srcdoc = '<p>frame</p>'; f.onload = () => { const P = f.contentWindow.PublicKeyCredential; P.isUserVerifyingPlatformAuthenticatorAvailable().then((v) => ok({ v, ours: !/native code/.test(P.isUserVerifyingPlatformAuthenticatorAvailable) })); }; document.body.append(f); })");
+        check("frames too", frame["v"]["v"] == false && frame["v"]["ours"] == true);
+        println!("no_passkeys.js: all checks passed");
     }
 }
