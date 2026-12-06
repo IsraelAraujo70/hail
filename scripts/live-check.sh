@@ -13,11 +13,13 @@ if [ -z "${LIVE_CHECK_RUN:-}" ]; then
   git ls-remote --exit-code --heads origin "$branch" > /dev/null 2>&1 || branch=main
 
   started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  gh workflow run "$workflow" --ref "$branch" -f "ref=$ref" -f "scenario=$scenario"
-  # The new run takes a moment to appear; take the first one created after the dispatch.
+  token="lc-$$-$RANDOM"
+  gh workflow run "$workflow" --ref "$branch" -f "ref=$ref" -f "scenario=$scenario" -f "token=$token"
+  # The new run takes a moment to appear; find it by the token in its name (run-name), so two
+  # scenarios dispatched at once each get their own run.
   run=
   for _ in $(seq 1 30); do
-    run=$(gh run list --workflow "$workflow" --event workflow_dispatch --branch "$branch" --created ">=$started" --json databaseId --jq '.[-1].databaseId // empty' 2> /dev/null || true)
+    run=$(gh run list --workflow "$workflow" --event workflow_dispatch --branch "$branch" --created ">=$started" --json databaseId,displayTitle --jq "map(select(.displayTitle | endswith(\"$token\"))) | .[0].databaseId // empty" 2> /dev/null || true)
     [ -n "$run" ] && break
     sleep 2
   done
