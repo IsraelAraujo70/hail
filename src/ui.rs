@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, AppHandle, Color, ConfiguredOverlay, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement,
+    Align, Anim, AppHandle, Color, ConfiguredOverlay, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement,
     OverlaySpec, Phase, Pixels, ScreenEdge, ScrollSpec, Spring, TextEdit, Tx, col, el, icon, row, spacer, text, text_input,
 };
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use crate::mascot::{self, Mood};
 use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
-use crate::{START, Shared, agent, library, load, updater, vault, web};
+use crate::{START, Shared, agent, library, load, session, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -120,6 +120,20 @@ pub struct Tab {
     pub capture: Capture,
 }
 
+/// An in-progress drag reordering a tab in the top strip or sidebar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabDrag {
+    pub id: u64,
+    pub origin: usize,
+    pub horizontal: bool,
+    /// True once pointer travel clears the drag threshold (so ordinary clicks don't lift the tab).
+    pub active: bool,
+    /// Visual offset along the drag axis relative to the tab's current layout slot.
+    pub offset: f32,
+    /// Slot-to-slot step in points (tab width in the top strip; row height + gap in the sidebar).
+    pub pitch: f32,
+}
+
 impl Tab {
     pub fn loading(&self) -> bool {
         self.line.loading()
@@ -180,6 +194,9 @@ pub struct Ui {
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: u64,
+    pub tab_drag: Option<TabDrag>,
+    /// True once startup tabs have finished opening, so saving never overwrites a session mid-restore.
+    pub session_ready: bool,
     /// Links the system opened Hail with before its first tabs opened.
     pub launch_urls: Vec<String>,
     pub favorites: Vec<library::Favorite>,
@@ -239,6 +256,8 @@ impl Ui {
             tabs: vec![Tab { id: 1, url: START.into(), zoom: 1.0, ..Tab::default() }],
             active: 0,
             next_id: 2,
+            tab_drag: None,
+            session_ready: false,
             launch_urls: Vec::new(),
             favorites,
             addr: TextEdit::new(""),
@@ -301,8 +320,32 @@ impl Ui {
     }
 
     pub fn quit(&mut self, tx: &mut Tx) {
+        self.save_session();
         self.shared.library.lock().unwrap().save();
         tx.quit();
+    }
+
+    /// Snapshot of currently open tabs for session restore.
+    pub fn session_snapshot(&self) -> session::Session {
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| match web::current_url(t.id) {
+                Some(u) if !u.is_empty() && u != "about:blank" => u,
+                _ => t.url.clone(),
+            })
+            .collect();
+        session::Session::from_tabs(urls.iter().map(String::as_str), self.active)
+    }
+
+    pub fn save_session(&self) {
+        if self.simulating || !self.session_ready || !self.prefs.restore_tabs {
+            return;
+        }
+        let s = self.session_snapshot();
+        if !s.tabs.is_empty() {
+            let _ = s.save();
+        }
     }
 
     // ── Tabs ──────────────────────────────────────────────
@@ -321,6 +364,7 @@ impl Ui {
         tab.line.start(web::progress(id));
         self.tabs.push(tab);
         self.select(self.tabs.len() - 1);
+        self.save_session();
         if focus_address {
             self.focus_address(tx);
         }
@@ -330,6 +374,7 @@ impl Ui {
         if index >= self.tabs.len() {
             return;
         }
+        let changed = self.active != index;
         self.active = index;
         let id = self.tabs[index].id;
         web::show(id);
@@ -340,6 +385,9 @@ impl Ui {
         web::focus_page(id);
         self.shared.loading.store(self.tabs[index].loading(), Ordering::Relaxed);
         self.sync_tabs();
+        if changed {
+            self.save_session();
+        }
     }
 
     pub fn close(&mut self, index: usize) {
@@ -348,9 +396,18 @@ impl Ui {
         }
         if self.tabs.len() == 1 {
             self.load(START);
+            if let Some(t) = self.tabs.first_mut() {
+                t.url = START.into();
+                t.title.clear();
+            }
+            self.sync_tabs();
+            self.save_session();
             return;
         }
         let closed = self.tabs.remove(index);
+        if self.tab_drag.is_some_and(|g| g.id == closed.id) {
+            self.tab_drag = None;
+        }
         web::remove(closed.id);
         if closed.capture.microphone {
             // Its webview is gone without saying so; resume listening if it was the last holder.
@@ -358,6 +415,86 @@ impl Ui {
         }
         let next = if index < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
         self.select(next.min(self.tabs.len() - 1));
+        self.save_session();
+    }
+
+    /// Moves the tab at `from` to `to`, keeping `active` on the same tab.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        let n = self.tabs.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let active_id = self.active_id();
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = i;
+        }
+        self.sync_tabs();
+    }
+
+    /// Handles pointer drag on tab `id`, reordering `self.tabs` live as the pointer crosses
+    /// neighboring slots and sliding siblings aside smoothly.
+    fn drag_tab(&mut self, id: u64, horizontal: bool, gap: f32, d: &Drag, tx: &mut Tx) {
+        const THRESHOLD: f32 = 4.0;
+        match d.phase {
+            Phase::Down => {
+                let Some(origin) = self.tabs.iter().position(|t| t.id == id) else { return };
+                if self.active != origin {
+                    self.select(origin);
+                }
+                let pitch = (if horizontal { d.w } else { d.h } + gap).max(1.0);
+                self.tab_drag = Some(TabDrag { id, origin, horizontal, active: false, offset: 0.0, pitch });
+            }
+            Phase::Move => {
+                let Some(mut drag) = self.tab_drag.filter(|g| g.id == id) else { return };
+                let Some(current) = self.tabs.iter().position(|t| t.id == id) else {
+                    self.tab_drag = None;
+                    return;
+                };
+                let n = self.tabs.len();
+                if n <= 1 {
+                    return;
+                }
+                let travel = if drag.horizontal { d.dx } else { d.dy };
+                if !drag.active {
+                    if travel.abs() < THRESHOLD {
+                        return;
+                    }
+                    drag.active = true;
+                }
+                let max_pos = (n - 1) as f32 * drag.pitch;
+                let pos = (drag.origin as f32 * drag.pitch + travel).clamp(0.0, max_pos);
+                let target = (pos / drag.pitch).round().clamp(0.0, (n - 1) as f32) as usize;
+                if target != current {
+                    self.move_tab(current, target);
+                    // Animate the neighbor tab sliding into the vacated slot; the dragged tab
+                    // itself uses instant frame/offset motion so it stays glued under the pointer.
+                    tx.animated();
+                } else {
+                    tx.instant();
+                }
+                drag.offset = pos - target as f32 * drag.pitch;
+                self.tab_drag = Some(drag);
+            }
+            Phase::Up => {
+                let Some(drag) = self.tab_drag.take() else { return };
+                if drag.id != id {
+                    return;
+                }
+                let Some(current) = self.tabs.iter().position(|t| t.id == id) else { return };
+                if d.cancelled() {
+                    let target = drag.origin.min(self.tabs.len().saturating_sub(1));
+                    self.move_tab(current, target);
+                    tx.animated();
+                } else if drag.active {
+                    tx.animated();
+                    if current != drag.origin {
+                        self.save_session();
+                    }
+                }
+            }
+        }
     }
 
     /// Publishes the tabs to the agent.
@@ -475,6 +612,7 @@ impl Ui {
             });
         }
         self.sync_tabs();
+        self.save_session();
     }
 
     /// Asks the page for its icon and whether it has a login form we hold a password for.
@@ -1028,12 +1166,24 @@ impl Ui {
                 }
             }
             "panel" => self.hide_hud(),
+            "restore_tabs" => {
+                if self.prefs.restore_tabs {
+                    self.save_session();
+                } else if !self.simulating {
+                    session::clear();
+                }
+            }
             "hotkey" => {
                 self.register_hotkey();
             }
             "provider_setting" => self.set_status(tr("status.saved").into(), Kind::Done, tx),
             _ => {}
         }
+    }
+
+    pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        let v = !self.prefs.sidebar;
+        self.set_pref("sidebar", json!(v), tx);
     }
 
     pub fn toggle_panel(&mut self, tx: &mut Tx) {
@@ -1488,10 +1638,7 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
         .window_drag();
     if !sidebar_shown {
         let help = if side { tr("toolbar.expand_sidebar") } else { tr("toolbar.show_sidebar") };
-        bar = bar.child(capsule(t, "sbtoggle").child(tool_button(t, "sidebar", &icons::SIDEBAR, help, |ui, tx| {
-            let v = !ui.prefs.sidebar;
-            ui.set_pref("sidebar", json!(v), tx);
-        })));
+        bar = bar.child(capsule(t, "sbtoggle").child(tool_button(t, "sidebar", &icons::SIDEBAR, help, |ui, tx| ui.toggle_sidebar(tx))));
     }
     bar = bar
         .child(
@@ -1815,10 +1962,11 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
     for (i, tab) in ui.tabs.iter().enumerate() {
         let active = i == ui.active;
         if i > 0 && !active && i != ui.active + 1 {
-            strip = strip.child(el().key(format!("tsep{}", tab.id)).w(1.0).h(14.0).fill(t.sep));
+            strip = strip.child(el().key(format!("tsep{i}")).w(1.0).h(14.0).fill(t.sep));
         }
         let id = tab.id;
         let title = tab_title(tab);
+        let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
         let mut cell = row()
             .key(format!("tab{id}"))
             .role("tab")
@@ -1834,8 +1982,18 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
             .hover_group()
             .no_window_drag()
             .on_press(move |ui: &mut Ui| select_id(ui, id))
+            .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 0.0, d, tx))
             .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
         cell = if active { cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12)) } else { cell.hover(t.hover) };
+        if let Some(drag) = dragging {
+            cell = cell
+                .offset(drag.offset, 0.0)
+                .frame_motion(Anim::INSTANT)
+                .offset_motion(Anim::INSTANT)
+                .paint_order(10)
+                .cursor(Cursor::Grabbing)
+                .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+        }
         let close = el()
             .key("x")
             .role("button")
@@ -1897,10 +2055,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
             "sb-toggle",
             &icons::SIDEBAR,
             help,
-            |ui, tx| {
-                let v = !ui.prefs.sidebar;
-                ui.set_pref("sidebar", json!(v), tx);
-            },
+            |ui, tx| ui.toggle_sidebar(tx),
         )));
     }
     let mut list = col().key("sb-list").w_full().px(if rail { 8.0 } else { 8.0 }).py(if rail { 8.0 } else { 4.0 }).gap(if rail { 4.0 } else { 1.0 });
@@ -1983,18 +2138,32 @@ fn sb_row(t: &Theme, key: &str, rail: bool) -> El {
 fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
     let id = tab.id;
     let title = tab_title(tab);
+    let gap = if rail { 4.0 } else { 1.0 };
+    let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && !g.horizontal);
     let mut r = sb_row(t, &format!("vtab{id}"), rail)
         .role("tab")
         .label(title.clone())
         .checked(active)
         .hover_group()
+        .no_window_drag()
         .on_press(move |ui: &mut Ui| select_id(ui, id))
+        .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, false, gap, d, tx))
         .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
     if rail {
         r = r.help(title.clone());
     }
     if active {
         r = r.fill(t.accent.alpha(0.24));
+    }
+    if let Some(drag) = dragging {
+        r = r
+            .offset(0.0, drag.offset)
+            .frame_motion(Anim::INSTANT)
+            .offset_motion(Anim::INSTANT)
+            .paint_order(10)
+            .cursor(Cursor::Grabbing)
+            .fill(if active { t.accent.alpha(0.28) } else { t.tab_active })
+            .shadow(2.0, 8.0, t.shadow.alpha(0.18));
     }
     let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if rail { 20.0 } else { 16.0 });
     if tab.loading() {
@@ -2984,5 +3153,165 @@ mod tests {
     fn letter_tiles_get_a_stable_color() {
         assert_eq!(letter_color("github.com"), letter_color("github.com"));
         assert_ne!(letter_color("github.com"), letter_color("news.ycombinator.com"));
+    }
+
+    fn tab_ids(r: &rune::Runtime<Ui>) -> Vec<u64> {
+        r.state.tabs.iter().map(|t| t.id).collect()
+    }
+
+    #[test]
+    fn dragging_a_top_tab_reorders_tabs_and_tracks_active() {
+        let mut r = with_config(|_| {});
+        let r1 = rect(&r, "tab1");
+        let r3 = rect(&r, "tab3");
+        let (x1, y1) = (r1[0] + r1[2] / 2.0, r1[1] + r1[3] / 2.0);
+        let x3 = r3[0] + r3[2] / 2.0;
+
+        r.pointer_down(x1, y1);
+        r.frame(1.0 / 60.0);
+        // Move past the middle of tab 2, then past tab 3.
+        r.pointer_move(x1 + r1[2], y1);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 1, 3]);
+        assert_eq!(r.state.active, 1);
+
+        r.pointer_move(x3 + 200.0, y1);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 3, 1], "clamps cleanly at the end of the strip");
+        assert_eq!(r.state.active, 2);
+        assert_eq!(r.state.tab_drag.unwrap().offset, 0.0, "dragged tab does not fly past the last slot");
+
+        r.pointer_up(x3 + 200.0, y1);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.tab_drag.is_none());
+        assert_eq!(tab_ids(&r), [2, 3, 1]);
+        assert_eq!(r.state.active, 2);
+        let (published, active) = r.state.shared.tabs.lock().unwrap().clone();
+        assert_eq!((published.len(), active), (3, 2));
+        assert_eq!(published[2].1, "https://en.wikipedia.org/wiki/Lisbon");
+    }
+
+    #[test]
+    fn dragging_a_sidebar_tab_reorders_in_both_sidebar_and_rail() {
+        // Expanded sidebar: drag first tab down past the second.
+        let mut r = with_config(side);
+        let v1 = rect(&r, "vtab1");
+        let v2 = rect(&r, "vtab2");
+        let (x, y1, y2) = (v1[0] + v1[2] / 2.0, v1[1] + v1[3] / 2.0, v2[1] + v2[3] / 2.0);
+        r.pointer_down(x, y1);
+        r.pointer_move(x, y2 + 4.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 1, 3]);
+        assert_eq!(r.state.active, 1);
+        r.pointer_up(x, y2 + 4.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 1, 3]);
+        assert!(r.state.tab_drag.is_none());
+
+        // Collapsed icon rail: drag last tab up to the top.
+        let mut r = with_config(|c| c.layout = "side".into());
+        let v1 = rect(&r, "vtab1");
+        let v3 = rect(&r, "vtab3");
+        let (x, y1, y3) = (v3[0] + v3[2] / 2.0, v1[1] + v1[3] / 2.0, v3[1] + v3[3] / 2.0);
+        r.pointer_down(x, y3);
+        r.pointer_move(x, y1 - 20.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [3, 1, 2]);
+        assert_eq!(r.state.active, 0);
+        r.pointer_up(x, y1 - 20.0);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [3, 1, 2]);
+    }
+
+    #[test]
+    fn cancelling_a_tab_drag_restores_original_order() {
+        let mut r = with_config(|_| {});
+        let r1 = rect(&r, "tab1");
+        let (x1, y1) = (r1[0] + r1[2] / 2.0, r1[1] + r1[3] / 2.0);
+        r.pointer_down(x1, y1);
+        r.pointer_move(x1 + r1[2], y1);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 1, 3]);
+        r.key(KeyEvent { key: Key::Escape, mods: Default::default() });
+        r.frame(1.0 / 60.0);
+        assert!(r.state.tab_drag.is_none());
+        assert_eq!(tab_ids(&r), [1, 2, 3], "Escape puts the tab back where the drag started");
+        assert_eq!(r.state.active, 0);
+    }
+
+    #[test]
+    fn clicking_a_tab_or_its_close_button_does_not_reorder() {
+        let mut r = with_config(|_| {});
+        r.click("tab2");
+        r.frame(0.1);
+        assert_eq!((tab_ids(&r), r.state.active), (vec![1, 2, 3], 1));
+
+        // Close button inside tab2 closes it without initiating a drag.
+        let x_el = r
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("x") && e.path.contains("tab2"))
+            .expect("close button in tab2");
+        let (cx, cy) = (x_el.rect[0] + x_el.rect[2] / 2.0, x_el.rect[1] + x_el.rect[3] / 2.0);
+        r.pointer_down(cx, cy);
+        r.pointer_up(cx, cy);
+        r.frame(0.1);
+        assert_eq!(tab_ids(&r), [1, 3]);
+        assert!(r.state.tab_drag.is_none());
+    }
+
+    #[test]
+    fn toggle_sidebar_opens_and_closes_in_both_layouts() {
+        // Top layout: toggles sidebar visibility.
+        let mut r = with_config(|_| {});
+        assert!(r.find("tabstrip").is_some() && r.find("sheet").is_none());
+        r.update(|ui, tx| ui.toggle_sidebar(tx));
+        r.frame(0.1);
+        assert!(r.state.prefs.sidebar && r.find("sheet").is_some() && r.find("tabstrip").is_none());
+        r.update(|ui, tx| ui.toggle_sidebar(tx));
+        r.frame(0.1);
+        assert!(!r.state.prefs.sidebar && r.find("sheet").is_none() && r.find("tabstrip").is_some());
+
+        // Side layout: folds into rail and expands back out.
+        let mut r = with_config(side);
+        assert!(r.find("sb-head").is_some());
+        r.update(|ui, tx| ui.toggle_sidebar(tx));
+        r.frame(0.1);
+        assert!(!r.state.prefs.sidebar && r.find("sb-head").is_none() && r.find("vtab1").is_some());
+        r.update(|ui, tx| ui.toggle_sidebar(tx));
+        r.frame(0.1);
+        assert!(r.state.prefs.sidebar && r.find("sb-head").is_some());
+    }
+
+    #[test]
+    fn session_persists_reordered_tabs_and_clears_when_setting_is_disabled() {
+        let mut r = with_config(|_| {});
+        r.state.simulating = false;
+        r.state.session_ready = true;
+        r.state.save_session();
+        let initial = session::Session::load().expect("session saved");
+        assert_eq!(initial.tabs.len(), 3);
+        assert_eq!(initial.active, 0);
+
+        // Drag tab 1 past tab 2 and drop: saved session reflects the new order and active index.
+        let r1 = rect(&r, "tab1");
+        let (x1, y1) = (r1[0] + r1[2] / 2.0, r1[1] + r1[3] / 2.0);
+        r.pointer_down(x1, y1);
+        r.pointer_move(x1 + r1[2], y1);
+        r.frame(1.0 / 60.0);
+        r.pointer_up(x1 + r1[2], y1);
+        r.frame(1.0 / 60.0);
+        let after_drag = session::Session::load().expect("reordered session saved");
+        assert_eq!(after_drag.tabs, ["https://news.ycombinator.com/", "https://en.wikipedia.org/wiki/Lisbon", "https://github.com/"]);
+        assert_eq!(after_drag.active, 1);
+
+        // Turning off restore_tabs clears the saved session.
+        r.update(|ui, tx| ui.set_pref("restore_tabs", json!(false), tx));
+        assert_eq!(session::Session::load(), None);
+
+        // Turning it back on saves the current tabs again.
+        r.update(|ui, tx| ui.set_pref("restore_tabs", json!(true), tx));
+        assert_eq!(session::Session::load(), Some(after_drag));
+        session::clear();
     }
 }

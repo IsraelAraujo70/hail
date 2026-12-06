@@ -21,6 +21,7 @@ mod mascot;
 mod media;
 mod memory;
 mod providers;
+mod session;
 mod settings;
 mod theme;
 mod ui;
@@ -553,10 +554,7 @@ pub fn menu() -> Vec<MenuItem<Ui>> {
             (Some(w), true) => w.close(),
             _ => ui.close(ui.active),
         }),
-        item("View", "toggle-sidebar", tr("menu.toggle_sidebar"), Some("cmd+shift+l"), |ui, tx| {
-            let v = !ui.prefs.sidebar;
-            ui.set_pref("sidebar", json!(v), tx);
-        }),
+        item("View", "toggle-sidebar", tr("menu.toggle_sidebar"), Some("cmd+b"), |ui, tx| ui.toggle_sidebar(tx)),
         item("View", "toggle-assistant", tr("menu.toggle_assistant"), Some("cmd+shift+a"), |ui, tx| ui.toggle_panel(tx)),
         MenuItem::separator().menu("View"),
         item("View", "reload", tr("menu.reload"), Some("cmd+r"), |ui, _| ui.reload()),
@@ -729,6 +727,7 @@ fn main() {
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
         .on_open_url(open_link)
         .on_quit(|ui, _| {
+            ui.save_session();
             ui.shared.library.lock().unwrap().save();
             // Only as the process ends: a running app whose bundle moved drops out of a restarted
             // Dock and ⌘Tab (issue #26).
@@ -776,15 +775,14 @@ fn main() {
                     ui.set_status(tr_with("mic.unavailable", &[("error", e)]), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
-                let mut urls = urls;
-                urls.append(&mut ui.launch_urls);
-                if urls.is_empty() {
-                    urls.push(START.into());
-                }
-                for u in urls {
+                let saved = (!ui.simulating && ui.prefs.restore_tabs).then(session::Session::load).flatten();
+                let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, ui.simulating, saved);
+                for u in startup {
                     ui.open_tab(Some(u), false, tx);
                 }
-                ui.select(0);
+                ui.select(active.min(ui.tabs.len().saturating_sub(1)));
+                ui.session_ready = true;
+                ui.save_session();
                 ui.set_mode();
                 ui.register_hotkey();
                 updater::confirm_current_start();
@@ -881,8 +879,17 @@ mod tests {
 
     #[test]
     fn saved_shortcuts_parse_as_global_shortcuts() {
-        for spec in ["alt+Space", "ctrl+shift+KeyK", "super+alt+Digit1", "F5"] {
+        for spec in ["alt+Space", "ctrl+shift+KeyK", "super+alt+Digit1", "F5", "cmd+b"] {
             assert!(spec.parse::<rune::Shortcut>().is_ok(), "{spec}");
         }
+    }
+
+    #[test]
+    fn menu_builds_cleanly_in_both_languages() {
+        for lang in ["en", "pt"] {
+            crate::i18n::apply(lang);
+            assert!(!super::menu().is_empty());
+        }
+        crate::i18n::apply("en");
     }
 }

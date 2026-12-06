@@ -526,9 +526,19 @@ fn general(ui: &Ui, t: &Theme) -> El {
         .pb(14.0)
         .child(choice(t, "top", tr("settings.tabs.top"), layout == "top", mini_window(bg, bar, page, line, t.accent, false), |ui, tx| ui.set_pref("layout", json!("top"), tx)))
         .child(choice(t, "side", tr("settings.tabs.side"), layout == "side", mini_window(bg, bar, page, line, t.accent, true), |ui, tx| ui.set_pref("layout", json!("side"), tx)));
+    let restore = setting(
+        t,
+        "restore-tabs-row",
+        tr("settings.tabs.restore"),
+        Some(tr("settings.tabs.restore_caption")),
+        switch(t, "restore-tabs-switch", ui.prefs.restore_tabs, |ui, tx| {
+            let v = !ui.prefs.restore_tabs;
+            ui.set_pref("restore_tabs", json!(v), tx);
+        }),
+    );
     col()
         .child(heading(t, tr("settings.tabs.heading")))
-        .child(group(t, "g-tabs", vec![pics]))
+        .child(group(t, "g-tabs", vec![pics, restore]))
         .child(note(t, tr("settings.tabs.note")))
         .child(heading(t, tr("settings.language.heading")))
         .child(group(t, "g-language", vec![language_row(ui, t)]))
@@ -1385,6 +1395,21 @@ mod tests {
         assert_eq!((label_of(&r, "pane-general").as_str(), label_of(&r, "pane-updates").as_str(), label_of(&r, "language").as_str()), ("Geral", "Atualizações", "Português (Brasil)"));
         assert_eq!(Pane::Voice.name(), "Voz");
         crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn general_toggles_restore_tabs_setting() {
+        let mut r = rt(Pane::General);
+        assert!(r.state.prefs.restore_tabs, "remembering open tabs starts enabled");
+        assert!(r.find("restore-tabs-switch").is_some());
+        r.click("restore-tabs-switch");
+        r.frame(0.1);
+        assert!(!r.state.prefs.restore_tabs);
+        assert!(!r.state.shared.config().restore_tabs);
+        r.click("restore-tabs-switch");
+        r.frame(0.2);
+        assert!(r.state.prefs.restore_tabs);
+        assert!(r.state.shared.config().restore_tabs);
     }
 
     #[test]
