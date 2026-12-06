@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use rune::{Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
 use serde_json::json;
 
 use crate::theme::{ACCENTS, Theme, WindowFill, icons, size};
@@ -148,6 +148,8 @@ pub struct SettingsUi {
     /// Saved logins, once read from the Keychain.
     pub logins: Option<Vec<SavedLogin>>,
     pub search: TextEdit,
+    /// Which Settings search field currently has focus (for its accent border).
+    pub focused_search: Option<String>,
     /// Passwords shows only this persona's logins (None: every persona's).
     pub login_persona: Option<String>,
     /// Personas pane: the names being typed, by persona id.
@@ -207,6 +209,7 @@ impl SettingsUi {
         self.changing.clear();
         self.notes = TextEdit::new(prefs.instructions.clone());
         self.search = TextEdit::new("");
+        self.focused_search = None;
         self.login_persona = None;
         // Only names someone types: an untouched "Personal" keeps following the language.
         self.persona_names.clear();
@@ -240,6 +243,7 @@ pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
         .on_close(|ui, tx| {
             commit_pending(ui, tx);
             ui.settings.focused = false;
+            ui.settings.focused_search = None;
             ui.settings.open = false;
             ui.settings.window = None;
             if ui.settings.recording {
@@ -392,6 +396,105 @@ fn field(t: &Theme, edit: &TextEdit, key: &str, placeholder: &str, w: f32) -> El
         .placeholder(placeholder, t.text3)
 }
 
+/// Native macOS-style search field: leading magnifying glass, clear contrast in light and dark
+/// modes, accent focus ring, trailing clear button when non-empty, and Escape-to-clear.
+fn search_field(t: &Theme, focused_key: Option<&str>, edit: &TextEdit, key: &str, placeholder: &str, access: fn(&mut Ui) -> &mut TextEdit) -> El {
+    let focused = focused_key == Some(key);
+    let non_empty = !edit.text.is_empty();
+    let bg = if t.dark { Color::WHITE.alpha(0.11) } else { Color::WHITE };
+    let border_color = if focused {
+        t.accent
+    } else if t.dark {
+        Color::WHITE.alpha(0.16)
+    } else {
+        Color::BLACK.alpha(0.15)
+    };
+    let focus_key_icon = key.to_owned();
+    let focus_key_change = key.to_owned();
+    let focus_key_clear = key.to_owned();
+
+    let input = text_input(edit, font(size::BODY, 400.0))
+        .key(key)
+        .role("searchbox")
+        .label(placeholder)
+        .single_line()
+        .align_y(Align::Center)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .pr(if non_empty { 4.0 } else { 10.0 })
+        .color(t.text)
+        .placeholder(placeholder, t.text3)
+        .on_edit(move |ui: &mut Ui| access(ui))
+        .on_input_key(move |ui: &mut Ui, ev: &KeyEvent, _| {
+            let plain = !(ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift);
+            if ev.key == rune::Key::Escape && plain && !access(ui).text.is_empty() {
+                access(ui).clear();
+                return true;
+            }
+            false
+        })
+        .on_focus_change(move |ui: &mut Ui, is_focused, _| {
+            if is_focused {
+                ui.settings.focused_search = Some(focus_key_change.clone());
+            } else if ui.settings.focused_search.as_deref() == Some(focus_key_change.as_str()) {
+                ui.settings.focused_search = None;
+            }
+        });
+
+    let mut box_el = row()
+        .key(format!("{key}-box"))
+        .w_full()
+        .h(30.0)
+        .radius(8.0)
+        .center_y()
+        .fill(bg)
+        .border(1.0, border_color)
+        .shadow(0.5, 1.5, t.shadow.alpha(if t.dark { 0.16 } else { 0.08 }))
+        .focus_within_ring(3.0, 0.0, t.accent.alpha(0.42))
+        .child(
+            el().key(format!("{key}-icon"))
+                .w(30.0)
+                .h_full()
+                .center()
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |_: &mut Ui, tx| tx.focus(focus_key_icon.clone(), false))
+                .child(glyph(&icons::SEARCH, 14.0, t.text2)),
+        )
+        .child(input);
+
+    if non_empty {
+        let badge_bg = if t.dark { Color::WHITE.alpha(0.36) } else { Color::BLACK.alpha(0.38) };
+        let badge_fg = if t.dark { rgb(28, 28, 30) } else { Color::WHITE };
+        box_el = box_el.child(
+            el().key(format!("{key}-clear"))
+                .role("button")
+                .label(tr("settings.search.clear"))
+                .help(tr("settings.search.clear"))
+                .size(24.0, 24.0)
+                .mr(3.0)
+                .radius(12.0)
+                .center()
+                .hover_group()
+                .preserve_focus_on_press(true)
+                .on_press_tx(move |ui: &mut Ui, tx| {
+                    access(ui).clear();
+                    tx.focus(focus_key_clear.clone(), false);
+                })
+                .child(
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(badge_bg)
+                        .group_opacity(0.72, 1.0)
+                        .child(glyph(&icons::CLOSE, 11.0, badge_fg)),
+                ),
+        );
+    }
+
+    box_el
+}
+
 /// A pictured choice (layout, theme), with the accent ring around the chosen one.
 fn choice(t: &Theme, key: &str, title: &str, on: bool, pic: El, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     col()
@@ -506,6 +609,9 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .fill(if on { t.ctl } else { Color::TRANSPARENT })
                 .hover(if on { t.ctl } else { t.hover })
                 .on_press_tx(move |ui: &mut Ui, tx| {
+                    if ui.settings.pane != p {
+                        ui.settings.focused_search = None;
+                    }
                     ui.settings.pane = p;
                     tx.set_title(name);
                 })
@@ -1111,7 +1217,7 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
                 tx.set_title(Pane::Import.name());
             }))
     } else {
-        out = out.child(field(t, &s.search, "loginsearch", tr("settings.passwords.search"), 600.0).w_full().mb(10.0).on_edit(|ui: &mut Ui| &mut ui.settings.search));
+        out = out.child(search_field(t, s.focused_search.as_deref(), &s.search, "loginsearch", tr("settings.passwords.search"), |ui| &mut ui.settings.search).mt(2.0).mb(12.0));
         let q = s.search.text.trim().to_lowercase();
         let mut shown: Vec<SavedLogin> = all.iter().filter(|l| q.is_empty() || l.origin.to_lowercase().contains(&q) || l.username.to_lowercase().contains(&q)).cloned().collect();
         shown.sort_by_key(|l| bare(&l.origin));
@@ -1749,6 +1855,105 @@ mod tests {
 
         let r = rt(Pane::Passwords);
         assert!(r.find("pw-persona").is_none(), "with one persona the pane is as it was");
+    }
+
+    #[test]
+    fn passwords_search_filters_and_clears_from_button_and_escape() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.settings.pane = Pane::Passwords;
+        ui.settings.prepare(&ui.prefs.clone());
+        ui.settings.logins = Some(vec![
+            SavedLogin { origin: "https://github.com".into(), username: "octocat".into(), persona: crate::persona::DEFAULT_ID.into() },
+            SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },
+            SavedLogin { origin: "https://news.ycombinator.com".into(), username: "pg".into(), persona: crate::persona::DEFAULT_ID.into() },
+        ]);
+        let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        let texts = |r: &rune::Runtime<Ui>| r.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+        let type_str = |r: &mut rune::Runtime<Ui>, s: &str| {
+            for ch in s.chars() {
+                r.key(KeyEvent { key: rune::Key::Text(ch.to_string()), mods: Default::default() });
+            }
+        };
+
+        assert!(r.find("loginsearch-box").is_some());
+        assert!(r.find("loginsearch-icon").is_some());
+        assert!(r.find("loginsearch").is_some());
+        assert!(r.find("loginsearch-clear").is_none(), "clear button hides while query is empty");
+
+        // Clicking the leading magnifying glass focuses the search field.
+        r.click("loginsearch-icon");
+        r.frame(0.1);
+        assert_eq!(r.state.settings.focused_search.as_deref(), Some("loginsearch"));
+
+        // Typing filters the list and reveals the clear button.
+        type_str(&mut r, "github");
+        r.frame(0.2);
+        r.frame(2.0);
+        assert_eq!(r.state.settings.search.text, "github");
+        assert!(r.find("loginsearch-clear").is_some(), "clear button appears when non-empty");
+        assert_eq!(label_of(&r, "loginsearch-clear"), "Clear search");
+        assert!(texts(&r).iter().any(|t| t == "github.com") && !texts(&r).iter().any(|t| t == "mail.google.com"), "{:?}", texts(&r));
+
+        // Clicking clear resets the query, restores all rows, and keeps focus in the input.
+        r.click("loginsearch-clear");
+        r.frame(0.3);
+        r.frame(2.0);
+        assert!(r.state.settings.search.text.is_empty());
+        assert!(r.find("loginsearch-clear").is_none());
+        assert_eq!(r.state.settings.focused_search.as_deref(), Some("loginsearch"));
+        assert!(r.find("login0").is_some() && r.find("login1").is_some() && r.find("login2").is_some());
+
+        // Focus stayed on the search field, so typing immediately searches again.
+        type_str(&mut r, "zzz");
+        r.frame(0.4);
+        r.frame(2.0);
+        assert_eq!(r.state.settings.search.text, "zzz");
+        assert!(r.find("pw-nomatch").is_some());
+        assert!(r.find("loginsearch-clear").is_some());
+
+        // Portuguese translation applies to the clear button label.
+        crate::i18n::apply("pt");
+        r.invalidate();
+        r.frame(0.5);
+        assert_eq!(label_of(&r, "loginsearch-clear"), "Limpar busca");
+        crate::i18n::apply("en");
+
+        // Escape clears the query and keeps focus so typing immediately searches again.
+        r.key(KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        r.frame(0.6);
+        r.frame(2.0);
+        assert!(r.state.settings.search.text.is_empty());
+        assert!(r.find("pw-nomatch").is_none());
+        assert!(r.find("loginsearch-clear").is_none());
+        assert!(r.find("login0").is_some() && r.find("login2").is_some());
+        assert_eq!(r.state.settings.focused_search.as_deref(), Some("loginsearch"));
+
+        type_str(&mut r, "pg");
+        r.frame(0.65);
+        r.frame(2.0);
+        assert_eq!(r.state.settings.search.text, "pg");
+        assert!(texts(&r).iter().any(|t| t == "news.ycombinator.com") && !texts(&r).iter().any(|t| t == "github.com"));
+
+        // Clear again with Escape, then a second Escape on an empty query blurs the input.
+        r.key(KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        r.frame(0.7);
+        assert!(r.state.settings.search.text.is_empty());
+        assert_eq!(r.state.settings.focused_search.as_deref(), Some("loginsearch"));
+
+        r.key(KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        r.frame(0.75);
+        assert!(r.state.settings.search.text.is_empty());
+        assert_eq!(r.state.settings.focused_search, None);
+
+        // Switching to another pane clears the focused search state.
+        r.click("loginsearch-icon");
+        r.frame(0.8);
+        assert_eq!(r.state.settings.focused_search.as_deref(), Some("loginsearch"));
+        r.click("pane-general");
+        r.frame(0.85);
+        assert_eq!(r.state.settings.focused_search, None);
     }
 
     #[test]

@@ -228,6 +228,7 @@ pub const TABLE: super::Table = &[
     ("settings.passwords.empty", "Nenhuma senha salva ainda."),
     ("settings.passwords.import", "Importar do Chrome…"),
     ("settings.passwords.search", "Buscar"),
+    ("settings.search.clear", "Limpar busca"),
     ("settings.passwords.no_match", "Nenhum resultado."),
     ("settings.passwords.no_username", "(sem nome de usuário)"),
     ("settings.passwords.delete", "Excluir"),
