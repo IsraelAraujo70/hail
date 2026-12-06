@@ -1,0 +1,26 @@
+{
+  "personas": {
+    "default": {
+      "groups": [
+        {
+          "name": "Trip planning",
+          "open": false,
+          "tabs": [
+            {
+              "url": "https://example.com/flights",
+              "title": "Flights to Lisbon"
+            },
+            {
+              "url": "https://example.com/hotel",
+              "title": "Hotel Rossio"
+            },
+            {
+              "url": "https://en.wikipedia.org/wiki/Lisbon",
+              "title": "Lisbon – Wikipedia"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

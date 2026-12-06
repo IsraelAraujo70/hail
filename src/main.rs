@@ -15,6 +15,7 @@ mod bitwarden;
 mod chrome;
 mod config;
 mod fill;
+mod groups;
 mod i18n;
 mod history;
 mod library;
@@ -69,8 +70,10 @@ pub struct Shared {
     /// The agent is working on a request.
     pub working: AtomicBool,
     pub loading: AtomicBool,
-    /// Title, URL, persona and pin state of each tab and the active index, for the agent.
+    /// Title, URL, persona, pin and group state of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<agent::TabInfo>, usize)>,
+    /// Closed tab groups published for `agent::Agent::page_state`.
+    pub closed_groups: Mutex<Vec<agent::ClosedGroupSummary>>,
     /// Origins with a saved password and the personas that have one there (no passwords, no
     /// usernames), so page loads never touch the Keychain.
     pub login_origins: Mutex<HashMap<String, Vec<String>>>,
@@ -244,6 +247,10 @@ impl Browser for PageHandle {
         self.0.config.lock().unwrap().personas.iter().map(persona::Persona::label).collect()
     }
 
+    fn closed_groups(&self) -> Vec<agent::ClosedGroupSummary> {
+        self.0.closed_groups.lock().unwrap().clone()
+    }
+
     fn new_tab(&self, url: Option<&str>) {
         self.0.loading.store(true, Ordering::Relaxed);
         let url = url.map(str::to_owned);
@@ -264,6 +271,37 @@ impl Browser for PageHandle {
             let _ = tx.send(ui.pin_active(on));
         });
         self.ask_ui(rx, Duration::from_secs(5)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn group_tabs(&self, name: &str, tabs: Option<&[usize]>) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        let tabs = tabs.map(|t| t.to_vec());
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.group_tabs(&name, tabs.as_deref(), rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn open_group(&self, name: &str) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.open_group_by_name(&name, rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    fn close_group(&self, name: &str) -> String {
+        let (tx, rx) = mpsc::channel();
+        let name = name.to_owned();
+        self.0.ui(move |ui, rtx| {
+            let msg = ui.close_group_by_name(&name, rtx);
+            let _ = tx.send(msg);
+        });
+        self.ask_ui(rx, Duration::from_secs(8)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
     fn open_in_persona(&self, persona: &str, url: Option<&str>, close_current: bool) -> String {
@@ -845,6 +883,13 @@ fn main() {
         }
     }
     let simulating = !simulated.is_empty();
+    // A self-contained `--simulate` fixture directory (e.g. `tests/fixtures/groups/`) may ship a
+    // read-only `tabs.json` beside its WAVs to seed closed groups without touching real user data.
+    let sim_tabs_file = simulated
+        .first()
+        .and_then(|f| std::path::Path::new(f).parent())
+        .map(|d| d.join("tabs.json"))
+        .filter(|p| p.is_file());
     let headless = !rune_args.is_empty();
     if simulating {
         // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
@@ -885,6 +930,7 @@ fn main() {
         working: AtomicBool::new(false),
         loading: AtomicBool::new(true),
         tabs: Mutex::new((Vec::new(), 0)),
+        closed_groups: Mutex::new(Vec::new()),
         login_origins: Mutex::new(Default::default()),
         pending_fill: Mutex::new(None),
         // A simulated run (tests, CI) keeps its conversations and memories to itself.
@@ -965,6 +1011,7 @@ fn main() {
             }
         }
         let urls = urls.clone();
+        let sim_tabs_file = sim_tabs_file.clone();
         if let Some(app) = shared.app.get() {
             app.update(move |ui, tx| {
                 if let Some(e) = &mic_error {
@@ -972,8 +1019,17 @@ fn main() {
                 }
                 ui.mic_error = mic_error;
                 let ephemeral = ui.ephemeral();
-                let saved = (!ephemeral).then(session::TabsState::load).flatten();
+                let saved = if !ephemeral {
+                    session::TabsState::load()
+                } else if ui.simulating {
+                    sim_tabs_file.as_deref().and_then(|p| session::TabsState::load_from(p, std::path::Path::new("")))
+                } else {
+                    None
+                };
                 let first_launch_empty = !config::Config::exists() && saved.is_none() && settings::is_empty_hail(&ui.prefs, &ui.shared.library);
+                if let Some(s) = &saved {
+                    ui.restore_groups_from(s);
+                }
                 let personas: Vec<String> = ui.prefs.personas.iter().map(|p| p.id.clone()).collect();
                 let default_persona = ui.prefs.first_persona().id.clone();
                 let (plan, active) = session::startup_plan(

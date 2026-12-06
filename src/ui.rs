@@ -27,7 +27,7 @@ use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
 use crate::persona::Persona;
-use crate::{START, Shared, agent, fill, library, load, save_login, session, updater, vault, web};
+use crate::{START, Shared, agent, fill, groups, library, load, save_login, session, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -110,6 +110,8 @@ pub struct Tab {
     pub id: u64,
     /// The persona the tab belongs to, for its whole life (`Persona::id`).
     pub persona: String,
+    /// The tab group this tab belongs to (within `persona`), if any.
+    pub group: Option<String>,
     pub url: String,
     /// For pinned tabs: the URL it was pinned at (restored on ⌘W / "Return to Pinned URL").
     pub home_url: String,
@@ -210,10 +212,14 @@ pub struct Ui {
     pub active: usize,
     /// Last active tab id per persona id, so "switch to Work" returns to where you left off.
     pub last_tab: HashMap<String, u64>,
+    /// Named tab groups across personas (open and closed).
+    pub groups: Vec<groups::TabGroup>,
     next_id: u64,
     pub tab_drag: Option<TabDrag>,
     /// True once startup tabs have finished opening, so saving never overwrites a session mid-restore.
     pub session_ready: bool,
+    #[cfg(test)]
+    allow_headless_tabs: bool,
     /// Links the system opened Hail with before its first tabs opened.
     pub launch_urls: Vec<String>,
     /// The active tab's persona's favorites, and which persona that is.
@@ -288,9 +294,12 @@ impl Ui {
             prefs,
             active: 0,
             last_tab: HashMap::from([(first.clone(), 1)]),
+            groups: Vec::new(),
             next_id: 2,
             tab_drag: None,
             session_ready: false,
+            #[cfg(test)]
+            allow_headless_tabs: false,
             launch_urls: Vec::new(),
             favorites,
             favorites_of: first,
@@ -342,6 +351,7 @@ impl Ui {
             working: false.into(),
             loading: false.into(),
             tabs: Default::default(),
+            closed_groups: Default::default(),
             login_origins: Default::default(),
             pending_fill: Default::default(),
             memory: Default::default(),
@@ -560,6 +570,7 @@ impl Ui {
             }
         }
         self.tabs.retain(|t| t.persona != id);
+        self.groups.retain(|g| g.persona != id);
         if had_mic {
             self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
         }
@@ -572,6 +583,7 @@ impl Ui {
             .unwrap_or(0);
         self.select(next.min(self.tabs.len().saturating_sub(1)));
         self.edit_personas(|list| list.retain(|p| p.id != id), tx);
+        self.sync_tabs();
         self.save_session();
         if self.settings.login_persona.as_deref() == Some(id) {
             self.settings.login_persona = None;
@@ -698,7 +710,7 @@ impl Ui {
         tx.quit();
     }
 
-    /// Snapshot of current pins and open tabs for `tabs.json`.
+    /// Snapshot of current pins, open tabs, and tab groups for `tabs.json`.
     pub fn session_snapshot(&self) -> session::TabsState {
         let urls: Vec<String> = self
             .tabs
@@ -708,15 +720,25 @@ impl Ui {
                 _ => t.url.clone(),
             })
             .collect();
-        let entries = self.tabs.iter().zip(urls.iter()).map(|(t, url)| session::TabEntry {
-            persona: &t.persona,
-            pinned: t.pinned,
-            url: url.as_str(),
-            home_url: &t.home_url,
-            title: &t.title,
-            icon: &t.icon,
-        });
-        session::TabsState::from_entries(entries, self.active, self.prefs.restore_tabs)
+        let persona_ids: Vec<String> = self.tabs.iter().map(|t| self.persona(&t.persona).id.clone()).collect();
+        let entries: Vec<session::TabEntry<'_>> = self
+            .tabs
+            .iter()
+            .zip(urls.iter())
+            .zip(persona_ids.iter())
+            .map(|((t, url), pid)| session::TabEntry {
+                persona: pid.as_str(),
+                pinned: t.pinned,
+                group: if t.pinned { None } else { t.group.as_deref() },
+                url: url.as_str(),
+                home_url: &t.home_url,
+                title: &t.title,
+                icon: &t.icon,
+            })
+            .collect();
+        let mut state = session::TabsState::from_entries(entries.iter().map(|e| session::TabEntry { ..*e }), self.active, self.prefs.restore_tabs);
+        state.attach_groups(&self.prefs.personas, &entries, &self.groups, self.prefs.restore_tabs);
+        state
     }
 
     pub fn save_session(&self) {
@@ -731,10 +753,44 @@ impl Ui {
         }
     }
 
+    /// Loads saved groups from `tabs.json` before startup tabs open.
+    pub fn restore_groups_from(&mut self, state: &session::TabsState) {
+        self.groups = state.restored_groups(&self.prefs.personas);
+    }
+
+    /// Aligns `self.groups` with live `self.tabs` after startup restore.
+    pub fn reconcile_groups(&mut self) {
+        // Ensure any live unpinned tab's group exists in `self.groups` as open.
+        for t in &self.tabs {
+            if t.pinned {
+                continue;
+            }
+            let Some(name) = t.group.as_deref() else { continue };
+            let persona = self.persona(&t.persona).id.clone();
+            if !self.groups.iter().any(|g| g.persona == persona && groups::same_name(&g.name, name)) {
+                self.groups.push(groups::TabGroup { persona, name: name.to_owned(), open: true, collapsed: false, tabs: Vec::new() });
+            }
+        }
+        for g in &mut self.groups {
+            let has_live = self
+                .tabs
+                .iter()
+                .any(|t| !t.pinned && t.persona == g.persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)));
+            g.open = has_live;
+            if !has_live {
+                g.collapsed = false;
+            }
+        }
+        self.groups.retain(|g| g.open || !g.tabs.is_empty());
+        self.pack_tabs();
+        self.sync_tabs();
+    }
+
     /// Populates startup tabs lazily (without creating webviews yet), then materializes only `active`.
     pub fn restore_tabs(&mut self, plan: Vec<session::RestoredTab>, active: usize) {
         let mut icons_to_fetch = Vec::new();
-        for item in plan {
+        let mut active_id = None;
+        for (i, item) in plan.into_iter().enumerate() {
             let id = self.next_id;
             self.next_id += 1;
             let persona = self.persona(&item.persona).id.clone();
@@ -748,9 +804,13 @@ impl Ui {
             if !icon.is_empty() {
                 icons_to_fetch.push(icon.clone());
             }
+            if i == active {
+                active_id = Some(id);
+            }
             self.tabs.push(Tab {
                 id,
                 persona,
+                group: if item.pinned { None } else { item.group },
                 url: item.url,
                 home_url: item.home_url,
                 title: item.title,
@@ -770,7 +830,10 @@ impl Ui {
         for icon in icons_to_fetch {
             self.want_icon(&icon);
         }
-        let at = active.min(self.tabs.len().saturating_sub(1));
+        self.reconcile_groups();
+        let at = active_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .unwrap_or_else(|| active.min(self.tabs.len().saturating_sub(1)));
         self.select(at);
         self.session_ready = true;
         self.save_session();
@@ -809,26 +872,502 @@ impl Ui {
     /// Opens a tab in `persona`, after that persona's last tab, so each persona's tabs stay together
     /// in the order the personas are listed. False if WebKit couldn't make its page.
     pub fn open_tab_in(&mut self, url: Option<String>, persona: &str, focus_address: bool, tx: &mut Tx) -> bool {
+        self.open_tab_with(url, persona, None, None, None, focus_address, tx)
+    }
+
+    /// Creates a tab (and its WebView when running) without selecting or saving yet.
+    fn spawn_tab(
+        &mut self,
+        url: Option<String>,
+        persona: &str,
+        group: Option<String>,
+        title: Option<String>,
+        icon: Option<String>,
+        tx: &mut Tx,
+    ) -> Option<u64> {
         let url = url.map(|u| agent::normalize_url(&u)).unwrap_or_else(|| START.into());
         let persona = self.persona(persona).clone();
         let id = self.next_id;
         self.next_id += 1;
-        if let Err(e) = web::create(id, &url, &persona, &self.shared) {
-            // The assistant marked the page loading when it asked for this tab.
-            self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
-            self.set_status(tr_with("status.tab_failed", &[("error", &e)]), Kind::Error, tx);
-            return false;
+        #[cfg(test)]
+        let headless = self.allow_headless_tabs && self.shared.app.get().is_none();
+        #[cfg(not(test))]
+        let headless = false;
+        if !headless {
+            if let Err(e) = web::create(id, &url, &persona, &self.shared) {
+                // The assistant marked the page loading when it asked for this tab.
+                self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
+                self.set_status(tr_with("status.tab_failed", &[("error", &e)]), Kind::Error, tx);
+                return None;
+            }
         }
-        let mut tab = Tab { id, persona: persona.id.clone(), url, loaded: true, zoom: 1.0, ..Tab::default() };
-        tab.line.start(web::progress(id));
+        let group = group.map(|g| g.trim().to_owned()).filter(|g| !g.is_empty()).map(|g| {
+            if let Some(existing) = self.groups.iter_mut().find(|e| e.persona == persona.id && groups::same_name(&e.name, &g)) {
+                existing.open = true;
+                existing.name.clone()
+            } else {
+                self.groups.push(groups::TabGroup { persona: persona.id.clone(), name: g.clone(), open: true, collapsed: false, tabs: Vec::new() });
+                g
+            }
+        });
+        let icon = icon.unwrap_or_default();
+        if !icon.is_empty() {
+            self.want_icon(&icon);
+        }
+        let mut tab = Tab {
+            id,
+            persona: persona.id.clone(),
+            group,
+            url,
+            title: title.unwrap_or_default(),
+            loaded: !headless,
+            icon,
+            zoom: 1.0,
+            ..Tab::default()
+        };
+        if !headless {
+            tab.line.start(web::progress(id));
+        }
         let at = self.insert_index(&persona.id);
         self.tabs.insert(at, tab);
+        Some(id)
+    }
+
+    /// Opens a tab in `persona`, optionally inside a tab group and with pre-populated title/icon
+    /// (for session and group restore).
+    pub fn open_tab_with(
+        &mut self,
+        url: Option<String>,
+        persona: &str,
+        group: Option<String>,
+        title: Option<String>,
+        icon: Option<String>,
+        focus_address: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(id) = self.spawn_tab(url, persona, group, title, icon, tx) else {
+            return false;
+        };
+        self.pack_tabs();
+        let at = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
         self.select(at);
         self.save_session();
         if focus_address {
             self.focus_address(tx);
         }
         true
+    }
+
+    /// Keeps `self.tabs` ordered by persona, and within each persona keeps pins first, then each
+    /// open group's tabs contiguous (in `self.groups` order), then loose tabs, keeping `self.active`
+    /// on the same tab.
+    fn pack_tabs(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let active_id = self.active_id();
+        let old = std::mem::take(&mut self.tabs);
+        let mut used = vec![false; old.len()];
+        let mut ordered = Vec::with_capacity(old.len());
+        let persona_ids: Vec<String> = self.prefs.personas.iter().map(|p| p.id.clone()).collect();
+        for pid in &persona_ids {
+            for (i, t) in old.iter().enumerate() {
+                if !used[i] && t.pinned && self.persona(&t.persona).id == *pid {
+                    used[i] = true;
+                    ordered.push(t.clone());
+                }
+            }
+            for g in self.groups.iter().filter(|g| g.open && g.persona == *pid) {
+                for (i, t) in old.iter().enumerate() {
+                    if !used[i]
+                        && !t.pinned
+                        && self.persona(&t.persona).id == *pid
+                        && t.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name))
+                    {
+                        used[i] = true;
+                        ordered.push(t.clone());
+                    }
+                }
+            }
+            for (i, t) in old.iter().enumerate() {
+                if !used[i] && self.persona(&t.persona).id == *pid {
+                    used[i] = true;
+                    ordered.push(t.clone());
+                }
+            }
+        }
+        for (i, t) in old.into_iter().enumerate() {
+            if !used[i] {
+                ordered.push(t);
+            }
+        }
+        self.tabs = ordered;
+        if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = i;
+        }
+    }
+
+    /// Drops open groups that no longer have any live tabs (after closing or moving individual tabs).
+    fn prune_empty_open_groups(&mut self) {
+        self.groups.retain(|g| {
+            if !g.open {
+                return !g.tabs.is_empty();
+            }
+            self.tabs
+                .iter()
+                .any(|t| t.persona == g.persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
+        });
+    }
+
+    // ── Tab groups ────────────────────────────────────────
+
+    /// Whether the top tab strip should show even with a single open tab (because there is a group
+    /// capsule to display).
+    pub fn has_strip_groups(&self) -> bool {
+        let active_persona = self.active_persona();
+        self.groups.iter().any(|g| g.open || g.persona == active_persona)
+    }
+
+    /// Creates or adds tabs to a named group inside their persona. `indices` is 0-based; `None`
+    /// groups the active tab.
+    pub fn group_tabs(&mut self, name: &str, indices: Option<&[usize]>, tx: &mut Tx) -> String {
+        let name = name.trim();
+        if name.is_empty() {
+            return "error: give the group a name".into();
+        }
+        let targets: Vec<usize> = match indices {
+            Some(list) if !list.is_empty() => {
+                let mut seen = Vec::new();
+                for &idx in list {
+                    if idx >= self.tabs.len() {
+                        return format!("error: there is no tab {}", idx + 1);
+                    }
+                    if !seen.contains(&idx) {
+                        seen.push(idx);
+                    }
+                }
+                seen
+            }
+            _ => {
+                if self.tabs.is_empty() {
+                    return "error: there are no open tabs".into();
+                }
+                vec![self.active]
+            }
+        };
+        let persona = self.persona(&self.tabs[targets[0]].persona).id.clone();
+        if targets.iter().any(|&i| self.tabs[i].pinned) {
+            return "error: pinned tabs can't be added to a group".into();
+        }
+        if targets.iter().any(|&i| self.persona(&self.tabs[i].persona).id != persona) {
+            return "error: a tab group belongs to one persona; those tabs are in different personas".into();
+        }
+        let target_ids: Vec<u64> = targets.iter().map(|&i| self.tabs[i].id).collect();
+        let active_id = self.active_id();
+
+        let (canonical, reopen_saved) = if let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && groups::same_name(&g.name, name)) {
+            let saved = if !g.open { g.tabs.clone() } else { Vec::new() };
+            g.open = true;
+            g.collapsed = false;
+            (g.name.clone(), saved)
+        } else {
+            self.groups.push(groups::TabGroup { persona: persona.clone(), name: name.to_owned(), open: true, collapsed: false, tabs: Vec::new() });
+            (name.to_owned(), Vec::new())
+        };
+
+        // If adding to a previously closed group, reopen its saved tabs too so none are lost.
+        for saved in reopen_saved {
+            let _ = self.spawn_group_tab(&saved, &persona, &canonical, tx);
+        }
+        for t in &mut self.tabs {
+            if target_ids.contains(&t.id) {
+                t.group = Some(canonical.clone());
+            }
+        }
+        self.prune_empty_open_groups();
+        self.pack_tabs();
+        if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.select(i);
+        } else {
+            self.sync_tabs();
+        }
+        self.save_session();
+
+        if target_ids.len() == 1 {
+            let title = self.tabs.iter().find(|t| t.id == target_ids[0]).map(tab_title).unwrap_or_default();
+            format!("put \"{title}\" in group \"{canonical}\"")
+        } else {
+            format!("grouped {} tabs as \"{canonical}\"", target_ids.len())
+        }
+    }
+
+    /// Adds one tab (by id) to an existing group in the tab's own persona.
+    pub fn add_tab_to_group(&mut self, tab_id: u64, group_name: &str, tx: &mut Tx) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.group_tabs(group_name, Some(&[idx]), tx);
+        }
+    }
+
+    /// Removes one tab (by id) from its group, leaving it open as a loose tab.
+    pub fn remove_tab_from_group(&mut self, tab_id: u64) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        if t.group.take().is_none() {
+            return;
+        }
+        self.prune_empty_open_groups();
+        self.pack_tabs();
+        self.sync_tabs();
+        self.save_session();
+    }
+
+    /// Toggles visual collapse/expand on an open group.
+    pub fn toggle_group_collapsed(&mut self, persona: &str, name: &str) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && g.open && groups::same_name(&g.name, name)) {
+            g.collapsed = !g.collapsed;
+            self.save_session();
+        }
+    }
+
+    /// Deletes a group explicitly: a closed group is removed; an open group is removed and its
+    /// live tabs become loose tabs.
+    pub fn delete_group(&mut self, persona: &str, name: &str) {
+        let before = self.groups.len();
+        self.groups.retain(|g| !(g.persona == persona && groups::same_name(&g.name, name)));
+        if self.groups.len() == before {
+            return;
+        }
+        for t in &mut self.tabs {
+            if t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, name)) {
+                t.group = None;
+            }
+        }
+        self.pack_tabs();
+        self.sync_tabs();
+        self.save_session();
+    }
+
+    /// Opens a saved group (restoring its tabs and adding them to its persona's open tabs), or
+    /// focuses it if already open. Returns `(tab_count, was_already_open)`.
+    pub fn open_group(&mut self, persona: &str, name: &str, tx: &mut Tx) -> Result<(usize, bool), String> {
+        let Some(gi) = self.groups.iter().position(|g| g.persona == persona && groups::same_name(&g.name, name)) else {
+            return Err(format!("error: no tab group named \"{name}\""));
+        };
+        let canonical = self.groups[gi].name.clone();
+        if self.groups[gi].open {
+            self.groups[gi].collapsed = false;
+            let count = self
+                .tabs
+                .iter()
+                .filter(|t| t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, &canonical)))
+                .count();
+            if let Some(first) = self
+                .tabs
+                .iter()
+                .position(|t| t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, &canonical)))
+            {
+                self.select(first);
+            }
+            self.save_session();
+            return Ok((count, true));
+        }
+
+        let saved = self.groups[gi].tabs.clone();
+        if saved.is_empty() {
+            return Err(format!("error: group \"{canonical}\" has no saved tabs"));
+        }
+        let mut opened_ids = Vec::new();
+        for tab in &saved {
+            if let Some(id) = self.spawn_group_tab(tab, persona, &canonical, tx) {
+                opened_ids.push(id);
+            }
+        }
+        if opened_ids.is_empty() {
+            return Err(format!("error: couldn't open tabs for group \"{canonical}\""));
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && groups::same_name(&g.name, &canonical)) {
+            g.open = true;
+            g.collapsed = false;
+        }
+        self.pack_tabs();
+        if let Some(first) = self.tabs.iter().position(|t| t.id == opened_ids[0]) {
+            self.select(first);
+        } else {
+            self.sync_tabs();
+        }
+        self.save_session();
+        Ok((opened_ids.len(), false))
+    }
+
+    /// Spawns one restored tab for a group without selecting or saving mid-batch.
+    fn spawn_group_tab(&mut self, saved: &groups::SavedTab, persona: &str, group: &str, tx: &mut Tx) -> Option<u64> {
+        let url = groups::restorable_url(&saved.url).unwrap_or_else(|| START.into());
+        let title = (!saved.title.is_empty()).then(|| saved.title.clone());
+        let icon = (!saved.icon.is_empty()).then(|| saved.icon.clone());
+        self.spawn_tab(Some(url), persona, Some(group.to_owned()), title, icon, tx)
+    }
+
+    /// Closes an open group: snapshots its live tabs into the group, closes those tabs, and keeps
+    /// the group as a closed row so it can be reopened later.
+    pub fn close_group(&mut self, persona: &str, name: &str, tx: &mut Tx) -> Option<usize> {
+        let gi = self.groups.iter().position(|g| g.persona == persona && groups::same_name(&g.name, name))?;
+        let canonical = self.groups[gi].name.clone();
+        if !self.groups[gi].open {
+            return Some(self.groups[gi].tabs.len());
+        }
+        let members: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, &canonical)))
+            .map(|t| t.id)
+            .collect();
+        if members.is_empty() {
+            self.groups[gi].open = false;
+            self.groups[gi].collapsed = false;
+            self.save_session();
+            return Some(self.groups[gi].tabs.len());
+        }
+        let saved: Vec<groups::SavedTab> = self
+            .tabs
+            .iter()
+            .filter(|t| members.contains(&t.id))
+            .filter_map(|t| {
+                let url = match web::current_url(t.id) {
+                    Some(u) if !u.is_empty() && u != "about:blank" => u,
+                    _ => t.url.clone(),
+                };
+                session::clean_open_tab(&url, &t.title, &t.icon, None)
+            })
+            .collect();
+        let saved_count = saved.len();
+
+        // If every remaining tab would be gone (or only unloaded pins would remain), open a fresh
+        // loose Start Page tab first so closing the group never leaves the window tabless or
+        // force-loads a sleeping pin.
+        let has_other_live = self.tabs.iter().any(|t| !members.contains(&t.id) && (!t.pinned || t.loaded));
+        if !has_other_live && self.spawn_tab(None, persona, None, None, None, tx).is_none() {
+            return None;
+        }
+
+        if let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && groups::same_name(&g.name, &canonical)) {
+            g.tabs = saved;
+            g.open = false;
+            g.collapsed = false;
+        }
+        let active_id = self.active_id();
+        let active_was_closed = members.contains(&active_id);
+        let mut mic_closed = false;
+        self.tabs.retain(|t| {
+            if members.contains(&t.id) {
+                if self.tab_drag.is_some_and(|g| g.id == t.id) {
+                    self.tab_drag = None;
+                }
+                if t.loaded {
+                    web::remove(t.id);
+                }
+                mic_closed |= t.capture.microphone;
+                false
+            } else {
+                true
+            }
+        });
+        if mic_closed {
+            self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
+        }
+        if active_was_closed {
+            let next = self
+                .tabs
+                .iter()
+                .position(|t| !t.pinned && t.persona == persona)
+                .or_else(|| self.tabs.iter().position(|t| !t.pinned))
+                .or_else(|| self.tabs.iter().position(|t| t.loaded))
+                .unwrap_or_else(|| self.active.min(self.tabs.len().saturating_sub(1)));
+            self.select(next);
+        } else if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = i;
+            self.sync_tabs();
+        }
+        self.save_session();
+        Some(saved_count)
+    }
+
+    /// Resolves a spoken name for `open_group(name)` (active persona's groups > personas > groups
+    /// elsewhere) and reports clearly what it opened.
+    pub fn open_group_by_name(&mut self, query: &str, tx: &mut Tx) -> String {
+        let active_persona = self.active_persona();
+        let several = self.several_personas();
+        match groups::resolve_open(query, &active_persona, &self.prefs.personas, &self.groups) {
+            groups::OpenTarget::ActivePersonaGroup { persona, name } => {
+                let plabel = self.persona(&persona).label();
+                match self.open_group(&persona, &name, tx) {
+                    Ok((n, already_open)) => {
+                        let verb = if already_open { "switched to group" } else { "opened group" };
+                        let unit = if n == 1 { "tab" } else { "tabs" };
+                        if several {
+                            format!("{verb} \"{name}\" ({n} {unit}) in {plabel}")
+                        } else {
+                            format!("{verb} \"{name}\" ({n} {unit})")
+                        }
+                    }
+                    Err(e) => e,
+                }
+            }
+            groups::OpenTarget::Persona { id, label } => {
+                if let Some(i) = self.tabs.iter().position(|t| self.persona(&t.persona).id == id) {
+                    self.select(i);
+                    format!("opened persona \"{label}\"")
+                } else if self.open_tab_in(None, &id, false, tx) {
+                    format!("opened persona \"{label}\"")
+                } else {
+                    format!("error: couldn't open a tab in persona \"{label}\"")
+                }
+            }
+            groups::OpenTarget::OtherPersonaGroup { persona, persona_label, name } => match self.open_group(&persona, &name, tx) {
+                Ok((n, already_open)) => {
+                    let verb = if already_open { "switched to group" } else { "opened group" };
+                    let unit = if n == 1 { "tab" } else { "tabs" };
+                    format!("{verb} \"{name}\" ({n} {unit}) in {persona_label}")
+                }
+                Err(e) => e,
+            },
+            groups::OpenTarget::Ambiguous { matches } => {
+                format!("error: \"{query}\" matches several: {}. Ask the user which one.", matches.join(", "))
+            }
+            groups::OpenTarget::NotFound => format!("error: no group or persona named \"{query}\""),
+        }
+    }
+
+    /// Resolves a spoken name for `close_group(name)` and closes that group while keeping it saved.
+    pub fn close_group_by_name(&mut self, query: &str, tx: &mut Tx) -> String {
+        let active_persona = self.active_persona();
+        match groups::resolve_close(query, &active_persona, &self.prefs.personas, &self.groups) {
+            groups::CloseTarget::Group { persona, name } => {
+                let already_closed = self
+                    .groups
+                    .iter()
+                    .find(|g| g.persona == persona && groups::same_name(&g.name, &name))
+                    .is_some_and(|g| !g.open);
+                if already_closed {
+                    let n = self
+                        .groups
+                        .iter()
+                        .find(|g| g.persona == persona && groups::same_name(&g.name, &name))
+                        .map_or(0, |g| g.tabs.len());
+                    let unit = if n == 1 { "tab" } else { "tabs" };
+                    return format!("group \"{name}\" is already closed ({n} {unit} saved)");
+                }
+                match self.close_group(&persona, &name, tx) {
+                    Some(n) => {
+                        let unit = if n == 1 { "tab" } else { "tabs" };
+                        format!("closed group \"{name}\" (saved {n} {unit})")
+                    }
+                    None => format!("error: couldn't close group \"{name}\""),
+                }
+            }
+            groups::CloseTarget::Ambiguous { matches } => {
+                format!("error: \"{query}\" matches several groups: {}. Ask the user which one.", matches.join(", "))
+            }
+            groups::CloseTarget::NotFound => format!("error: no tab group named \"{query}\""),
+        }
     }
 
     /// Where a new tab of `persona` goes: after the last tab of it or of a persona listed before it.
@@ -873,6 +1412,7 @@ impl Ui {
                 return Err(format!("this persona already has the maximum of {} pinned tabs", session::MAX_PINS_PER_PERSONA));
             }
             let mut t = self.tabs.remove(index);
+            let had_group = t.group.take();
             t.pinned = true;
             t.url = clean_url.clone();
             t.home_url = clean_url;
@@ -883,6 +1423,9 @@ impl Ui {
             }
             let at = self.pin_boundary(&persona);
             self.tabs.insert(at, t);
+            if had_group.is_some() {
+                self.prune_empty_open_groups();
+            }
             if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
                 self.active = i;
             }
@@ -948,6 +1491,7 @@ impl Ui {
         let persona = self.persona(&t.persona).id.clone();
         let url = web::current_url(t.id).filter(|u| !u.is_empty() && u != "about:blank").unwrap_or_else(|| t.url.clone());
         let mut menu = rune::PopupMenu::new();
+        let mut group_targets: Vec<String> = Vec::new();
         if t.pinned {
             menu = menu.item(rune::PopupItem::new("unpin", tr("tab.unpin")));
             if !t.home_url.is_empty() && url != t.home_url {
@@ -959,12 +1503,27 @@ impl Ui {
         } else {
             let pin_count = self.tabs.iter().filter(|tab| tab.pinned && self.persona(&tab.persona).id == persona).count();
             let can_pin = session::pinnable_url(&url).is_some() && pin_count < session::MAX_PINS_PER_PERSONA;
-            menu = menu
-                .item(rune::PopupItem::new("pin", tr("tab.pin")).enabled(can_pin))
-                .separator()
-                .item(rune::PopupItem::new("close", tr("menu.close_tab")));
+            menu = menu.item(rune::PopupItem::new("pin", tr("tab.pin")).enabled(can_pin));
+            group_targets = self
+                .groups
+                .iter()
+                .filter(|g| g.persona == persona && !t.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
+                .map(|g| g.name.clone())
+                .collect();
+            if !group_targets.is_empty() {
+                let items: Vec<rune::PopupItem> = group_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| rune::PopupItem::new(format!("add:{i}"), name.clone()))
+                    .collect();
+                menu = menu.submenu(tr("group.add_to"), rune::PopupMenu::new().items(items));
+            }
+            if t.group.is_some() {
+                menu = menu.item(rune::PopupItem::new("ungroup", tr("group.remove_tab")));
+            }
+            menu = menu.separator().item(rune::PopupItem::new("close", tr("menu.close_tab")));
         }
-        tx.popup_menu(menu, at, move |ui: &mut Ui, picked, _| {
+        tx.popup_menu(menu, at, move |ui: &mut Ui, picked, tx| {
             let Some(idx) = ui.tabs.iter().position(|t| t.id == id) else { return };
             match picked {
                 Some("pin") => {
@@ -974,6 +1533,12 @@ impl Ui {
                     let _ = ui.pin_tab(idx, false);
                 }
                 Some("home") => ui.return_pin_home(idx),
+                Some("ungroup") => ui.remove_tab_from_group(id),
+                Some(p) if p.starts_with("add:") => {
+                    if let Some(name) = p.strip_prefix("add:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| group_targets.get(i)) {
+                        ui.add_tab_to_group(id, name, tx);
+                    }
+                }
                 Some("unload") | Some("close") => ui.close(idx),
                 _ => {}
             }
@@ -1004,6 +1569,30 @@ impl Ui {
         if changed {
             self.save_session();
         }
+    }
+
+    /// If `tab` was the last live tab in `(persona, group_name)`, transitions the group to closed
+    /// with `tab` saved so closing tabs never silently deletes a group (deletion stays explicit).
+    fn archive_if_last_in_group(&mut self, persona: &str, group_name: &str, tab: &Tab) {
+        let has_other = self
+            .tabs
+            .iter()
+            .any(|t| t.id != tab.id && t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, group_name)));
+        if has_other {
+            return;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && g.open && groups::same_name(&g.name, group_name)) {
+            let url = match web::current_url(tab.id) {
+                Some(u) if !u.is_empty() && u != "about:blank" => u,
+                _ => tab.url.clone(),
+            };
+            if let Some(saved) = session::clean_open_tab(&url, &tab.title, &tab.icon, None) {
+                g.tabs = vec![saved];
+                g.open = false;
+                g.collapsed = false;
+            }
+        }
+        self.prune_empty_open_groups();
     }
 
     pub fn close(&mut self, index: usize) {
@@ -1059,6 +1648,10 @@ impl Ui {
         let has_other_unpinned = self.tabs.iter().enumerate().any(|(i, t)| i != index && !t.pinned);
         let has_loaded_pin = self.tabs.iter().enumerate().any(|(i, t)| i != index && t.pinned && t.loaded);
         if !has_other_unpinned && !has_loaded_pin {
+            let snapshot = self.tabs[index].clone();
+            if let Some(gname) = snapshot.group.as_deref() {
+                self.archive_if_last_in_group(&snapshot.persona, gname, &snapshot);
+            }
             if index == self.active {
                 self.load(START);
             }
@@ -1067,6 +1660,10 @@ impl Ui {
                 t.title.clear();
                 t.icon.clear();
                 t.login = false;
+                t.group = None;
+            }
+            if snapshot.group.is_some() {
+                self.prune_empty_open_groups();
             }
             self.sync_tabs();
             self.save_session();
@@ -1081,6 +1678,9 @@ impl Ui {
             if pending.as_ref().is_some_and(|p| p.tab_id == closed.id) {
                 *pending = None;
             }
+        }
+        if let Some(gname) = closed.group.as_deref() {
+            self.archive_if_last_in_group(&closed.persona, gname, &closed);
         }
         if closed.loaded {
             web::remove(closed.id);
@@ -1156,11 +1756,14 @@ impl Ui {
                     }
                     drag.active = true;
                 }
-                // A tab stays in its persona's section and its own group (pins among pins, tabs among tabs).
+                // A tab stays in its persona's section and its own bucket (pins among pins, a
+                // group's tabs within that group, loose tabs among loose tabs).
                 let persona = self.tabs[current].persona.clone();
                 let pinned = self.tabs[current].pinned;
-                let lo = self.tabs.iter().position(|t| t.persona == persona && t.pinned == pinned).unwrap_or(0);
-                let hi = self.tabs.iter().rposition(|t| t.persona == persona && t.pinned == pinned).unwrap_or(n - 1);
+                let group = self.tabs[current].group.clone();
+                let same_bucket = |t: &Tab| t.persona == persona && t.pinned == pinned && t.group == group;
+                let lo = self.tabs.iter().position(same_bucket).unwrap_or(0);
+                let hi = self.tabs.iter().rposition(same_bucket).unwrap_or(n - 1);
                 let span = (hi - lo) as f32 * drag.pitch;
                 let pos = ((drag.origin.saturating_sub(lo)) as f32 * drag.pitch + travel).clamp(0.0, span);
                 let target = lo + (pos / drag.pitch).round().clamp(0.0, (hi - lo) as f32) as usize;
@@ -1199,14 +1802,37 @@ impl Ui {
         }
     }
 
-    /// Publishes the tabs to the agent.
+    /// Publishes the tabs and closed groups to the agent.
     pub fn sync_tabs(&mut self) {
+        let active_persona_id = self.active_persona();
         let list = self
             .tabs
             .iter()
-            .map(|t| agent::TabInfo { title: t.title.clone(), url: t.url.clone(), persona: self.persona(&t.persona).label(), pinned: t.pinned })
+            .map(|t| agent::TabInfo {
+                title: t.title.clone(),
+                url: t.url.clone(),
+                persona: self.persona(&t.persona).label(),
+                pinned: t.pinned,
+                group: if t.pinned { None } else { t.group.clone() },
+            })
             .collect();
         *self.shared.tabs.lock().unwrap() = (list, self.active);
+        let closed_groups = self
+            .groups
+            .iter()
+            .filter(|g| !g.open)
+            .map(|g| agent::ClosedGroupSummary {
+                name: g.name.clone(),
+                persona: self.persona(&g.persona).label(),
+                active_persona: g.persona == active_persona_id,
+                titles: g
+                    .tabs
+                    .iter()
+                    .map(|t| if !t.title.is_empty() { t.title.clone() } else { host_of(&t.url) })
+                    .collect(),
+            })
+            .collect();
+        *self.shared.closed_groups.lock().unwrap() = closed_groups;
     }
 
     /// Opens `url` in the active tab and gives the page the keys (a choice the user made).
@@ -3151,7 +3777,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         middle = middle.child(toolbar(ui, &t, sidebar_open, panel, chrome));
     }
     // The sidebar lists the tabs itself, so the strip only shows while it's closed.
-    if !sidebar_open && (ui.visible_tab_indices().len() > 1 || ui.tabs.iter().any(|t| t.pinned)) {
+    if !sidebar_open && (ui.visible_tab_indices().len() > 1 || ui.tabs.iter().any(|t| t.pinned) || ui.has_strip_groups()) {
         middle = middle.child(tab_strip(ui, &t));
     }
     if let Some(offer) = ui.active_tab().and_then(|tab| tab.save_offer.as_ref()) {
@@ -3745,116 +4371,297 @@ fn hud(ui: &Ui, t: &Theme) -> El {
 
 fn tab_strip(ui: &Ui, t: &Theme) -> El {
     let several = ui.several_personas();
+    let active_persona = ui.active_persona();
     let shown: Vec<(usize, &Tab)> = ui.visible_tab_indices().into_iter().map(|i| (i, &ui.tabs[i])).collect();
-    let active_slot = shown.iter().position(|(i, _)| *i == ui.active);
-    let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).center_y().window_drag();
-    for (slot, (i, tab)) in shown.iter().enumerate() {
-        let active = *i == ui.active;
-        if slot > 0 {
-            let prev = shown[slot - 1].1;
-            let pins_to_tabs = prev.pinned && !tab.pinned;
-            if pins_to_tabs {
-                strip = strip.child(el().key(format!("tsep-pins-{slot}")).w(1.0).h(16.0).mx(4.0).fill(t.sep));
-            } else if !tab.pinned && Some(slot) != active_slot && Some(slot) != active_slot.map(|a| a + 1) {
-                strip = strip.child(el().key(format!("tsep{slot}")).w(1.0).h(14.0).fill(t.sep));
+    let has_visible_groups = if several {
+        ui.groups.iter().any(|g| g.persona == active_persona)
+    } else {
+        !ui.groups.is_empty()
+    };
+
+    if !has_visible_groups {
+        let active_slot = shown.iter().position(|(i, _)| *i == ui.active);
+        let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).center_y().window_drag();
+        for (slot, (i, tab)) in shown.iter().enumerate() {
+            let active = *i == ui.active;
+            if slot > 0 {
+                let prev = shown[slot - 1].1;
+                let pins_to_tabs = prev.pinned && !tab.pinned;
+                if pins_to_tabs {
+                    strip = strip.child(el().key(format!("tsep-pins-{slot}")).w(1.0).h(16.0).mx(4.0).fill(t.sep));
+                } else if !tab.pinned && Some(slot) != active_slot && Some(slot) != active_slot.map(|a| a + 1) {
+                    strip = strip.child(el().key(format!("tsep{slot}")).w(1.0).h(14.0).fill(t.sep));
+                }
             }
-        }
-        let id = tab.id;
-        let title = tab_title(tab);
-        let a11y_label = if several { tr_with("persona.tab_a11y", &[("title", &title), ("persona", &ui.persona(&tab.persona).label())]) } else { title.clone() };
-        let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
-        if tab.pinned {
-            let mut cell = el()
-                .key(format!("tab{id}"))
-                .role("tab")
-                .label(title.clone())
-                .help(title)
-                .checked(active)
-                .size(34.0, 28.0)
-                .mr(2.0)
-                .radius(7.0)
-                .center()
-                .no_window_drag()
-                .on_press(move |ui: &mut Ui| select_id(ui, id))
-                .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 2.0, d, tx))
-                .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
-                .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
-            cell = if active {
-                cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12))
+            if tab.pinned {
+                strip = strip.child(top_pin_cell(ui, t, tab, active));
             } else {
-                cell.fill(t.ctl.alpha(t.ctl.a * 0.7)).hover(t.hover)
-            };
-            if let Some(drag) = dragging {
-                cell = cell
-                    .offset(drag.offset, 0.0)
-                    .frame_motion(Anim::INSTANT)
-                    .offset_motion(Anim::INSTANT)
-                    .paint_order(10)
-                    .cursor(Cursor::Grabbing)
-                    .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+                strip = strip.child(top_tab_cell(ui, t, tab, active, false));
             }
-            let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
-            if tab.loading() {
-                fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+        }
+        return strip;
+    }
+
+    let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).gap(4.0).center_y().window_drag();
+    let mut pin_count = 0usize;
+    for (i, tab) in shown.iter().filter(|(_, tab)| tab.pinned) {
+        strip = strip.child(top_pin_cell(ui, t, tab, *i == ui.active));
+        pin_count += 1;
+    }
+    if pin_count > 0 {
+        strip = strip.child(el().key(format!("tsep-pins-{pin_count}")).w(1.0).h(16.0).mx(2.0).fill(t.sep));
+    }
+
+    let visible_personas: Vec<&Persona> = if several {
+        ui.prefs.personas.iter().filter(|p| p.id == active_persona).collect()
+    } else {
+        ui.prefs.personas.iter().collect()
+    };
+    for p in visible_personas {
+        for (gi, g) in ui.groups.iter().enumerate().filter(|(_, g)| g.persona == p.id) {
+            if g.open {
+                let members: Vec<(usize, &Tab)> = ui
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == p.id && tab.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let contains_active = members.iter().any(|(i, _)| *i == ui.active);
+                let (persona, gname) = (g.persona.clone(), g.name.clone());
+                let (p_close, n_close) = (persona.clone(), gname.clone());
+                let (p_menu, n_menu) = (persona.clone(), gname.clone());
+                let head_key = format!("tghead-{gi}");
+                let count = members.len();
+                let tip = tr_with("group.open_help", &[("name", &g.name), ("n", &count)]);
+                let chev = if g.collapsed { &icons::EXPAND } else { &icons::CHEVRON_DOWN };
+                let mut head = row()
+                    .key(head_key)
+                    .role("button")
+                    .label(tip.clone())
+                    .help(tip)
+                    .h(24.0)
+                    .pl(7.0)
+                    .pr(if g.collapsed { 8.0 } else { 5.0 })
+                    .gap(4.0)
+                    .radius(6.0)
+                    .center_y()
+                    .hover(t.hover)
+                    .press(t.press)
+                    .hover_group()
+                    .no_window_drag()
+                    .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
+                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                    .child(glyph(chev, 10.0, t.text2))
+                    .child(text(g.name.clone()).font(font(size::SMALL, 500.0)).color(t.text).truncate().max_w(140.0));
+                if g.collapsed {
+                    head = head.child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2));
+                } else {
+                    head = head.child(
+                        el().key("tgx")
+                            .role("button")
+                            .label(tr("group.close"))
+                            .help(tr("group.close"))
+                            .size(16.0, 16.0)
+                            .radius(4.0)
+                            .center()
+                            .group_opacity(0.0, 1.0)
+                            .hover(t.press)
+                            .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                                ui.close_group(&p_close, &n_close, tx);
+                            })
+                            .child(glyph(&icons::CLOSE, 9.0, t.text2)),
+                    );
+                }
+                let mut cap = row()
+                    .key(format!("tgroup-{gi}"))
+                    .h(30.0)
+                    .px(3.0)
+                    .gap(2.0)
+                    .radius(9.0)
+                    .center_y()
+                    .fill(if g.collapsed && contains_active { t.tab_active } else { t.hover })
+                    .border(0.5, t.glass_edge)
+                    .no_window_drag()
+                    .child(head);
+                if !g.collapsed {
+                    cap = cap.grow(members.len() as f32).min_w(0.0);
+                    for (i, tab) in members {
+                        cap = cap.child(top_tab_cell(ui, t, tab, i == ui.active, true));
+                    }
+                }
+                strip = strip.child(cap);
+            } else {
+                let count = g.tabs.len();
+                let (persona, gname) = (g.persona.clone(), g.name.clone());
+                let (p_menu, n_menu) = (persona.clone(), gname.clone());
+                let key = format!("tgroup-{gi}");
+                let tip = tr_with("group.closed_help", &[("name", &g.name), ("n", &count)]);
+                let cap = row()
+                    .key(key)
+                    .role("button")
+                    .label(tip.clone())
+                    .help(tip)
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(5.0)
+                    .radius(14.0)
+                    .center_y()
+                    .border(0.5, t.sep)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .no_window_drag()
+                    .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                        let _ = ui.open_group(&persona, &gname, tx);
+                    })
+                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                    .child(glyph(&icons::EXPAND, 10.0, t.text2))
+                    .child(text(g.name.clone()).font(font(size::SMALL, 400.0)).color(t.text2).truncate().max_w(140.0))
+                    .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2));
+                strip = strip.child(cap);
             }
-            cell = cell.child(fav);
-            if ui.several_personas() {
-                let dot = persona_color(ui.persona(&tab.persona));
-                cell = cell.child(el().pin(None, None, Some(3.0), Some(3.0)).size(5.0, 5.0).radius(2.5).fill(dot));
-            }
-            strip = strip.child(cell);
-            continue;
         }
-        let mut cell = row()
-            .key(format!("tab{id}"))
-            .role("tab")
-            .label(a11y_label)
-            .checked(active)
-            .grow(1.0)
-            .min_w(0.0)
-            .h(28.0)
-            .radius(7.0)
-            .center()
-            .gap(6.0)
-            .px(26.0)
-            .hover_group()
-            .no_window_drag()
-            .on_press(move |ui: &mut Ui| select_id(ui, id))
-            .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 0.0, d, tx))
-            .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
-            .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
-        cell = if active { cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12)) } else { cell.hover(t.hover) };
-        if let Some(drag) = dragging {
-            cell = cell
-                .offset(drag.offset, 0.0)
-                .frame_motion(Anim::INSTANT)
-                .offset_motion(Anim::INSTANT)
-                .paint_order(10)
-                .cursor(Cursor::Grabbing)
-                .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+        for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == p.id && tab.group.is_none()) {
+            strip = strip.child(top_tab_cell(ui, t, tab, i == ui.active, false));
         }
-        let close = el()
-            .key("x")
-            .role("button")
-            .label(tr("tab.close"))
-            .help(tr("tab.close"))
-            .absolute(5.0, 6.0)
-            .size(16.0, 16.0)
-            .radius(4.0)
-            .center()
-            .group_opacity(0.0, 1.0)
-            .hover(t.press)
-            .on_press(move |ui: &mut Ui| close_id(ui, id))
-            .child(glyph(&icons::CLOSE, 10.0, t.text2));
-        let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
-        if tab.loading() {
-            fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
-        }
-        let fg = if active { t.text } else { t.text.alpha(t.text.a * 0.74) };
-        cell = cell.child(close).child(fav).child(text(title).font(font(size::SMALL, if active { 500.0 } else { 400.0 })).color(fg).truncate());
-        strip = strip.child(cell);
     }
     strip
+}
+
+fn top_pin_cell(ui: &Ui, t: &Theme, tab: &Tab, active: bool) -> El {
+    let id = tab.id;
+    let title = tab_title(tab);
+    let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
+    let mut cell = el()
+        .key(format!("tab{id}"))
+        .role("tab")
+        .label(title.clone())
+        .help(title)
+        .checked(active)
+        .size(34.0, 28.0)
+        .mr(2.0)
+        .radius(7.0)
+        .center()
+        .no_window_drag()
+        .on_press(move |ui: &mut Ui| select_id(ui, id))
+        .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 2.0, d, tx))
+        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+        .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
+    cell = if active {
+        cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12))
+    } else {
+        cell.fill(t.ctl.alpha(t.ctl.a * 0.7)).hover(t.hover)
+    };
+    if let Some(drag) = dragging {
+        cell = cell
+            .offset(drag.offset, 0.0)
+            .frame_motion(Anim::INSTANT)
+            .offset_motion(Anim::INSTANT)
+            .paint_order(10)
+            .cursor(Cursor::Grabbing)
+            .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+    }
+    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
+    if tab.loading() {
+        fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+    }
+    cell = cell.child(fav);
+    if ui.several_personas() {
+        let dot = persona_color(ui.persona(&tab.persona));
+        cell = cell.child(el().pin(None, None, Some(3.0), Some(3.0)).size(5.0, 5.0).radius(2.5).fill(dot));
+    }
+    cell
+}
+
+fn top_tab_cell(ui: &Ui, t: &Theme, tab: &Tab, active: bool, in_group: bool) -> El {
+    let id = tab.id;
+    let title = tab_title(tab);
+    let a11y_label = if ui.several_personas() {
+        tr_with("persona.tab_a11y", &[("title", &title), ("persona", &ui.persona(&tab.persona).label())])
+    } else {
+        title.clone()
+    };
+    let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
+    let mut cell = row()
+        .key(format!("tab{id}"))
+        .role("tab")
+        .label(a11y_label)
+        .checked(active)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(if in_group { 24.0 } else { 28.0 })
+        .radius(if in_group { 6.0 } else { 7.0 })
+        .center()
+        .gap(6.0)
+        .px(if in_group { 22.0 } else { 26.0 })
+        .hover_group()
+        .no_window_drag()
+        .on_press(move |ui: &mut Ui| select_id(ui, id))
+        .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 0.0, d, tx))
+        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+        .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
+    cell = if active { cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12)) } else { cell.hover(t.hover) };
+    if let Some(drag) = dragging {
+        cell = cell
+            .offset(drag.offset, 0.0)
+            .frame_motion(Anim::INSTANT)
+            .offset_motion(Anim::INSTANT)
+            .paint_order(10)
+            .cursor(Cursor::Grabbing)
+            .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+    }
+    let close = el()
+        .key("x")
+        .role("button")
+        .label(tr("tab.close"))
+        .help(tr("tab.close"))
+        .absolute(4.0, if in_group { 4.0 } else { 6.0 })
+        .size(16.0, 16.0)
+        .radius(4.0)
+        .center()
+        .group_opacity(0.0, 1.0)
+        .hover(t.press)
+        .on_press(move |ui: &mut Ui| close_id(ui, id))
+        .child(glyph(&icons::CLOSE, 10.0, t.text2));
+    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if in_group { 14.0 } else { 16.0 });
+    if tab.loading() {
+        fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+    }
+    let fg = if active { t.text } else { t.text.alpha(t.text.a * 0.74) };
+    cell.child(close).child(fav).child(text(title).font(font(size::SMALL, if active { 500.0 } else { 400.0 })).color(fg).truncate())
+}
+
+/// Context menu for a tab group row or capsule.
+fn group_menu(ui: &mut Ui, at: rune::PointerPress, persona: &str, name: &str, tx: &mut Tx) {
+    let Some(g) = ui.groups.iter().find(|g| g.persona == persona && groups::same_name(&g.name, name)).cloned() else { return };
+    let mut menu = rune::PopupMenu::new();
+    if g.open {
+        let toggle = if g.collapsed { tr("group.expand") } else { tr("group.collapse") };
+        menu = menu
+            .item(rune::PopupItem::new("toggle", toggle))
+            .item(rune::PopupItem::new("close", tr("group.close")))
+            .separator()
+            .item(rune::PopupItem::new("delete", tr("group.delete")));
+    } else {
+        menu = menu
+            .item(rune::PopupItem::new("open", tr("group.open")))
+            .separator()
+            .item(rune::PopupItem::new("delete", tr("group.delete")));
+    }
+    let (persona, name) = (g.persona, g.name);
+    tx.popup_menu(menu, at, move |ui: &mut Ui, picked, tx| match picked {
+        Some("toggle") => ui.toggle_group_collapsed(&persona, &name),
+        Some("open") => {
+            let _ = ui.open_group(&persona, &name, tx);
+        }
+        Some("close") => {
+            ui.close_group(&persona, &name, tx);
+        }
+        Some("delete") => ui.delete_group(&persona, &name),
+        _ => {}
+    });
 }
 
 fn select_id(ui: &mut Ui, id: u64) {
@@ -3912,45 +4719,51 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
             .child(text(tr("menu.new_tab")).font(font(size::BODY, 400.0)).color(t.text2))
     };
     if rail {
-        if ui.several_personas() {
-            // Each persona's run of tab icons starts with its icon in its color.
-            let mut last_persona: Option<&str> = None;
-            for (i, tab) in ui.tabs.iter().enumerate() {
-                let p = ui.persona(&tab.persona);
-                if last_persona != Some(p.id.as_str()) {
-                    if last_persona.is_some() {
-                        list = list.child(el().key(format!("ps-sep{}", tab.id)).w(28.0).h(0.5).my(4.0).self_center().fill(t.sep));
-                    }
-                    let pid = p.id.clone();
-                    let color = persona_color(p);
-                    let ink = crate::theme::persona_ink(&p.color, t.dark).color();
-                    let a11y = tr_with("persona.a11y", &[("persona", &p.label())]);
-                    list = list.child(
-                        el().key(format!("ps-rail-{}", p.id))
-                            .role("button")
-                            .label(a11y.clone())
-                            .help(a11y)
-                            .size(44.0, 24.0)
-                            .center()
-                            .on_press_tx(move |ui: &mut Ui, tx| ui.switch_persona_id(&pid, tx))
-                            .child(el().size(24.0, 20.0).radius(6.0).fill(color.alpha(0.16)).center().child(glyph(persona_icon(p), 13.0, ink))),
-                    );
-                    last_persona = Some(p.id.as_str());
-                } else if i > 0 && ui.tabs[i - 1].pinned && !tab.pinned {
-                    list = list.child(el().key(format!("pin-sep{}", tab.id)).w(24.0).h(0.5).my(2.0).self_center().fill(t.sep));
-                }
-                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+        let several = ui.several_personas();
+        let mut any_prev = false;
+        for (pn, p) in ui.prefs.personas.iter().enumerate() {
+            let p_pins: Vec<(usize, &Tab)> = ui.tabs.iter().enumerate().filter(|(_, tab)| tab.pinned && ui.persona(&tab.persona).id == p.id).collect();
+            let p_groups: Vec<(usize, &groups::TabGroup)> = ui.groups.iter().enumerate().filter(|(_, g)| g.persona == p.id).collect();
+            let p_loose: Vec<(usize, &Tab)> = ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == p.id && tab.group.is_none()).collect();
+            let p_has_any = !p_pins.is_empty() || !p_groups.is_empty() || !p_loose.is_empty();
+            if !p_has_any {
+                continue;
             }
-        } else {
-            for (i, tab) in ui.tabs.iter().enumerate() {
-                if i > 0 && ui.tabs[i - 1].pinned && !tab.pinned {
-                    list = list.child(el().key(format!("pin-sep{}", tab.id)).w(24.0).h(0.5).my(2.0).self_center().fill(t.sep));
-                }
-                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+            if any_prev {
+                list = list.child(el().key(format!("ps-sep-{pn}")).w(28.0).h(0.5).my(4.0).self_center().fill(t.sep));
             }
+            if several {
+                let pid = p.id.clone();
+                let color = persona_color(p);
+                let ink = crate::theme::persona_ink(&p.color, t.dark).color();
+                let a11y = tr_with("persona.a11y", &[("persona", &p.label())]);
+                list = list.child(
+                    el().key(format!("ps-rail-{}", p.id))
+                        .role("button")
+                        .label(a11y.clone())
+                        .help(a11y)
+                        .size(44.0, 24.0)
+                        .center()
+                        .on_press_tx(move |ui: &mut Ui, tx| ui.switch_persona_id(&pid, tx))
+                        .child(el().size(24.0, 20.0).radius(6.0).fill(color.alpha(0.16)).center().child(glyph(persona_icon(p), 13.0, ink))),
+                );
+            }
+            for (i, tab) in &p_pins {
+                list = list.child(vtab(ui, t, tab, *i == ui.active, true, false));
+            }
+            if !p_pins.is_empty() && (!p_groups.is_empty() || !p_loose.is_empty()) {
+                list = list.child(el().key(format!("pin-sep-{pn}")).w(24.0).h(0.5).my(2.0).self_center().fill(t.sep));
+            }
+            for (gi, g) in p_groups {
+                list = list.child(rail_group(ui, t, gi, g));
+            }
+            for (i, tab) in p_loose {
+                list = list.child(vtab(ui, t, tab, i == ui.active, true, false));
+            }
+            any_prev = true;
         }
     } else if ui.several_personas() {
-        // One section per persona, headed by its icon in its color and its name, with its pins and New Tab.
+        // One section per persona, headed by its icon in its color and its name, with its pins, groups, and New Tab.
         for (n, p) in ui.prefs.personas.iter().enumerate() {
             let ink = crate::theme::persona_ink(&p.color, t.dark).color();
             list = list.child(
@@ -3968,9 +4781,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
             if let Some(pins) = pin_row(ui, t, Some(&p.id), &n.to_string()) {
                 list = list.child(pins);
             }
-            for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == p.id) {
-                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
-            }
+            list = append_persona_sidebar_items(ui, t, &p.id, list);
             list = list.child(new_row(format!("newrow-{n}"), Some(p.id.clone())));
         }
     } else {
@@ -3978,9 +4789,8 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
         if let Some(pins) = pin_row(ui, t, None, "0") {
             list = list.child(pins);
         }
-        for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned) {
-            list = list.child(vtab(ui, t, tab, i == ui.active, rail));
-        }
+        let p_id = ui.prefs.first_persona().id.clone();
+        list = append_persona_sidebar_items(ui, t, &p_id, list);
         list = list.child(new_row("newrow".into(), None));
     }
     if !ui.favorites.is_empty() {
@@ -4101,7 +4911,200 @@ fn pin_tile(ui: &Ui, t: &Theme, tab: &Tab, active: bool) -> El {
     tile.child(fav)
 }
 
-fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
+/// Appends one persona's groups (open with indented tabs, and closed rows with counts) followed by
+/// its loose unpinned tabs to the expanded sidebar list.
+fn append_persona_sidebar_items(ui: &Ui, t: &Theme, persona_id: &str, mut list: El) -> El {
+    for (gi, g) in ui.groups.iter().enumerate().filter(|(_, g)| g.persona == persona_id) {
+        if g.open {
+            let members: Vec<(usize, &Tab)> = ui
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == persona_id && tab.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
+                .collect();
+            let count = members.len();
+            let contains_active = members.iter().any(|(i, _)| *i == ui.active);
+            let (persona, gname) = (g.persona.clone(), g.name.clone());
+            let (p_close, n_close) = (persona.clone(), gname.clone());
+            let (p_menu, n_menu) = (persona.clone(), gname.clone());
+            let key = format!("sgroup-{gi}");
+            let tip = tr_with("group.open_help", &[("name", &g.name), ("n", &count)]);
+            let chev = if g.collapsed { &icons::EXPAND } else { &icons::CHEVRON_DOWN };
+            let mut header = row()
+                .key(key)
+                .role("button")
+                .label(tip.clone())
+                .help(tip)
+                .h(30.0)
+                .w_full()
+                .radius(8.0)
+                .pl(8.0)
+                .pr(8.0)
+                .gap(6.0)
+                .center_y()
+                .hover(t.hover)
+                .press(t.press)
+                .hover_group()
+                .no_window_drag()
+                .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
+                .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                .child(el().w(14.0).center().child(glyph(chev, 11.0, t.text2)))
+                .child(text(g.name.clone()).font(font(size::BODY, 500.0)).color(t.text).truncate().grow(1.0));
+            if g.collapsed && contains_active {
+                header = header.fill(t.tab_active);
+            }
+            if g.collapsed {
+                header = header.child(
+                    el().px(6.0)
+                        .h(18.0)
+                        .radius(9.0)
+                        .fill(t.hover)
+                        .center()
+                        .child(text(format!("{count}")).font(font(size::CAPTION, 500.0)).color(t.text2)),
+                );
+            }
+            header = header.child(
+                el().key("gx")
+                    .role("button")
+                    .label(tr("group.close"))
+                    .help(tr("group.close"))
+                    .size(20.0, 20.0)
+                    .radius(5.0)
+                    .center()
+                    .group_opacity(0.0, 1.0)
+                    .hover(t.press)
+                    .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                        ui.close_group(&p_close, &n_close, tx);
+                    })
+                    .child(glyph(&icons::CLOSE, 11.0, t.text2)),
+            );
+            list = list.child(header);
+            if !g.collapsed {
+                for (i, tab) in members {
+                    list = list.child(vtab(ui, t, tab, i == ui.active, false, true));
+                }
+            }
+        } else {
+            let count = g.tabs.len();
+            let (persona, gname) = (g.persona.clone(), g.name.clone());
+            let (p_menu, n_menu) = (persona.clone(), gname.clone());
+            let key = format!("sgroup-{gi}");
+            let tip = tr_with("group.closed_help", &[("name", &g.name), ("n", &count)]);
+            let closed = row()
+                .key(key)
+                .role("button")
+                .label(tip.clone())
+                .help(tip)
+                .h(30.0)
+                .w_full()
+                .radius(8.0)
+                .pl(8.0)
+                .pr(8.0)
+                .gap(6.0)
+                .center_y()
+                .hover(t.hover)
+                .press(t.press)
+                .no_window_drag()
+                .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                    let _ = ui.open_group(&persona, &gname, tx);
+                })
+                .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                .child(el().w(14.0).center().child(glyph(&icons::EXPAND, 11.0, t.text2)))
+                .child(text(g.name.clone()).font(font(size::BODY, 400.0)).color(t.text2).truncate().grow(1.0))
+                .child(
+                    el().px(6.0)
+                        .h(18.0)
+                        .radius(9.0)
+                        .fill(t.hover)
+                        .center()
+                        .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2)),
+                );
+            list = list.child(closed);
+        }
+    }
+    for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == persona_id && tab.group.is_none()) {
+        list = list.child(vtab(ui, t, tab, i == ui.active, false, false));
+    }
+    list
+}
+
+/// Renders one open or closed group in the collapsed icon rail.
+fn rail_group(ui: &Ui, t: &Theme, gi: usize, g: &groups::TabGroup) -> El {
+    let (persona, gname) = (g.persona.clone(), g.name.clone());
+    let (p_menu, n_menu) = (persona.clone(), gname.clone());
+    let key = format!("rgroup-{gi}");
+    if g.open {
+        let members: Vec<(usize, &Tab)> = ui
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == g.persona && tab.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
+            .collect();
+        let count = members.len();
+        let contains_active = members.iter().any(|(i, _)| *i == ui.active);
+        let tip = tr_with("group.open_help", &[("name", &g.name), ("n", &count)]);
+        let chev = if g.collapsed { &icons::EXPAND } else { &icons::CHEVRON_DOWN };
+        let mut head = row()
+            .key(format!("rghead-{gi}"))
+            .role("button")
+            .label(tip.clone())
+            .help(tip)
+            .size(40.0, 22.0)
+            .radius(7.0)
+            .center()
+            .gap(2.0)
+            .hover(t.hover)
+            .press(t.press)
+            .no_window_drag()
+            .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
+            .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+            .child(glyph(chev, 10.0, t.text2))
+            .child(glyph(&icons::GROUP, 12.0, t.text));
+        if g.collapsed {
+            head = head.child(text(format!("{count}")).font(font(10.0, 600.0)).color(t.text2));
+        }
+        let mut box_el = col()
+            .key(key)
+            .w(44.0)
+            .radius(11.0)
+            .fill(if g.collapsed && contains_active { t.tab_active } else { t.hover })
+            .border(0.5, t.glass_edge)
+            .py(2.0)
+            .gap(2.0)
+            .items_center()
+            .child(head);
+        if !g.collapsed {
+            for (i, tab) in members {
+                box_el = box_el.child(vtab(ui, t, tab, i == ui.active, true, true));
+            }
+        }
+        box_el
+    } else {
+        let count = g.tabs.len();
+        let tip = tr_with("group.closed_help", &[("name", &g.name), ("n", &count)]);
+        col()
+            .key(key)
+            .role("button")
+            .label(tip.clone())
+            .help(tip)
+            .size(44.0, 40.0)
+            .radius(11.0)
+            .center()
+            .gap(1.0)
+            .border(0.5, t.sep)
+            .hover(t.hover)
+            .press(t.press)
+            .no_window_drag()
+            .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                let _ = ui.open_group(&persona, &gname, tx);
+            })
+            .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+            .child(glyph(&icons::GROUP, 15.0, t.text2))
+            .child(text(format!("{count}")).font(font(10.0, 600.0)).color(t.text2))
+    }
+}
+
+fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool, indented: bool) -> El {
     let id = tab.id;
     let title = tab_title(tab);
     let a11y_label = if ui.several_personas() {
@@ -4111,7 +5114,8 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
     };
     let gap = if rail { 4.0 } else { 1.0 };
     let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && !g.horizontal);
-    let mut r = sb_row(t, &format!("vtab{id}"), rail)
+    let key = format!("vtab{id}");
+    let mut r = sb_row(t, &key, rail)
         .role("tab")
         .label(a11y_label.clone())
         .checked(active)
@@ -4121,6 +5125,9 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
         .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, false, gap, d, tx))
         .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
         .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
+    if indented {
+        r = if rail { r.size(40.0, 36.0).radius(9.0) } else { r.pl(24.0) };
+    }
     if rail {
         r = r.help(a11y_label);
     }
@@ -4137,7 +5144,7 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
             .fill(if active { t.accent.alpha(0.28) } else { t.tab_active })
             .shadow(2.0, 8.0, t.shadow.alpha(0.18));
     }
-    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if rail { 20.0 } else { 16.0 });
+    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, if rail { if indented { 18.0 } else { 20.0 } } else { 16.0 });
     if tab.loading() {
         fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
     }
@@ -4575,6 +5582,22 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.layout = "side".into();
         ui.prefs.sidebar = true;
     }),
+    // Open and closed tab groups in the side, rail and top layouts.
+    ("groups-side", |ui| {
+        demo_groups(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+    }),
+    ("groups-rail", |ui| {
+        demo_groups(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
+    }),
+    ("groups-top", |ui| {
+        demo_groups(ui);
+        ui.prefs.layout = "top".into();
+        ui.prefs.sidebar = false;
+    }),
     // Save-password banner under the toolbar in the tab's persona color (new login & update).
     ("save-banner", |ui| {
         demo_personas(ui);
@@ -4637,7 +5660,7 @@ pub fn demo_personas(ui: &mut Ui) {
 /// Two personas, Personal and Work, with pins and open tabs in each.
 pub fn demo_pins(ui: &mut Ui) {
     let personal = ui.prefs.first_persona().id.clone();
-    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None, save_to: String::new(), never_save: Vec::new() };
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), ..Persona::personal() };
     ui.prefs.personas.push(work.clone());
     let pin = |id: u64, persona: &str, url: &str, title: &str| Tab {
         id,
@@ -4669,6 +5692,55 @@ pub fn demo_pins(ui: &mut Ui) {
     ];
     ui.active = 7;
     ui.next_id = 9;
+}
+
+/// Open and closed tab groups across Work and Personal (for the `groups-*` scenes).
+pub fn demo_groups(ui: &mut Ui) {
+    let personal = ui.prefs.first_persona().id.clone();
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), ..Persona::personal() };
+    ui.prefs.personas.push(work.clone());
+    let saved = |url: &str, title: &str| groups::SavedTab { url: url.into(), home_url: String::new(), title: title.into(), icon: String::new(), group: None };
+    ui.groups = vec![
+        groups::TabGroup {
+            persona: personal.clone(),
+            name: "Trip planning".into(),
+            open: false,
+            collapsed: false,
+            tabs: vec![
+                saved("https://www.google.com/travel/flights", "Flights to Lisbon"),
+                saved("https://www.booking.com/hotel/pt/rossio.html", "Hotel Rossio"),
+                saved("https://en.wikipedia.org/wiki/Lisbon", "Lisbon – Wikipedia"),
+            ],
+        },
+        groups::TabGroup {
+            persona: work.id.clone(),
+            name: "Q4 planning".into(),
+            open: true,
+            collapsed: false,
+            tabs: Vec::new(),
+        },
+        groups::TabGroup {
+            persona: work.id.clone(),
+            name: "Hiring".into(),
+            open: false,
+            collapsed: false,
+            tabs: vec![
+                saved("https://jobs.acme.test/rust", "Senior Rust Engineer"),
+                saved("https://docs.acme.test/rubric", "Interview Rubric"),
+                saved("https://ats.acme.test/pipeline", "Candidate Pipeline"),
+                saved("https://docs.acme.test/offers", "Offer Checklist"),
+            ],
+        },
+    ];
+    ui.tabs = vec![
+        Tab { id: 1, persona: personal, url: "https://news.ycombinator.com/".into(), title: "Hacker News".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 2, persona: work.id.clone(), group: Some("Q4 planning".into()), url: "https://docs.google.com/spreadsheets/d/q4".into(), title: "Budget – Sheets".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 3, persona: work.id.clone(), group: Some("Q4 planning".into()), url: "https://www.notion.so/q4-roadmap".into(), title: "Roadmap – Notion".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 4, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() },
+    ];
+    ui.active = 1;
+    ui.next_id = 5;
+    ui.sync_tabs();
 }
 
 fn demo_log(ui: &mut Ui) {
@@ -6123,5 +7195,179 @@ mod tests {
         assert!(r.state.shared.pending_fill.lock().unwrap().is_none(), "pending fill cleared");
         assert!(r.find("cross-fill").is_none(), "buttons dismissed");
         assert_eq!(r.state.log.last().map(|e| e.text.as_str()), Some("Didn't fill you@gmail.com."));
+    }
+
+    fn run_msg(r: &mut rune::Runtime<Ui>, f: impl FnOnce(&mut Ui, &mut Tx) -> String) -> String {
+        let mut out = String::new();
+        r.update(|ui, tx| out = f(ui, tx));
+        out
+    }
+
+    #[test]
+    fn closed_group_survives_relaunch_and_reopens_in_its_persona() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        demo_personas(&mut ui);
+        let personal = ui.prefs.first_persona().id.clone();
+        let work = ui.prefs.personas[1].id.clone();
+        let mut r = rt(ui);
+
+        // Group Personal's first two tabs as "Trip planning", then close the group (kept with 2 tabs).
+        let msg = run_msg(&mut r, |ui, tx| ui.group_tabs("Trip planning", Some(&[0, 1]), tx));
+        assert_eq!(msg, "grouped 2 tabs as \"Trip planning\"");
+        let msg = run_msg(&mut r, |ui, tx| ui.close_group_by_name("the trip planning", tx));
+        assert_eq!(msg, "closed group \"Trip planning\" (saved 2 tabs)");
+        assert_eq!(r.state.tabs.len(), 3, "the 2 grouped tabs closed, leaving 1 Personal + 2 Work tabs");
+        assert_eq!(r.state.groups.len(), 1);
+        assert!(!r.state.groups[0].open && r.state.groups[0].tabs.len() == 2);
+
+        // Save tabs.json and simulate a fresh relaunch through session::TabsState + startup_plan.
+        let path = crate::config::dir().join("test-relaunch-groups.json");
+        let _ = std::fs::remove_file(&path);
+        r.state.session_snapshot().save_to(&path).unwrap();
+
+        let loaded = session::TabsState::load_from(&path, std::path::Path::new("")).expect("tabs.json loaded");
+        let mut next = Ui::headless();
+        next.allow_headless_tabs = true;
+        next.prefs.personas = r.state.prefs.personas.clone();
+        next.tabs.clear();
+        next.restore_groups_from(&loaded);
+        let persona_ids: Vec<String> = next.prefs.personas.iter().map(|p| p.id.clone()).collect();
+        let (plan, active) = session::startup_plan(vec![], vec![], true, false, &persona_ids, &personal, Some(loaded));
+        next.restore_tabs(plan, active);
+        assert_eq!(next.groups.len(), 1);
+        assert!(!next.groups[0].open && next.groups[0].persona == personal);
+
+        // Reopen the closed group while on a Work tab: its tabs reopen in Personal without closing loose tabs.
+        let mut r2 = rt(next);
+        let work_idx = r2.state.tabs.iter().position(|t| t.persona == work).unwrap();
+        r2.state.select(work_idx);
+        let msg = run_msg(&mut r2, |ui, tx| ui.open_group_by_name("my trip planning", tx));
+        assert_eq!(msg, "opened group \"Trip planning\" (2 tabs) in Personal");
+        assert_eq!(r2.state.tabs.len(), 5, "loose tabs stay open when a group reopens");
+        assert_eq!(r2.state.active_persona(), personal, "reopened tabs belong to Personal");
+        assert_eq!(r2.state.tabs[r2.state.active].group.as_deref(), Some("Trip planning"));
+        assert!(r2.state.groups[0].open);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn group_name_resolution_prefers_active_persona_then_persona_then_other_persona_group() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        demo_groups(&mut ui);
+        let personal = ui.prefs.first_persona().id.clone();
+        let work = ui.prefs.personas[1].id.clone();
+        // Add a group named "Work" inside Personal so we can test Tier 1 vs Tier 2 collision.
+        ui.groups.push(groups::TabGroup {
+            persona: personal.clone(),
+            name: "Work".into(),
+            open: false,
+            collapsed: false,
+            tabs: vec![groups::SavedTab { url: "https://personal-work.test/".into(), title: "Side Project".into(), ..Default::default() }],
+        });
+        let mut r = rt(ui);
+
+        // Active tab is in Work: "Personal" matches persona Personal (Tier 2).
+        assert_eq!(r.state.active_persona(), work);
+        let msg = run_msg(&mut r, |ui, tx| ui.open_group_by_name("Personal", tx));
+        assert_eq!(msg, "opened persona \"Personal\"");
+        assert_eq!(r.state.active_persona(), personal);
+
+        // Now active persona is Personal: "Work" matches Personal's group "Work" (Tier 1 beats persona Work).
+        let msg = run_msg(&mut r, |ui, tx| ui.open_group_by_name("Work", tx));
+        assert_eq!(msg, "opened group \"Work\" (1 tab) in Personal");
+        assert_eq!(r.state.active_persona(), personal);
+
+        // Still in Personal: "Hiring" matches Work's closed group (Tier 3) and opens it in Work.
+        let msg = run_msg(&mut r, |ui, tx| ui.open_group_by_name("Hiring", tx));
+        assert_eq!(msg, "opened group \"Hiring\" (4 tabs) in Work");
+        assert_eq!(r.state.active_persona(), work);
+    }
+
+    #[test]
+    fn tab_groups_never_cross_personas_and_delete_is_explicit() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        demo_personas(&mut ui);
+        *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+        let work = ui.prefs.personas[1].id.clone();
+        let mut r = rt(ui);
+
+        // Trying to group a Personal tab (0) and a Work tab (3) together is rejected.
+        let err = run_msg(&mut r, |ui, tx| ui.group_tabs("Mixed", Some(&[0, 3]), tx));
+        assert!(err.starts_with("error: a tab group belongs to one persona"), "{err}");
+        assert!(r.state.groups.is_empty());
+
+        // Grouping within Work succeeds; closing the last live tab keeps the group closed rather than
+        // deleting it silently, and deleting the group explicitly removes it.
+        let ok = run_msg(&mut r, |ui, tx| ui.group_tabs("Sprint", Some(&[3]), tx));
+        assert!(ok.ends_with("in group \"Sprint\""), "{ok}");
+        let sprint_tab = r.state.tabs.iter().position(|t| t.group.as_deref() == Some("Sprint")).unwrap();
+        r.update(|ui, _| ui.close(sprint_tab));
+        assert_eq!(r.state.groups.len(), 1, "closing the last tab keeps the group as closed");
+        assert!(!r.state.groups[0].open && r.state.groups[0].tabs.len() == 1);
+        let _ = run_msg(&mut r, |ui, tx| ui.open_group_by_name("Sprint", tx));
+        assert!(r.state.groups[0].open);
+        r.update(|ui, _| ui.delete_group(&work, "Sprint"));
+        assert!(r.state.groups.is_empty());
+        assert!(r.state.tabs.iter().all(|t| t.group.is_none()), "deleting an open group keeps its tabs open as loose tabs");
+
+        // Deleting a persona also removes its closed groups.
+        let work_tab = r.state.tabs.iter().position(|t| t.persona == work).unwrap();
+        let _ = run_msg(&mut r, |ui, tx| ui.group_tabs("Sprint", Some(&[work_tab]), tx));
+        let _ = run_msg(&mut r, |ui, tx| ui.close_group_by_name("Sprint", tx));
+        assert_eq!(r.state.groups.len(), 1);
+        r.update(|ui, tx| ui.delete_persona(&work, tx));
+        assert!(r.state.groups.is_empty(), "a deleted persona's groups go with it");
+    }
+
+    #[test]
+    fn group_scenes_render_in_side_rail_and_top_layouts_and_support_click_interactions() {
+        crate::i18n::apply("en");
+
+        // Side layout: open group header, indented tabs (shifted right vs loose tab), closed group row.
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        demo_groups(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
+        let mut r = rt(ui);
+        assert!(r.find("sgroup-1").is_some(), "open Q4 planning group row");
+        assert!(r.find("sgroup-2").is_some(), "closed Hiring group row");
+        assert!(r.find("vtab2").is_some() && r.find("vtab3").is_some(), "expanded group shows its tabs");
+
+        // Clicking open group header collapses its tabs; clicking again expands them.
+        r.click("sgroup-1");
+        r.frame(0.1);
+        assert!(r.find("vtab2").is_none(), "collapsed open group hides its tabs");
+        r.click("sgroup-1");
+        r.frame(0.1);
+        assert!(r.find("vtab2").is_some(), "clicking again expands it");
+
+        // Clicking closed Hiring group row reopens its 4 tabs.
+        r.click("sgroup-2");
+        r.frame(0.1);
+        assert!(r.state.groups[2].open, "clicking closed group reopens it");
+        assert_eq!(r.state.tabs.len(), 8);
+
+        // Rail layout: open group container and closed group tile.
+        let mut ui = Ui::headless();
+        demo_groups(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), false);
+        let r = rt(ui);
+        assert!(r.find("rgroup-1").is_some() && r.find("rgroup-2").is_some() && r.find("vtab2").is_some());
+
+        // Top layout: open group capsule expanded into tabs + closed group capsule.
+        let mut ui = Ui::headless();
+        demo_groups(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("top".into(), false);
+        let mut r = rt(ui);
+        assert!(r.find("tgroup-1").is_some() && r.find("tgroup-2").is_some() && r.find("tab2").is_some());
+        r.click("tghead-1");
+        r.frame(0.1);
+        assert!(r.find("tab2").is_none(), "top capsule collapses its tabs");
     }
 }

@@ -373,6 +373,8 @@ pub mod icons {
     line_icon!(HEART, r#"<path d="M12 19.5s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7a4.2 4.2 0 0 1 7.5 2.5c0 5.4-7.5 10-7.5 10z"/>"#);
     line_icon!(COMPOSE, r#"<path d="M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.6 14.3 9 15l.7-3.6z"/>"#);
     line_icon!(EXPAND, r#"<path d="M9 6l6 6-6 6"/>"#);
+    line_icon!(CHEVRON_DOWN, r#"<path d="M6 9l6 6 6-6"/>"#);
+    line_icon!(GROUP, r#"<rect x="4" y="8" width="16" height="11.5" rx="2.5"/><path d="M7.5 4.8h9"/>"#);
     line_icon!(CHEVRONS, r#"<path d="M8.5 9.5 12 6l3.5 3.5M8.5 14.5 12 18l3.5-3.5"/>"#);
     line_icon!(APPEARANCE, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>"#);
     line_icon!(BOOK, r#"<path d="M12 6.5c-2.2-1.6-4.9-2-7.5-1.5v13c2.6-.5 5.3-.1 7.5 1.5 2.2-1.6 4.9-2 7.5-1.5V5c-2.6-.5-5.3-.1-7.5 1.5zM12 6.5v13"/>"#);

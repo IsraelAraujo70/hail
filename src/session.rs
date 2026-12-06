@@ -28,9 +28,12 @@ pub struct SavedTab {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub icon: String,
+    /// Name of the tab group this open tab belongs to, if any (pins never belong to a group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
-/// One persona's pinned tabs and open tabs, in display order.
+/// One persona's pinned tabs, open tabs, and tab groups, in display order.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct PersonaTabs {
@@ -38,6 +41,8 @@ pub struct PersonaTabs {
     pub pins: Vec<SavedTab>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<SavedTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::groups::Group>,
 }
 
 /// Which tab was active when `tabs.json` was written.
@@ -63,6 +68,7 @@ pub struct TabsState {
 pub struct RestoredTab {
     pub persona: String,
     pub pinned: bool,
+    pub group: Option<String>,
     pub url: String,
     pub home_url: String,
     pub title: String,
@@ -73,6 +79,7 @@ pub struct RestoredTab {
 pub struct TabEntry<'a> {
     pub persona: &'a str,
     pub pinned: bool,
+    pub group: Option<&'a str>,
     pub url: &'a str,
     pub home_url: &'a str,
     pub title: &'a str,
@@ -135,12 +142,13 @@ fn clean_pin(url: &str, home_url: &str, title: &str, icon: &str) -> Option<Saved
         (None, None) => return None,
     };
     let home_url = if home == url { String::new() } else { home };
-    Some(SavedTab { url, home_url, title: title.trim().to_owned(), icon: clean_icon(icon) })
+    Some(SavedTab { url, home_url, title: title.trim().to_owned(), icon: clean_icon(icon), group: None })
 }
 
-fn clean_open_tab(url: &str, title: &str, icon: &str) -> Option<SavedTab> {
+pub(crate) fn clean_open_tab(url: &str, title: &str, icon: &str, group: Option<&str>) -> Option<SavedTab> {
     let url = restorable_url(url)?;
-    Some(SavedTab { url, home_url: String::new(), title: title.trim().to_owned(), icon: clean_icon(icon) })
+    let group = group.map(|g| g.trim().to_owned()).filter(|g| !g.is_empty());
+    Some(SavedTab { url, home_url: String::new(), title: title.trim().to_owned(), icon: clean_icon(icon), group })
 }
 
 impl TabsState {
@@ -152,9 +160,9 @@ impl TabsState {
         crate::config::dir().join("session.json")
     }
 
-    /// True if there are neither pins nor open tabs in any persona.
+    /// True if there are no pins, open tabs, or saved groups in any persona.
     pub fn is_empty(&self) -> bool {
-        self.personas.values().all(|p| p.pins.is_empty() && p.tabs.is_empty())
+        self.personas.values().all(|p| p.pins.is_empty() && p.tabs.is_empty() && p.groups.is_empty())
     }
 
     /// Builds a clean [`TabsState`] from live tabs and the active index.
@@ -181,7 +189,7 @@ impl TabsState {
                     }
                 }
             } else if include_open_tabs {
-                if let Some(saved) = clean_open_tab(entry.url, entry.title, entry.icon) {
+                if let Some(saved) = clean_open_tab(entry.url, entry.title, entry.icon, entry.group) {
                     let bucket = personas.entry(persona_id.to_owned()).or_default();
                     let idx = bucket.tabs.len();
                     bucket.tabs.push(saved);
@@ -191,8 +199,61 @@ impl TabsState {
                 }
             }
         }
-        personas.retain(|_, p| !p.pins.is_empty() || !p.tabs.is_empty());
+        personas.retain(|_, p| !p.pins.is_empty() || !p.tabs.is_empty() || !p.groups.is_empty());
         Self { personas, active: active_tab }
+    }
+
+    /// Attaches open and closed tab groups per persona to this [`TabsState`], snapshotting live
+    /// member tabs of open groups so they survive even when `include_open_tabs` is false.
+    pub fn attach_groups(
+        &mut self,
+        personas: &[crate::persona::Persona],
+        live: &[TabEntry<'_>],
+        groups: &[crate::groups::TabGroup],
+        include_open_tabs: bool,
+    ) {
+        for p in personas {
+            let mut pgroups = Vec::new();
+            for g in groups.iter().filter(|g| g.persona == p.id) {
+                let mut persisted = g.to_persisted();
+                if persisted.open {
+                    let group_live: Vec<SavedTab> = live
+                        .iter()
+                        .filter(|e| !e.pinned && e.persona == p.id && e.group.is_some_and(|n| crate::groups::same_name(n, &g.name)))
+                        .filter_map(|e| clean_open_tab(e.url, e.title, e.icon, None))
+                        .collect();
+                    if !group_live.is_empty() {
+                        persisted.tabs = group_live;
+                    }
+                    if !include_open_tabs {
+                        persisted.open = false;
+                        persisted.collapsed = false;
+                    }
+                }
+                if !persisted.tabs.is_empty() {
+                    pgroups.push(persisted);
+                }
+            }
+            if !pgroups.is_empty() {
+                self.personas.entry(p.id.clone()).or_default().groups = pgroups;
+            }
+        }
+        self.personas.retain(|_, p| !p.pins.is_empty() || !p.tabs.is_empty() || !p.groups.is_empty());
+    }
+
+    /// Reconstructs all valid tab groups for the configured personas (deduplicated per persona).
+    pub fn restored_groups(&self, personas: &[crate::persona::Persona]) -> Vec<crate::groups::TabGroup> {
+        let mut out: Vec<crate::groups::TabGroup> = Vec::new();
+        for p in personas {
+            let Some(pt) = self.personas.get(&p.id) else { continue };
+            for g in &pt.groups {
+                let Some(group) = crate::groups::TabGroup::from_persisted(p.id.clone(), g.clone()) else { continue };
+                if !out.iter().any(|e| e.persona == p.id && crate::groups::same_name(&e.name, &group.name)) {
+                    out.push(group);
+                }
+            }
+        }
+        out
     }
 
     /// Sanitizes a parsed [`TabsState`] (hand-edited JSON, unsafe schemes, excess pins).
@@ -219,11 +280,17 @@ impl TabsState {
             }
             let mut mapped_tab_active = None;
             for (i, tab) in pt.tabs.into_iter().enumerate() {
-                if let Some(saved) = clean_open_tab(&tab.url, &tab.title, &tab.icon) {
+                if let Some(saved) = clean_open_tab(&tab.url, &tab.title, &tab.icon, tab.group.as_deref()) {
                     if active.as_ref().is_some_and(|a| a.persona == id && !a.pinned && a.index == i) {
                         mapped_tab_active = Some(clean.tabs.len());
                     }
                     clean.tabs.push(saved);
+                }
+            }
+            for g in pt.groups {
+                let Some(tg) = crate::groups::TabGroup::from_persisted(id.to_owned(), g) else { continue };
+                if !clean.groups.iter().any(|e| crate::groups::same_name(&e.name, &tg.name)) {
+                    clean.groups.push(tg.to_persisted());
                 }
             }
             if let Some(a) = &mut active {
@@ -241,7 +308,7 @@ impl TabsState {
                     }
                 }
             }
-            if !clean.pins.is_empty() || !clean.tabs.is_empty() {
+            if !clean.pins.is_empty() || !clean.tabs.is_empty() || !clean.groups.is_empty() {
                 personas.insert(id.to_owned(), clean);
             }
         }
@@ -271,7 +338,7 @@ impl TabsState {
         let legacy: LegacySession = serde_json::from_str(&raw).ok()?;
         let entries = legacy.tabs.iter().enumerate().map(|(i, url)| {
             let persona = legacy.personas.get(i).map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(crate::persona::DEFAULT_ID);
-            TabEntry { persona, pinned: false, url, home_url: "", title: "", icon: "" }
+            TabEntry { persona, pinned: false, group: None, url, home_url: "", title: "", icon: "" }
         });
         let state = Self::from_entries(entries, legacy.active, true);
         (!state.is_empty()).then_some(state)
@@ -345,6 +412,7 @@ pub fn startup_plan(
     let make_extra = |url: String| RestoredTab {
         persona: default_persona.to_owned(),
         pinned: false,
+        group: None,
         url,
         home_url: String::new(),
         title: String::new(),
@@ -397,6 +465,7 @@ pub fn startup_plan(
                 plan.push(RestoredTab {
                     persona: persona_id.clone(),
                     pinned: true,
+                    group: None,
                     url: pin.url.clone(),
                     home_url: home,
                     title: pin.title.clone(),
@@ -411,6 +480,7 @@ pub fn startup_plan(
                     plan.push(RestoredTab {
                         persona: persona_id.clone(),
                         pinned: false,
+                        group: tab.group.clone(),
                         url: tab.url.clone(),
                         home_url: String::new(),
                         title: tab.title.clone(),
@@ -480,13 +550,13 @@ mod tests {
     #[test]
     fn from_entries_keeps_web_and_start_pages_drops_unsafe_schemes_and_protects_pins() {
         let entries = [
-            TabEntry { persona: "default", pinned: true, url: "https://mail.google.com/inbox", home_url: "https://mail.google.com/", title: "Gmail", icon: "https://mail.google.com/favicon.ico" },
-            TabEntry { persona: "default", pinned: true, url: START, home_url: START, title: "Start", icon: "" },
-            TabEntry { persona: "default", pinned: false, url: "https://github.com/", home_url: "", title: "GitHub", icon: "file:///etc/passwd" },
-            TabEntry { persona: "default", pinned: false, url: "vb://command/?q=open", home_url: "", title: "", icon: "" },
-            TabEntry { persona: "default", pinned: false, url: "about:blank", home_url: "", title: "", icon: "" },
-            TabEntry { persona: "default", pinned: false, url: "file:///etc/passwd", home_url: "", title: "", icon: "" },
-            TabEntry { persona: "default", pinned: false, url: "https://news.ycombinator.com/", home_url: "", title: "HN", icon: "https://news.ycombinator.com/favicon.ico" },
+            TabEntry { persona: "default", pinned: true, group: None, url: "https://mail.google.com/inbox", home_url: "https://mail.google.com/", title: "Gmail", icon: "https://mail.google.com/favicon.ico" },
+            TabEntry { persona: "default", pinned: true, group: None, url: START, home_url: START, title: "Start", icon: "" },
+            TabEntry { persona: "default", pinned: false, group: None, url: "https://github.com/", home_url: "", title: "GitHub", icon: "file:///etc/passwd" },
+            TabEntry { persona: "default", pinned: false, group: None, url: "vb://command/?q=open", home_url: "", title: "", icon: "" },
+            TabEntry { persona: "default", pinned: false, group: None, url: "about:blank", home_url: "", title: "", icon: "" },
+            TabEntry { persona: "default", pinned: false, group: None, url: "file:///etc/passwd", home_url: "", title: "", icon: "" },
+            TabEntry { persona: "default", pinned: false, group: None, url: "https://news.ycombinator.com/", home_url: "", title: "HN", icon: "https://news.ycombinator.com/favicon.ico" },
         ];
         let state = TabsState::from_entries(entries, 6, true);
         let p = &state.personas["default"];
@@ -508,10 +578,10 @@ mod tests {
 
         let state = TabsState::from_entries(
             [
-                TabEntry { persona: "default", pinned: true, url: "https://mail.google.com/", home_url: "https://mail.google.com/", title: "Gmail", icon: "https://mail.google.com/favicon.ico" },
-                TabEntry { persona: "default", pinned: false, url: "https://news.ycombinator.com/", home_url: "", title: "Hacker News", icon: "" },
-                TabEntry { persona: "work", pinned: true, url: "https://slack.com/app", home_url: "https://slack.com/", title: "Slack", icon: "https://slack.com/favicon.ico" },
-                TabEntry { persona: "work", pinned: false, url: "https://docs.google.com/", home_url: "", title: "Budget", icon: "" },
+                TabEntry { persona: "default", pinned: true, group: None, url: "https://mail.google.com/", home_url: "https://mail.google.com/", title: "Gmail", icon: "https://mail.google.com/favicon.ico" },
+                TabEntry { persona: "default", pinned: false, group: None, url: "https://news.ycombinator.com/", home_url: "", title: "Hacker News", icon: "" },
+                TabEntry { persona: "work", pinned: true, group: None, url: "https://slack.com/app", home_url: "https://slack.com/", title: "Slack", icon: "https://slack.com/favicon.ico" },
+                TabEntry { persona: "work", pinned: false, group: None, url: "https://docs.google.com/", home_url: "", title: "Budget", icon: "" },
             ],
             2,
             true,
@@ -545,10 +615,10 @@ mod tests {
     fn startup_plan_restores_personas_pins_respects_restore_setting_and_ephemeral_mode() {
         let saved = Some(TabsState::from_entries(
             [
-                TabEntry { persona: "default", pinned: true, url: "https://gmail.com/", home_url: "https://gmail.com/", title: "Gmail", icon: "" },
-                TabEntry { persona: "default", pinned: false, url: "https://hn.test/", home_url: "", title: "HN", icon: "" },
-                TabEntry { persona: "work", pinned: true, url: "https://slack.test/", home_url: "https://slack.test/", title: "Slack", icon: "" },
-                TabEntry { persona: "work", pinned: false, url: "https://jira.test/", home_url: "", title: "Jira", icon: "" },
+                TabEntry { persona: "default", pinned: true, group: None, url: "https://gmail.com/", home_url: "https://gmail.com/", title: "Gmail", icon: "" },
+                TabEntry { persona: "default", pinned: false, group: None, url: "https://hn.test/", home_url: "", title: "HN", icon: "" },
+                TabEntry { persona: "work", pinned: true, group: None, url: "https://slack.test/", home_url: "https://slack.test/", title: "Slack", icon: "" },
+                TabEntry { persona: "work", pinned: false, group: None, url: "https://jira.test/", home_url: "", title: "Jira", icon: "" },
             ],
             3,
             true,
@@ -596,7 +666,7 @@ mod tests {
     #[test]
     fn pins_are_capped_per_persona() {
         let urls: Vec<String> = (0..12).map(|i| format!("https://s{i}.test/")).collect();
-        let entries = urls.iter().map(|u| TabEntry { persona: "default", pinned: true, url: u, home_url: u, title: "", icon: "" });
+        let entries = urls.iter().map(|u| TabEntry { persona: "default", pinned: true, group: None, url: u, home_url: u, title: "", icon: "" });
         let state = TabsState::from_entries(entries, 0, true);
         assert_eq!(state.personas["default"].pins.len(), MAX_PINS_PER_PERSONA);
     }
@@ -605,8 +675,8 @@ mod tests {
     fn unknown_personas_in_tabs_json_fall_back_to_default_persona() {
         let saved = Some(TabsState::from_entries(
             [
-                TabEntry { persona: "gone", pinned: true, url: "https://mail.test/", home_url: "https://mail.test/", title: "Mail", icon: "" },
-                TabEntry { persona: "gone", pinned: false, url: "https://docs.test/", home_url: "", title: "Docs", icon: "" },
+                TabEntry { persona: "gone", pinned: true, group: None, url: "https://mail.test/", home_url: "https://mail.test/", title: "Mail", icon: "" },
+                TabEntry { persona: "gone", pinned: false, group: None, url: "https://docs.test/", home_url: "", title: "Docs", icon: "" },
             ],
             1,
             true,
