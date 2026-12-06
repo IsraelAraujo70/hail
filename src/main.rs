@@ -807,6 +807,7 @@ fn main() {
                 }
                 ui.mic_error = mic_error;
                 let saved = (!ui.simulating && ui.prefs.restore_tabs).then(session::Session::load).flatten();
+                let first_launch_empty = !config::Config::exists() && saved.is_none() && settings::is_empty_hail(&ui.prefs, &ui.shared.library);
                 // Restored tabs come first, in order: each reopens in the persona it was in.
                 let restored = saved.clone().filter(|s| !s.tabs.is_empty());
                 let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, ui.simulating, saved);
@@ -826,8 +827,9 @@ fn main() {
                 ui.set_mode();
                 ui.register_hotkey();
                 updater::confirm_current_start();
-                if providers::chat_provider(&ui.prefs).is_err() && !ui.simulating {
-                    ui.open_settings(Some(settings::Pane::Assistant), tx);
+                let chrome_profiles = if first_launch_empty && !ui.simulating { chrome::profiles().len() } else { 0 };
+                if let Some(pane) = startup_settings_pane(ui.simulating, first_launch_empty, chrome_profiles, providers::chat_provider(&ui.prefs).is_ok()) {
+                    ui.open_settings(Some(pane), tx);
                 }
             });
         }
@@ -848,6 +850,22 @@ fn main() {
         }
     })
     .run();
+}
+
+/// Which Settings pane to open on launch, if any: first launch of an empty Hail with several
+/// Chrome profiles opens on Import so each profile can land in its own persona; otherwise a
+/// missing chat provider opens on Assistant.
+fn startup_settings_pane(simulating: bool, first_launch_empty: bool, chrome_profile_count: usize, chat_ready: bool) -> Option<settings::Pane> {
+    if simulating {
+        return None;
+    }
+    if first_launch_empty && chrome_profile_count > 1 {
+        return Some(settings::Pane::Import);
+    }
+    if !chat_ready {
+        return Some(settings::Pane::Assistant);
+    }
+    None
 }
 
 /// Prepares the process environment and initializes GTK on Linux before any worker thread starts.
@@ -971,5 +989,15 @@ mod tests {
             assert!(!super::menu().is_empty());
         }
         crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn first_launch_with_empty_hail_and_several_chrome_profiles_opens_import() {
+        assert_eq!(super::startup_settings_pane(false, true, 2, false), Some(crate::settings::Pane::Import));
+        assert_eq!(super::startup_settings_pane(false, true, 2, true), Some(crate::settings::Pane::Import));
+        assert_eq!(super::startup_settings_pane(false, true, 1, false), Some(crate::settings::Pane::Assistant));
+        assert_eq!(super::startup_settings_pane(false, false, 2, false), Some(crate::settings::Pane::Assistant));
+        assert_eq!(super::startup_settings_pane(false, false, 2, true), None);
+        assert_eq!(super::startup_settings_pane(true, true, 2, false), None);
     }
 }

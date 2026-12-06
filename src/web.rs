@@ -20,10 +20,9 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 use crate::{Shared, agent};
 
-/// A tab's page and the persona it runs in.
+/// A tab's page.
 struct Page {
     id: u64,
-    persona: String,
     view: WebView,
 }
 
@@ -216,7 +215,7 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
-    WEB.with(|w| w.borrow_mut().views.push(Page { id, persona: persona.id.clone(), view }));
+    WEB.with(|w| w.borrow_mut().views.push(Page { id, view }));
     Ok(())
 }
 
@@ -501,14 +500,56 @@ pub fn page_has_focus() -> bool {
     false
 }
 
-/// Puts imported cookies into `persona`'s WebKit store (shared by that persona's tabs), through one
-/// of its open pages; returns how many it took. Cookies WebKit can't hold are skipped.
-pub fn set_cookies(cookies: &[cookie::Cookie<'static>], persona: &str) -> usize {
-    WEB.with(|w| {
-        let w = w.borrow();
-        let Some(page) = w.views.iter().find(|p| p.persona == persona) else { return 0 };
-        cookies.iter().filter(|c| webkit_can_store(c) && set_cookie(&page.view, c)).count()
+/// Puts imported cookies into `persona`'s WebKit store (shared by that persona's tabs). Opens a
+/// temporary hidden webview on that store so importing into a new persona (with no open tab yet)
+/// works too, and keeps `WEB` unborrowed while `set_cookie` pumps the run loop. Returns how many
+/// it took; cookies WebKit can't hold are skipped.
+pub fn set_cookies(cookies: &[cookie::Cookie<'static>], persona: &crate::persona::Persona) -> usize {
+    let valid: Vec<&cookie::Cookie<'static>> = cookies.iter().filter(|c| webkit_can_store(c)).collect();
+    if valid.is_empty() {
+        return 0;
+    }
+    let window = WEB.with(|w| w.borrow().window.clone());
+    let Some(window) = window else { return 0 };
+    write_cookies(&window, &valid, persona)
+}
+
+#[cfg(target_os = "macos")]
+fn write_cookies(window: &rune::WindowHandle, cookies: &[&cookie::Cookie<'static>], persona: &crate::persona::Persona) -> usize {
+    objc2::rc::autoreleasepool(|_| {
+        let mut builder = WebViewBuilder::new().with_url("about:blank").with_visible(false).with_bounds(bounds([0.0, 0.0, 1.0, 1.0]));
+        if let Some(store) = persona.store() {
+            use wry::WebViewBuilderExtDarwin;
+            builder = builder.with_data_store_identifier(store);
+        }
+        let Ok(Ok(view)) = window.with_raw_handle(|h| builder.build_as_child(&Raw(h))) else {
+            return 0;
+        };
+        cookies.iter().filter(|c| set_cookie(&view, c)).count()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn write_cookies(window: &rune::WindowHandle, cookies: &[&cookie::Cookie<'static>], persona: &crate::persona::Persona) -> usize {
+    let view = CONTEXTS.with(|ctxs| {
+        let mut ctxs = ctxs.borrow_mut();
+        let ctx = ctxs.entry(persona.id.clone()).or_insert_with(|| {
+            let dir = persona_data_dir(&persona.id);
+            let _ = std::fs::create_dir_all(&dir);
+            wry::WebContext::new(Some(dir))
+        });
+        let builder = WebViewBuilder::new_with_web_context(ctx).with_url("about:blank").with_visible(false).with_bounds(bounds([0.0, 0.0, 1.0, 1.0]));
+        window.with_raw_handle(|h| builder.build_as_child(&Raw(h)))
+    });
+    let Ok(Ok(view)) = view else {
+        return 0;
+    };
+    cookies.iter().filter(|c| set_cookie(&view, c)).count()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn write_cookies(_window: &rune::WindowHandle, _cookies: &[&cookie::Cookie<'static>], _persona: &crate::persona::Persona) -> usize {
+    0
 }
 
 /// When WebKit can't make an `NSHTTPCookie` of a cookie, wry panics instead of returning an error
@@ -521,7 +562,7 @@ fn set_cookie(view: &WebView, c: &cookie::Cookie<'static>) -> bool {
 /// The cookies WebKit refuses (macOS 15): nameless ones, a line break in the name or value, and a
 /// name and value over 4096 bytes together, Chrome's own limit. Chrome keeps the first two. Other
 /// control characters have no place in a cookie either (RFC 6265); a tab does.
-fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
+pub(crate) fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
     let clean = |s: &str| !s.chars().any(|ch| ch.is_control() && ch != '\t');
     !c.name().is_empty()
         && c.name().len() + c.value().len() <= 4096

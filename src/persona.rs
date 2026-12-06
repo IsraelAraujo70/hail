@@ -25,12 +25,16 @@ pub struct Persona {
     pub color: String,
     /// One of [`ICONS`].
     pub icon: String,
+    /// Chrome profile folder (`Default`, `Profile 1`, …) imported into this persona, so
+    /// re-importing the same profile updates this persona instead of making a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome_profile: Option<String>,
 }
 
 impl Persona {
     /// What an install from before personas becomes.
     pub fn personal() -> Persona {
-        Persona { id: DEFAULT_ID.into(), name: String::new(), color: "blue".into(), icon: "person".into() }
+        Persona { id: DEFAULT_ID.into(), name: String::new(), color: "blue".into(), icon: "person".into(), chrome_profile: None }
     }
 
     /// The name to show.
@@ -79,7 +83,7 @@ pub fn next(existing: &[Persona], name: String) -> Persona {
     let colors = crate::theme::ACCENTS.map(|(c, _)| c);
     let color = colors.iter().find(|c| !existing.iter().any(|p| p.color == **c)).unwrap_or(&colors[existing.len() % colors.len()]);
     let icon = ICONS[existing.len().min(ICONS.len() - 1).max(1)];
-    Persona { id: new_id(), name, color: (*color).into(), icon: icon.into() }
+    Persona { id: new_id(), name, color: (*color).into(), icon: icon.into(), chrome_profile: None }
 }
 
 /// A list a hand-edited or old config can't break: at least one persona, ids unique, colors and
@@ -123,7 +127,7 @@ mod tests {
         normalize(&mut list);
         assert_eq!(list, [Persona::personal()]);
 
-        let work = Persona { id: new_id(), name: "Work".into(), color: "chartreuse".into(), icon: "rocket".into() };
+        let work = Persona { id: new_id(), name: "Work".into(), color: "chartreuse".into(), icon: "rocket".into(), chrome_profile: None };
         let mut list = vec![Persona::personal(), work.clone(), work.clone(), Persona { id: "../evil".into(), ..work.clone() }];
         normalize(&mut list);
         assert_eq!(list.len(), 2, "duplicates and ids that aren't store identifiers go");
@@ -145,5 +149,17 @@ mod tests {
         let work = next(&list, "Work".into());
         assert_eq!((work.color.as_str(), work.icon.as_str()), ("purple", "briefcase"));
         assert!(work.store().is_some());
+    }
+
+    #[test]
+    fn chrome_profile_is_optional_and_survives_serialization() {
+        let old: Persona = serde_json::from_str(r#"{"id":"default","name":"","color":"blue","icon":"person"}"#).unwrap();
+        assert_eq!(old.chrome_profile, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("chrome_profile"));
+
+        let imported = Persona { chrome_profile: Some("Profile 1".into()), ..next(&[old], "Acme".into()) };
+        let json = serde_json::to_string(&imported).unwrap();
+        let back: Persona = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.chrome_profile.as_deref(), Some("Profile 1"));
     }
 }
