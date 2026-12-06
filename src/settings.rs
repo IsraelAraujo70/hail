@@ -1547,4 +1547,46 @@ mod tests {
         r.frame(0.4);
         assert!(r.state.shared.memory.lock().unwrap().sessions.is_empty() && r.state.log.is_empty());
     }
+
+    #[test]
+    fn switching_to_google_selects_its_default_models_and_key_field() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-prov");
+        r.frame(0.1);
+        r.resolve_popup(Some("google")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "google");
+        assert_eq!(r.state.prefs.model, "gemini-3.5-flash-lite");
+        assert!(r.find("a-cred-key").is_some(), "the Gemini API key input is shown");
+
+        r.state.settings.pane = Pane::Voice;
+        r.frame(0.3);
+        r.click("v-prov");
+        r.frame(0.4);
+        r.resolve_popup(Some("google")).unwrap();
+        r.frame(0.5);
+        assert_eq!(r.state.prefs.voice_provider, "google");
+        assert_eq!(r.state.prefs.voice_model, "gemini-4-live");
+    }
+
+    #[test]
+    fn switching_to_antigravity_uses_acp_and_local_speech_without_api_key() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-prov");
+        r.frame(0.1);
+        r.resolve_popup(Some("antigravity")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "antigravity");
+        assert_eq!(r.state.prefs.model, "gemini-4-hydrogen-low");
+        assert!(r.find("a-cred-key").is_none(), "Antigravity uses agy CLI login, not an API key");
+
+        r.state.settings.pane = Pane::Voice;
+        r.frame(0.3);
+        r.click("v-prov");
+        r.frame(0.4);
+        r.resolve_popup(Some("antigravity")).unwrap();
+        r.frame(0.5);
+        assert_eq!(r.state.prefs.voice_provider, "antigravity");
+        assert_eq!(r.state.prefs.voice_model, "handy-computer/parakeet-unified-en-0.6b-gguf");
+    }
 }

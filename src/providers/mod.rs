@@ -11,6 +11,9 @@
 //! `openrouter::OpenAiCompat::new(base, token, "Google")` with its own settings (project, location,
 //! credentials); its speech side implements `SpeechProvider` against Cloud Speech-to-Text.
 
+pub mod antigravity;
+pub mod google;
+pub mod local_speech;
 pub mod openrouter;
 
 use serde_json::Value;
@@ -69,7 +72,7 @@ pub struct Provider {
 
 pub const DEFAULT_PROVIDER: &str = openrouter::PROVIDER.id;
 
-pub static REGISTRY: &[Provider] = &[openrouter::PROVIDER];
+pub static REGISTRY: &[Provider] = &[openrouter::PROVIDER, google::PROVIDER, antigravity::PROVIDER];
 
 pub fn get(id: &str) -> Option<&'static Provider> {
     REGISTRY.iter().find(|p| p.id == id)

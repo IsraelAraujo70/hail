@@ -67,7 +67,7 @@ When a partial code matches several titles, it asks instead of guessing and leav
 - It never types passwords or card numbers itself. "Sign me in" and the key button in the address bar fill the password saved for that exact site, from the macOS Keychain, straight into the page. The app and the page both check the site's origin first. The model only learns that a password was filled.
 - Web pages can't send the assistant requests. Only the Start Page's own suggestion chips can.
 - Voice detection runs on the Mac and learns the room's noise, so only your speech is sent off to be transcribed.
-- Settings live in `~/Library/Application Support/voice-browser/config.json`, readable only by you, and saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` in the environment overrides the saved key.
+- Settings live in `~/Library/Application Support/voice-browser/config.json`, readable only by you, and saved passwords in one Keychain item (`dev.voicebrowser.app.logins`). `OPENROUTER_API_KEY` and `GEMINI_API_KEY` in the environment override the saved keys.
 
 ## The browser
 
@@ -91,7 +91,7 @@ mic ─► voice detection ─► speech to text ─► model picks actions ─�
 
 ## Providers
 
-The model that drives the browser (Settings → Assistant) and the speech-to-text engine (Settings → Voice) each come from a list of providers, chosen independently. Today the list is OpenRouter, the default for both. Provider keys sit in `config.json` under `providers.<id>`.
+The model that drives the browser (Settings → Assistant) and the speech-to-text engine (Settings → Voice) each come from a list of providers, chosen independently. Today the list is OpenRouter (the default for both), Google (Gemini Developer API: Gemini 3.5 Flash-Lite, Gemini 4 Hydrogen, Gemini 3.8 Flash and Gemini 4 Neon for chat; Gemini 4 Live, Gemini 3.5 Transcribe Live and Gemini 3.5 Transcribe for speech), and Antigravity (official `agy acp` CLI for chat, paired with local on-device `transcribe.cpp` + `@handy-computer/models` GGUF speech-to-text that downloads on demand and reuses T3 Code / Handy / Hugging Face caches). Provider keys sit in `config.json` under `providers.<id>`.
 
 To add a provider, write `src/providers/<name>.rs` with a `PROVIDER`: its id, name and the settings it needs, plus a chat side, a speech side or both. Each side has a default model, a model list and a constructor. The chat side implements `ChatProvider` (OpenAI chat-completions shape in and out; translate inside the file) and the speech side `SpeechProvider` (WAV in, text out). Then add it to `REGISTRY` in `src/providers/mod.rs`. The agent loop and the Settings panes need no changes. Providers with an OpenAI-compatible endpoint, such as Vertex AI, can reuse `OpenAiCompat` from `openrouter.rs`.
 
