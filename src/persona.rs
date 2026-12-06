@@ -32,12 +32,19 @@ pub struct Persona {
     /// Optional Bitwarden account and vault scope used as a password source for this persona.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitwarden: Option<crate::bitwarden::PersonaBitwarden>,
+    /// Default destination for newly saved logins (`vault::LoginSource::id`, e.g. `"keychain"` or
+    /// `"bitwarden"`). Empty means the Hail Keychain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub save_to: String,
+    /// Origins (`scheme://host[:port]`) where Hail never offers to save a password in this persona.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_save: Vec<String>,
 }
 
 impl Persona {
     /// What an install from before personas becomes.
     pub fn personal() -> Persona {
-        Persona { id: DEFAULT_ID.into(), name: String::new(), color: "blue".into(), icon: "person".into(), chrome_profile: None, bitwarden: None }
+        Persona { id: DEFAULT_ID.into(), name: String::new(), color: "blue".into(), icon: "person".into(), chrome_profile: None, bitwarden: None, save_to: String::new(), never_save: Vec::new() }
     }
 
     /// The name to show.
@@ -86,7 +93,7 @@ pub fn next(existing: &[Persona], name: String) -> Persona {
     let colors = crate::theme::ACCENTS.map(|(c, _)| c);
     let color = colors.iter().find(|c| !existing.iter().any(|p| p.color == **c)).unwrap_or(&colors[existing.len() % colors.len()]);
     let icon = ICONS[existing.len().min(ICONS.len() - 1).max(1)];
-    Persona { id: new_id(), name, color: (*color).into(), icon: icon.into(), chrome_profile: None, bitwarden: None }
+    Persona { id: new_id(), name, color: (*color).into(), icon: icon.into(), chrome_profile: None, bitwarden: None, save_to: String::new(), never_save: Vec::new() }
 }
 
 /// A list a hand-edited or old config can't break: at least one persona, ids unique, colors and
@@ -104,6 +111,8 @@ pub fn normalize(list: &mut Vec<Persona>) {
         if !ICONS.contains(&p.icon.as_str()) {
             p.icon = "person".into();
         }
+        let mut seen_never = std::collections::HashSet::new();
+        p.never_save.retain(|o| !o.is_empty() && seen_never.insert(o.clone()));
     }
 }
 
@@ -130,7 +139,7 @@ mod tests {
         normalize(&mut list);
         assert_eq!(list, [Persona::personal()]);
 
-        let work = Persona { id: new_id(), name: "Work".into(), color: "chartreuse".into(), icon: "rocket".into(), chrome_profile: None, bitwarden: None };
+        let work = Persona { id: new_id(), name: "Work".into(), color: "chartreuse".into(), icon: "rocket".into(), ..Persona::personal() };
         let mut list = vec![Persona::personal(), work.clone(), work.clone(), Persona { id: "../evil".into(), ..work.clone() }];
         normalize(&mut list);
         assert_eq!(list.len(), 2, "duplicates and ids that aren't store identifiers go");

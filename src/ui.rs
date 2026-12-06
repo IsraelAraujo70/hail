@@ -27,7 +27,7 @@ use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
 use crate::persona::Persona;
-use crate::{START, Shared, agent, fill, library, load, session, updater, vault, web};
+use crate::{START, Shared, agent, fill, library, load, save_login, session, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -127,6 +127,10 @@ pub struct Tab {
     pub zoom: f64,
     /// The camera and microphone the page holds right now.
     pub capture: Capture,
+    /// A login submitted on this tab, waiting to see if the page leaves the login form.
+    pub pending_login: Option<save_login::PendingLogin>,
+    /// A save-password banner offering to save or update a login in this tab's persona.
+    pub save_offer: Option<save_login::SaveOffer>,
 }
 
 /// An in-progress drag reordering a tab in the top strip or sidebar.
@@ -1227,6 +1231,7 @@ impl Ui {
         let id = self.active_id();
         web::with(id, |v| v.load_url(url));
         if let Some(t) = self.tabs.get_mut(self.active) {
+            t.pending_login = None;
             t.line.start(web::progress(id));
         }
     }
@@ -1236,14 +1241,23 @@ impl Ui {
     }
 
     pub fn back(&mut self) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.pending_login = None;
+        }
         self.script("history.back()");
     }
 
     pub fn forward(&mut self) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.pending_login = None;
+        }
         self.script("history.forward()");
     }
 
     pub fn reload(&mut self) {
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.pending_login = None;
+        }
         self.script("location.reload()");
     }
 
@@ -1310,6 +1324,16 @@ impl Ui {
         }
         tx.request_poll();
         t.url = url.clone();
+        if t.save_offer.as_ref().is_some_and(|o| o.left_site(&url)) {
+            t.save_offer = None;
+        }
+        if let Some(pending) = &mut t.pending_login {
+            if !finished {
+                pending.saw_load = true;
+            } else if !save_login::same_site(&pending.origin, &url) {
+                t.pending_login = None;
+            }
+        }
         if !finished {
             t.login = false;
         }
@@ -1333,7 +1357,7 @@ impl Ui {
         // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons are
         // skipped for a raster one (this draws PNG, ICO, JPEG, GIF, WebP and BMP).
         let js = agent::wrap(
-            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: loginForm().hasPassword}; })()",
+            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; const lf = loginForm(); return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: lf.hasPassword, pw_empty: lf.allEmpty, pw_invalid: lf.invalid}; })()",
         );
         let app = self.shared.app.get().cloned();
         web::with(id, move |v| {
@@ -1345,8 +1369,10 @@ impl Ui {
                 };
                 let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
                 let login = v["login"].as_bool().unwrap_or(false);
+                let pw_empty = v["pw_empty"].as_bool().unwrap_or(false);
+                let pw_invalid = v["pw_invalid"].as_bool().unwrap_or(false);
                 if let Some(app) = &app {
-                    app.update(move |ui, _| ui.page_info(id, icon, touch, login));
+                    app.update(move |ui, tx| ui.page_info(id, icon, touch, login, pw_empty, pw_invalid, tx));
                 }
             })
         });
@@ -1367,12 +1393,37 @@ impl Ui {
         }
     }
 
-    fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool) {
+    fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool, pw_empty: bool, pw_invalid: bool, tx: &mut Tx) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
         self.shared.library.lock().unwrap().get(&t.persona).set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
         let first_icon = t.icon.is_empty() && !icon.is_empty();
         t.icon = icon.clone();
         t.login = login;
+        let now = tx.clock();
+        // A password-change form commonly reloads the same settings page with empty password inputs
+        // after succeeding (e.g. GitHub security settings), whereas a failed sign-in keeps a login form.
+        let change_cleared = login && pw_empty && !pw_invalid && t.pending_login.as_ref().is_some_and(|p| p.is_password_change && p.saw_load);
+        if !login || change_cleared {
+            if let Some(pending) = t.pending_login.take() {
+                let url = t.url.clone();
+                if now - pending.submitted_at <= save_login::PENDING_TTL_SECS && save_login::same_site(&pending.origin, &url) {
+                    self.evaluate_save_offer(id, pending, url);
+                }
+            }
+        } else {
+            // The page loaded or re-rendered a login form: a pending sign-in failed, so offer nothing.
+            if t.pending_login.as_ref().is_some_and(|p| p.saw_load) {
+                t.pending_login = None;
+            }
+            // If a banner just appeared before JS finished re-rendering a failed login form, dismiss it.
+            if let Some(offer) = &t.save_offer
+                && !offer.from_password_change
+                && offer.expires_at.is_some_and(|u| now - (u - save_login::BANNER_TTL_SECS) < 3.0)
+                && save_login::same_site(&offer.origin, &t.url)
+            {
+                t.save_offer = None;
+            }
+        }
         self.want_icon(&icon);
         if first_icon {
             self.save_session();
@@ -2373,6 +2424,259 @@ impl Ui {
         }
     }
 
+    // ── Saving logins ─────────────────────────────────────
+
+    /// A login, sign-up or password-change form was submitted in tab `id` (from `login_capture.js`
+    /// via wry IPC). Waits for the page to leave the login form before offering to save.
+    pub fn login_submitted(&mut self, id: u64, origin: String, username: String, password: String, is_password_change: bool, tx: &mut Tx) {
+        let Some(persona) = self.tabs.iter().find(|t| t.id == id).map(|t| self.persona(&t.persona).id.clone()) else { return };
+        let now = tx.clock();
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.pending_login = Some(save_login::PendingLogin::new(origin, username, password, persona, is_password_change, now));
+        }
+        tx.wake_at(now + save_login::SPA_POLL_STEP_SECS);
+    }
+
+    /// The user clicked an ordinary navigation link while a password field was still visible,
+    /// abandoning any pending login submission on tab `id`.
+    pub fn login_abandoned(&mut self, id: u64) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            t.pending_login = None;
+        }
+    }
+
+    /// Lightweight check for SPA sign-ins (or password-change forms that reset to empty) without a
+    /// full page load.
+    fn query_login_form(&self, id: u64) {
+        let js = agent::wrap("loginForm()");
+        let app = self.shared.app.get().cloned();
+        web::with(id, move |v| {
+            v.evaluate_script_with_callback(&js, move |r| {
+                let v: Value = serde_json::from_str(&r).unwrap_or_default();
+                let v = match &v {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                    _ => v,
+                };
+                let has_pw = v["hasPassword"].as_bool().unwrap_or(true);
+                let all_empty = v["allEmpty"].as_bool().unwrap_or(false);
+                let invalid = v["invalid"].as_bool().unwrap_or(false);
+                if let Some(app) = &app {
+                    app.update(move |ui, tx| ui.spa_login_check(id, has_pw, all_empty, invalid, tx));
+                }
+            })
+        });
+    }
+
+    fn spa_login_check(&mut self, id: u64, has_password: bool, pw_empty: bool, pw_invalid: bool, tx: &mut Tx) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        t.login = has_password;
+        let now = tx.clock();
+        // For SPA password-change forms that clear inputs in place, wait at least 1.2 s after
+        // submit so a form that wipes fields optimistically before the server responds doesn't fire early.
+        let change_cleared = has_password
+            && pw_empty
+            && !pw_invalid
+            && t.pending_login.as_ref().is_some_and(|p| p.is_password_change && now - p.submitted_at >= 1.2);
+        if has_password && !change_cleared {
+            return;
+        }
+        if let Some(pending) = t.pending_login.take() {
+            let url = web::current_url(id).unwrap_or_else(|| t.url.clone());
+            if now - pending.submitted_at <= save_login::PENDING_TTL_SECS && save_login::same_site(&pending.origin, &url) {
+                self.evaluate_save_offer(id, pending, url);
+            }
+        }
+    }
+
+    /// Checks saved logins for the tab's persona off the UI thread, then shows the banner if the
+    /// login is new or its password changed.
+    fn evaluate_save_offer(&self, tab: u64, pending: save_login::PendingLogin, current_url: String) {
+        let persona = self.persona(&pending.persona).clone();
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let accounts = vault::find(&pending.origin);
+            let writable: Vec<&str> = vault::save_destinations(&persona.id).into_iter().map(|(id, _)| id).collect();
+            let decision = save_login::decide_offer(&pending.origin, &pending.username, pending.password(), &persona, &accounts, vault::reveal, &writable);
+            if let save_login::OfferDecision::Offer { update, username, default_store } = decision {
+                let shown_origin = vault::origin_of(&current_url).unwrap_or_else(|| pending.origin.clone());
+                shared.ui(move |ui, tx| ui.show_save_offer(tab, pending, username, shown_origin, default_store, update, tx));
+            }
+        });
+    }
+
+    fn show_save_offer(&mut self, tab: u64, pending: save_login::PendingLogin, username: String, shown_origin: String, store: String, update: bool, tx: &mut Tx) {
+        let current_persona = self.tabs.iter().find(|t| t.id == tab).map(|t| self.persona(&t.persona).id.clone());
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) else { return };
+        if current_persona.as_deref() != Some(pending.persona.as_str()) || (t.login && !pending.is_password_change) {
+            return;
+        }
+        let until = tx.clock() + save_login::BANNER_TTL_SECS;
+        let mut offer = save_login::SaveOffer::new(
+            pending.origin.clone(),
+            shown_origin,
+            username,
+            pending.password().to_owned(),
+            pending.persona,
+            store,
+            update,
+            Some(until),
+        );
+        offer.from_password_change = pending.is_password_change;
+        if offer.left_site(&t.url) {
+            return;
+        }
+        t.save_offer = Some(offer);
+        tx.wake_at(until);
+    }
+
+    /// Short, password-free summary of the active tab's visible save banner, for the assistant.
+    pub fn save_offer_summary(&self) -> Option<String> {
+        let offer = self.active_tab()?.save_offer.as_ref()?;
+        let persona = self.persona(&offer.persona).label();
+        let store = vault::source_name(&offer.store);
+        let site = save_login::display_host(&offer.origin);
+        let action = if offer.update { "update" } else { "save" };
+        if offer.username.is_empty() {
+            Some(format!("Save password banner is showing to {action} the password for {site} in {persona} ({store})."))
+        } else {
+            Some(format!("Save password banner is showing to {action} the password for {} on {site} in {persona} ({store}).", offer.username))
+        }
+    }
+
+    /// Selects a destination store on the active tab's save banner.
+    pub fn set_save_offer_store(&mut self, store: String) {
+        if let Some(offer) = self.tabs.get_mut(self.active).and_then(|t| t.save_offer.as_mut()) {
+            offer.store = store;
+        }
+    }
+
+    /// Dismisses the active tab's save banner ("Not Now") without saving or blacklisting.
+    pub fn dismiss_save_offer(&mut self) -> bool {
+        self.tabs.get_mut(self.active).and_then(|t| t.save_offer.take()).is_some()
+    }
+
+    /// Dismisses the active tab's save banner and adds its site to that persona's `never_save` list.
+    /// Returns `Some((site, persona_label))` if a banner was showing.
+    pub fn never_save_offer(&mut self, tx: &mut Tx) -> Option<(String, String)> {
+        let offer = self.tabs.get_mut(self.active)?.save_offer.take()?;
+        let origin = offer.origin.clone();
+        let pid = offer.persona.clone();
+        let site = save_login::display_host(&origin);
+        let persona_name = self.persona(&pid).label();
+        self.edit_personas(
+            move |list| {
+                if let Some(p) = list.iter_mut().find(|p| p.id == pid)
+                    && !p.never_save.iter().any(|o| o == &origin)
+                {
+                    p.never_save.push(origin.clone());
+                }
+            },
+            tx,
+        );
+        Some((site, persona_name))
+    }
+
+    /// Saves the login from the active tab's visible banner into that tab's persona and chosen
+    /// store (off the UI thread). Refuses if no banner is showing.
+    pub fn accept_save_offer(&mut self, reply: Option<Sender<Result<String, String>>>, _tx: &mut Tx) {
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            if let Some(r) = reply {
+                let _ = r.send(Err("no save-password banner is showing".into()));
+            }
+            return;
+        };
+        let Some(offer) = t.save_offer.as_mut() else {
+            if let Some(r) = reply {
+                let _ = r.send(Err("no save-password banner is showing".into()));
+            }
+            return;
+        };
+        if offer.saving {
+            if let Some(r) = reply {
+                let _ = r.send(Err("already saving this password".into()));
+            }
+            return;
+        }
+        offer.saving = true;
+        let tab_id = t.id;
+        let login = offer.to_login();
+        let origin = offer.origin.clone();
+        let username = offer.username.clone();
+        let persona_id = offer.persona.clone();
+        let store = offer.store.clone();
+        let persona_name = self.persona(&persona_id).label();
+        let shared = self.shared.clone();
+        let is_voice = reply.is_some();
+        std::thread::spawn(move || {
+            let result = vault::save_to(&store, &login, &persona_id);
+            match result {
+                Ok(outcome) => {
+                    let msg = save_login::confirmation_line(&outcome, &persona_name);
+                    crate::refresh_logins(&shared);
+                    let reply_msg = msg.clone();
+                    shared.ui(move |ui, tx| {
+                        if let Some(tab) = ui.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.save_offer.as_ref().is_some_and(|o| o.origin == origin && o.username == username && o.persona == persona_id && o.saving)
+                        {
+                            tab.save_offer = None;
+                        }
+                        if !is_voice {
+                            ui.set_status(msg.clone(), Kind::Done, tx);
+                            ui.add_log(Role::Done, msg, false);
+                        }
+                    });
+                    if let Some(r) = reply {
+                        let _ = r.send(Ok(reply_msg));
+                    }
+                }
+                Err(e) => {
+                    let err_for_ui = e.clone();
+                    shared.ui(move |ui, tx| {
+                        if let Some(offer) = ui.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| t.save_offer.as_mut())
+                            && offer.origin == origin
+                            && offer.username == username
+                            && offer.persona == persona_id
+                        {
+                            offer.saving = false;
+                        }
+                        if !is_voice {
+                            ui.set_status(err_for_ui, Kind::Error, tx);
+                        }
+                    });
+                    if let Some(r) = reply {
+                        let _ = r.send(Err(e));
+                    }
+                }
+            }
+        });
+    }
+
+    /// The banner's store & options menu: every writable source for the tab's persona (current
+    /// checked), plus "Never for this site".
+    fn save_store_menu(&mut self, tx: &mut Tx) {
+        let Some((persona_id, current)) = self.active_tab().and_then(|t| t.save_offer.as_ref()).map(|o| (o.persona.clone(), o.store.clone())) else {
+            return;
+        };
+        let mut menu = rune::PopupMenu::new();
+        let destinations = vault::save_destinations(&persona_id);
+        for (id, name) in &destinations {
+            menu = menu.item(rune::PopupItem::new(format!("store:{id}"), *name).checked(*id == current));
+        }
+        if !destinations.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.item(rune::PopupItem::new("never", tr("save.never_for_site")));
+        tx.popup_menu(menu, "save-store", |ui: &mut Ui, picked, tx| match picked {
+            Some("never") => {
+                ui.never_save_offer(tx);
+            }
+            Some(s) if let Some(id) = s.strip_prefix("store:") => {
+                ui.set_save_offer_store(id.to_owned());
+            }
+            _ => {}
+        });
+    }
+
     // ── Updates ───────────────────────────────────────────
 
     pub fn check_updates(&mut self, manual: bool) {
@@ -2643,6 +2947,37 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
     } else if ui.prefs.lock_timeout_mins > 0 && crate::bitwarden::manager().any_unlocked() {
         tx.wake_after(Duration::from_secs(15));
     }
+    let now = tx.clock();
+    let mut spa_checks: Vec<u64> = Vec::new();
+    for t in &mut ui.tabs {
+        if let Some(offer) = &t.save_offer
+            && !offer.saving
+            && let Some(until) = offer.expires_at
+        {
+            if now >= until {
+                t.save_offer = None;
+                changed = true;
+            } else {
+                tx.wake_at(until);
+            }
+        }
+        let tab_loading = t.loading();
+        if let Some(pending) = &mut t.pending_login {
+            let age = now - pending.submitted_at;
+            if age > save_login::PENDING_TTL_SECS || (!pending.saw_load && age > save_login::SPA_POLL_MAX_SECS) {
+                t.pending_login = None;
+            } else if !pending.saw_load && !tab_loading {
+                if now - pending.last_check >= save_login::SPA_POLL_STEP_SECS {
+                    pending.last_check = now;
+                    spa_checks.push(t.id);
+                }
+                tx.wake_at(pending.last_check + save_login::SPA_POLL_STEP_SECS);
+            }
+        }
+    }
+    for id in spa_checks {
+        ui.query_login_form(id);
+    }
     // The page can also take the keys itself (the assistant focusing a link); a Rune field that
     // still looked focused would then lose Space and Return to the page.
     if ui.addr_focus || ui.composer_focus {
@@ -2662,9 +2997,14 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
 
 /// Keys nothing else took: Escape stops the assistant while the HUD shows.
 pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
-    if ev.key == Key::Escape && ui.hud != Hud::Hidden {
-        ui.cancel();
-        return true;
+    if ev.key == Key::Escape {
+        if ui.hud != Hud::Hidden {
+            ui.cancel();
+            return true;
+        }
+        if ui.dismiss_save_offer() {
+            return true;
+        }
     }
     false
 }
@@ -2812,6 +3152,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     // The sidebar lists the tabs itself, so the strip only shows while it's closed.
     if !sidebar_open && (ui.visible_tab_indices().len() > 1 || ui.tabs.iter().any(|t| t.pinned)) {
         middle = middle.child(tab_strip(ui, &t));
+    }
+    if let Some(offer) = ui.active_tab().and_then(|tab| tab.save_offer.as_ref()) {
+        middle = middle.child(save_banner(ui, &t, offer, sidebar_open, panel));
     }
     let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
     middle = middle.child(if ui.framed() {
@@ -3189,6 +3532,107 @@ fn persona_chip(ui: &Ui, t: &Theme, tab: &Tab) -> El {
         .on_press_tx(|ui: &mut Ui, tx| persona_menu(ui, tx))
         .child(glyph(persona_icon(p), 13.0, ink))
         .child(text(name).font(font(12.5, 600.0)).color(ink).truncate())
+}
+
+/// A banner under the toolbar offering to save or update a login in the tab's persona, tinted in
+/// that persona's color. The persona is never a choice here; the store picker defaults to the
+/// persona's `save_to` setting and also holds "Never for this site".
+fn save_banner(ui: &Ui, t: &Theme, offer: &save_login::SaveOffer, sidebar_open: bool, panel: bool) -> El {
+    let p = ui.persona(&offer.persona);
+    let color = persona_color(p);
+    let persona_name = p.label();
+    let title = save_login::banner_title(offer, &persona_name);
+    let subtitle = save_login::banner_subtitle(offer);
+    let store_label = vault::source_name(&offer.store);
+    let save_label = if offer.update { tr("save.update") } else { tr("save.save") };
+    let left = if sidebar_open { 0.0 } else { GAP };
+    let right = if panel { 0.0 } else { GAP };
+
+    let badge = el()
+        .key("save-persona-badge")
+        .size(26.0, 26.0)
+        .radius(13.0)
+        .fill(color.alpha(if t.dark { 0.24 } else { 0.16 }))
+        .border(1.0, color.alpha(0.45))
+        .center()
+        .child(glyph(persona_icon(p), 14.0, color));
+
+    let store_btn = row()
+        .key("save-store")
+        .role("button")
+        .label(format!("{store_label} — {}", tr("save.store_help")))
+        .help(tr("save.store_help"))
+        .h(26.0)
+        .pl(10.0)
+        .pr(7.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .fill(t.button())
+        .border(0.5, t.glass_edge)
+        .shadow(0.5, 1.0, t.shadow.alpha(0.08))
+        .hover(t.hover)
+        .press(t.press)
+        .on_press_tx(|ui: &mut Ui, tx| ui.save_store_menu(tx))
+        .child(text(store_label).font(font(size::SMALL, 500.0)).color(t.text))
+        .child(glyph(&icons::CHEVRONS, 12.0, t.text2));
+
+    let not_now = el()
+        .key("save-dismiss")
+        .role("button")
+        .label(tr("save.not_now"))
+        .h(26.0)
+        .px(11.0)
+        .radius(6.0)
+        .center()
+        .fill(t.button())
+        .border(0.5, t.glass_edge)
+        .shadow(0.5, 1.0, t.shadow.alpha(0.08))
+        .hover(t.hover)
+        .press(t.press)
+        .on_press(|ui: &mut Ui| {
+            ui.dismiss_save_offer();
+        })
+        .child(text(tr("save.not_now")).font(font(size::SMALL, 500.0)).color(t.text));
+
+    let save_btn = el()
+        .key("save-confirm")
+        .role("button")
+        .label(save_label)
+        .h(26.0)
+        .px(13.0)
+        .radius(6.0)
+        .center()
+        .fill(t.accent)
+        .dim(if offer.saving { 0.55 } else { 1.0 })
+        .hover_brightness(1.08)
+        .on_press_tx(|ui: &mut Ui, tx| ui.accept_save_offer(None, tx))
+        .child(text(save_label).font(font(size::SMALL, 600.0)).color(t.on_accent));
+
+    let card = row()
+        .key("save-banner-card")
+        .w_full()
+        .min_h(44.0)
+        .pl(12.0)
+        .pr(10.0)
+        .py(7.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .fill(color.alpha(if t.dark { 0.16 } else { 0.11 }))
+        .border(1.0, color.alpha(if t.dark { 0.36 } else { 0.30 }))
+        .child(badge)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(title).font(font(size::BODY, 600.0)).color(t.text).truncate())
+                .child(text(subtitle).font(font(size::SMALL, 400.0)).color(t.text2).truncate()),
+        )
+        .child(row().key("save-actions").gap(7.0).center_y().child(store_btn).child(not_now).child(save_btn));
+
+    el().key("save-banner").w_full().pl(left).pr(right).pb(6.0).child(card)
 }
 
 /// The chip's menu: each persona to switch to (this one checked), "Reopen in …" for the active
@@ -4130,6 +4574,43 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.layout = "side".into();
         ui.prefs.sidebar = true;
     }),
+    // Save-password banner under the toolbar in the tab's persona color (new login & update).
+    ("save-banner", |ui| {
+        demo_personas(ui);
+        let work = ui.active_persona();
+        if let Some(t) = ui.tabs.get_mut(ui.active) {
+            t.url = "https://github.com/".into();
+            t.title = "GitHub".into();
+            t.save_offer = Some(save_login::SaveOffer::new(
+                "https://github.com".into(),
+                "https://github.com".into(),
+                "ana@acme.com".into(),
+                "demo-only".into(),
+                work,
+                vault::KEYCHAIN_ID.into(),
+                false,
+                None,
+            ));
+        }
+    }),
+    ("save-banner-update", |ui| {
+        demo_personas(ui);
+        let work = ui.active_persona();
+        if let Some(t) = ui.tabs.get_mut(ui.active) {
+            t.url = "https://github.com/".into();
+            t.title = "GitHub".into();
+            t.save_offer = Some(save_login::SaveOffer::new(
+                "https://github.com".into(),
+                "https://github.com".into(),
+                "ana@acme.com".into(),
+                "demo-only".into(),
+                work,
+                vault::KEYCHAIN_ID.into(),
+                true,
+                None,
+            ));
+        }
+    }),
 ];
 
 pub fn demo_tabs(ui: &mut Ui) {
@@ -4145,7 +4626,7 @@ pub fn demo_tabs(ui: &mut Ui) {
 /// Two personas, Personal and Work, with tabs in each and a Work tab in front.
 pub fn demo_personas(ui: &mut Ui) {
     demo_tabs(ui);
-    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), ..Persona::personal() };
     ui.prefs.personas.push(work.clone());
     ui.tabs.push(Tab { id: 4, persona: work.id.clone(), url: "https://mail.google.com/mail/u/0/".into(), title: "Inbox – Gmail".into(), zoom: 1.0, ..Tab::default() });
     ui.tabs.push(Tab { id: 5, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() });
@@ -5026,6 +5507,149 @@ mod tests {
         ui.set_secret_typing(true);
         ui.set_secret_typing(false);
         assert!(!ui.shared.listening.load(Ordering::Relaxed), "an already-muted mic stays muted");
+    }
+
+    #[test]
+    fn save_banner_belongs_to_the_tab_expires_after_30s_and_leaves_on_site_change() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.active_persona();
+        let tab_id = ui.active_id();
+        ui.tabs[ui.active].url = "https://github.com/".into();
+        ui.tabs[ui.active].save_offer = Some(save_login::SaveOffer::new(
+            "https://github.com".into(),
+            "https://github.com".into(),
+            "ana@acme.com".into(),
+            "secret".into(),
+            work.clone(),
+            vault::KEYCHAIN_ID.into(),
+            false,
+            Some(30.0),
+        ));
+        let mut r = rt(ui);
+        assert!(r.find("save-banner").is_some(), "banner renders on the Work tab");
+        assert!(r.find("save-store").is_some() && r.find("save-dismiss").is_some() && r.find("save-confirm").is_some());
+
+        // Switching to a Personal tab hides Work's banner (persona is bound to the tab).
+        r.update(|ui, _| ui.select(0));
+        r.frame(1.0);
+        assert!(r.find("save-banner").is_none(), "Personal tab never shows Work's banner");
+
+        // Switching back within 30s shows it again.
+        r.update(|ui, _| ui.select(3));
+        r.frame(2.0);
+        assert!(r.find("save-banner").is_some());
+
+        // Same-site navigation keeps the banner open.
+        r.update(|ui, tx| ui.page_load(tab_id, "https://github.com/settings".into(), true, tx));
+        r.frame(3.0);
+        assert!(r.find("save-banner").is_some(), "same site keeps the banner");
+
+        // Navigating away from the site dismisses it.
+        r.update(|ui, tx| ui.page_load(tab_id, "https://news.ycombinator.com/".into(), true, tx));
+        r.frame(4.0);
+        assert!(r.find("save-banner").is_none(), "leaving the site dismisses the banner");
+
+        // 30-second expiry dismisses the banner automatically in poll.
+        r.update(|ui, _| {
+            ui.tabs[ui.active].url = "https://github.com/".into();
+            ui.tabs[ui.active].save_offer = Some(save_login::SaveOffer::new(
+                "https://github.com".into(),
+                "https://github.com".into(),
+                "ana@acme.com".into(),
+                "secret".into(),
+                work.clone(),
+                vault::KEYCHAIN_ID.into(),
+                false,
+                Some(35.0),
+            ));
+        });
+        r.frame(10.0);
+        assert!(r.find("save-banner").is_some());
+        r.update(|ui, tx| {
+            poll(ui, 35.0, tx);
+        });
+        r.frame(36.0);
+        assert!(r.find("save-banner").is_none(), "banner leaves after 30 seconds");
+    }
+
+    #[test]
+    fn failed_sign_in_drops_pending_and_never_save_is_per_persona() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+        let tab_id = ui.active_id();
+        let work = ui.active_persona();
+        ui.tabs[ui.active].url = "https://github.com/login".into();
+        let mut r = rt(ui);
+
+        // Submit login, server reloads /login with password field still visible -> failed login.
+        r.update(|ui, tx| {
+            ui.login_submitted(tab_id, "https://github.com".into(), "ana@acme.com".into(), "wrong".into(), false, tx);
+            ui.page_load(tab_id, "https://github.com/login?error=1".into(), false, tx);
+            ui.page_load(tab_id, "https://github.com/login?error=1".into(), true, tx);
+            ui.page_info(tab_id, String::new(), String::new(), true, true, false, tx);
+        });
+        r.frame(0.5);
+        assert!(r.state.tabs[r.state.active].pending_login.is_none(), "failed sign-in clears pending");
+        assert!(r.state.tabs[r.state.active].save_offer.is_none(), "wrong password offers nothing");
+
+        // Password-change form reloading the same settings page with empty password inputs (and no
+        // error/alert) consumes pending_login and allows showing the banner even though t.login is true.
+        r.update(|ui, tx| {
+            ui.tabs[ui.active].url = "https://github.com/settings/security".into();
+            ui.login_submitted(tab_id, "https://github.com".into(), "ana@acme.com".into(), "brand-new".into(), true, tx);
+            ui.page_load(tab_id, "https://github.com/settings/security".into(), false, tx);
+            ui.page_load(tab_id, "https://github.com/settings/security".into(), true, tx);
+            // Reloaded empty WITH a visible error/alert (pw_invalid=true) drops pending and offers nothing.
+            ui.page_info(tab_id, String::new(), String::new(), true, true, true, tx);
+            assert!(ui.tabs[ui.active].pending_login.is_none());
+            assert!(ui.tabs[ui.active].save_offer.is_none());
+
+            // SPA password-change form cleared immediately (<1.2s) does not fire prematurely,
+            // and once settled (>=1.2s) consumes pending_login.
+            ui.login_submitted(tab_id, "https://github.com".into(), "ana@acme.com".into(), "brand-new".into(), true, tx);
+            ui.spa_login_check(tab_id, true, true, false, tx);
+            assert!(ui.tabs[ui.active].pending_login.is_some(), "SPA change waits before accepting cleared fields");
+            ui.tabs[ui.active].pending_login.as_mut().unwrap().submitted_at -= 2.0;
+            ui.spa_login_check(tab_id, true, true, false, tx);
+            assert!(ui.tabs[ui.active].pending_login.is_none(), "SPA change fires after settle delay");
+
+            // Successful reload with cleared, valid form accepts the password-change banner even while t.login is true.
+            let pending = save_login::PendingLogin::new("https://github.com".into(), "ana@acme.com".into(), "brand-new".into(), work.clone(), true, tx.clock());
+            ui.tabs[ui.active].login = true;
+            ui.show_save_offer(tab_id, pending, "ana@acme.com".into(), "https://github.com".into(), vault::KEYCHAIN_ID.into(), true, tx);
+            assert!(ui.tabs[ui.active].save_offer.is_some(), "password-change banner shows over a cleared change form");
+            // Follow-up page_info seeing the cleared form does not dismiss the password-change banner.
+            ui.page_info(tab_id, String::new(), String::new(), true, true, false, tx);
+            assert!(ui.tabs[ui.active].save_offer.is_some(), "follow-up page_info keeps password-change banner");
+            ui.tabs[ui.active].save_offer = None;
+        });
+
+        // Clicking "Not Now" dismisses without blacklisting; "Never for this site" blacklists only Work.
+        r.update(|ui, tx| {
+            ui.tabs[ui.active].save_offer = Some(save_login::SaveOffer::new(
+                "https://github.com".into(),
+                "https://github.com".into(),
+                "ana@acme.com".into(),
+                "pw".into(),
+                work.clone(),
+                vault::KEYCHAIN_ID.into(),
+                false,
+                None,
+            ));
+            let res = ui.never_save_offer(tx);
+            assert_eq!(res, Some(("github.com".into(), "Work".into())));
+        });
+        assert!(r.state.prefs.persona(&work).unwrap().never_save.contains(&"https://github.com".to_owned()));
+        assert!(r.state.prefs.persona(crate::persona::DEFAULT_ID).unwrap().never_save.is_empty(), "Personal isn't affected");
+
+        // Accepting with no banner showing is refused.
+        let (tx_rep, rx_rep) = std::sync::mpsc::channel();
+        r.update(|ui, tx| ui.accept_save_offer(Some(tx_rep), tx));
+        assert!(rx_rep.try_recv().unwrap().is_err(), "cannot save without a banner showing");
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod media;
 mod memory;
 mod persona;
 mod providers;
+mod save_login;
 mod session;
 mod settings;
 mod theme;
@@ -319,6 +320,33 @@ impl Browser for PageHandle {
         bitwarden::lock_all();
         self.0.status(tr("bw.status.locked"), Kind::Done);
         tr("bw.status.locked").to_owned()
+    }
+
+    fn save_offer(&self) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.0.ui(move |ui, _| {
+            let _ = tx.send(ui.save_offer_summary());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
+
+    fn answer_save_offer(&self, answer: save_login::VoiceAnswer) -> Result<String, String> {
+        let (tx, rx) = mpsc::channel();
+        self.0.ui(move |ui, ui_tx| match answer {
+            save_login::VoiceAnswer::Save => ui.accept_save_offer(Some(tx), ui_tx),
+            save_login::VoiceAnswer::Dismiss => {
+                let res = if ui.dismiss_save_offer() { Ok(tr("save.dismissed").into()) } else { Err("no save-password banner is showing".into()) };
+                let _ = tx.send(res);
+            }
+            save_login::VoiceAnswer::Never => {
+                let res = match ui.never_save_offer(ui_tx) {
+                    Some((site, persona)) => Ok(tr_with("save.never_done", &[("site", &site), ("persona", &persona)])),
+                    None => Err("no save-password banner is showing".into()),
+                };
+                let _ = tx.send(res);
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(30)).map_err(|_| "timed out saving the password".to_owned())?
     }
 
     fn acting(&self, on: bool) {

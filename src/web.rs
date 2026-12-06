@@ -116,9 +116,11 @@ pub fn run_stream(on: bool) {
 /// links) come back to the UI through `shared.app`.
 pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Arc<Shared>) -> Result<(), String> {
     let app = shared.app.get().cloned().ok_or("the app isn't running")?;
-    let (a1, a2, a3, a_watch) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (a1, a2, a3, a_watch, a_ipc) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
     let (s1, s2) = (shared.clone(), shared.clone());
     let (p_start, p_open) = (persona.id.clone(), persona.id.clone());
+    let ipc_token = crate::save_login::new_ipc_token();
+    let capture_js = LOGIN_CAPTURE.replace("__VB_IPC_TOKEN__", &ipc_token);
     let (window, rect, radius) = WEB.with(|w| {
         let w = w.borrow();
         (w.window.clone(), w.rect, w.radius)
@@ -128,6 +130,23 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
         if !passkeys_allowed() {
             builder = builder.with_initialization_script_for_main_only(NO_PASSKEYS, false);
         }
+        builder = builder
+            .with_initialization_script_for_main_only(capture_js, true)
+            .with_ipc_handler(move |req| {
+                let Some(ev) = crate::save_login::parse_ipc(req.body(), &ipc_token) else { return };
+                match ev {
+                    crate::save_login::CaptureEvent::Submit { username, password, is_password_change } => {
+                        let origin = crate::vault::origin_of(&req.uri().to_string())
+                            .or_else(|| current_url(id).and_then(|u| crate::vault::origin_of(&u)));
+                        if let Some(origin) = origin {
+                            a_ipc.update(move |ui, tx| ui.login_submitted(id, origin, username, password, is_password_change, tx));
+                        }
+                    }
+                    crate::save_login::CaptureEvent::Abandoned => {
+                        a_ipc.update(move |ui, _| ui.login_abandoned(id));
+                    }
+                }
+            });
         if register_vb {
             builder = builder.with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1, &p_start));
         }
@@ -267,6 +286,9 @@ pub fn delete_store(store: [u8; 16], done: impl FnOnce(bool) + Send + 'static) {
 
 /// Turns passkeys off for pages in a build that can't use them (`no_passkeys.js`).
 const NO_PASSKEYS: &str = include_str!("no_passkeys.js");
+
+/// Watches login, sign-up and password-change submissions and reports them over wry's IPC.
+const LOGIN_CAPTURE: &str = include_str!("login_capture.js");
 
 /// Whether WebKit may use passkeys and security keys on any site: only in a build signed with
 /// Apple's `com.apple.developer.web-browser.public-key-credential` entitlement, which needs a
