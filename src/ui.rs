@@ -150,7 +150,9 @@ pub enum Hud {
     Listening,
     Working(String),
     /// An answer or a result; hides itself at `until` (seconds on the frame clock) unless None.
-    Answer { kind: Kind, text: String, until: Option<f64> },
+    /// When an action touches identity (a fill, opening in another persona), `persona` carries
+    /// that persona's id so the status line starts with its icon.
+    Answer { kind: Kind, text: String, until: Option<f64>, persona: Option<String> },
 }
 
 /// What the mic button shows.
@@ -197,6 +199,8 @@ pub struct Ui {
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: u64,
+    /// Last active tab id per persona, so switching persona from the chip returns where you were.
+    last_tab_per_persona: HashMap<String, u64>,
     pub tab_drag: Option<TabDrag>,
     /// True once startup tabs have finished opening, so saving never overwrites a session mid-restore.
     pub session_ready: bool,
@@ -267,6 +271,7 @@ impl Ui {
             prefs,
             active: 0,
             next_id: 2,
+            last_tab_per_persona: HashMap::new(),
             tab_drag: None,
             session_ready: false,
             launch_urls: Vec::new(),
@@ -351,6 +356,71 @@ impl Ui {
         self.prefs.personas.len() > 1
     }
 
+    /// The accent color name for this window: the active tab's persona's color while several
+    /// personas exist, else the configured accent from Settings → Appearance.
+    pub fn effective_accent(&self) -> &str {
+        if self.several_personas() { &self.persona(&self.active_persona()).color } else { &self.prefs.accent }
+    }
+
+    /// The active tab's persona `(id, label, hex)` while several personas exist; None with one.
+    pub fn active_persona_info(&self) -> Option<(String, String, String)> {
+        self.several_personas().then(|| {
+            let p = self.persona(&self.active_persona());
+            (p.id.clone(), p.label(), crate::theme::accent_hex(&p.color).unwrap_or_default())
+        })
+    }
+
+    /// Tab indices currently shown in the tab list: only the active persona's tabs in the top-tab
+    /// layout (when the sidebar is closed) with several personas, else every tab.
+    pub fn visible_tab_indices(&self) -> Vec<usize> {
+        if self.several_personas() && self.prefs.layout != "side" && !self.prefs.sidebar {
+            let active = self.active_persona();
+            self.tabs.iter().enumerate().filter(|(_, t)| self.persona(&t.persona).id == active).map(|(i, _)| i).collect()
+        } else {
+            (0..self.tabs.len()).collect()
+        }
+    }
+
+    /// Selects the 1-based visible tab `n` (`9` selects the last visible tab), matching the top
+    /// tab strip when it is filtered to the active persona.
+    pub fn select_visible_tab(&mut self, n: usize) {
+        let visible = self.visible_tab_indices();
+        let target = if n == 9 { visible.last().copied() } else { visible.get(n.saturating_sub(1)).copied() };
+        if let Some(idx) = target {
+            self.select(idx);
+        }
+    }
+
+    /// Steps to the next (`delta = 1`) or previous (`delta = -1`) visible tab, staying within the
+    /// active persona when the top tab strip is filtered.
+    pub fn step_tab(&mut self, delta: isize) {
+        let visible = self.visible_tab_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible.iter().position(|&i| i == self.active).unwrap_or(0);
+        let next = (pos as isize + delta).rem_euclid(visible.len() as isize) as usize;
+        self.select(visible[next]);
+    }
+
+    /// Switches to `persona`: its last active tab if one is open, else its first open tab, else a
+    /// new Start Page tab in that persona.
+    pub fn switch_persona(&mut self, persona: &str, tx: &mut Tx) {
+        let target_id = self.persona(persona).id.clone();
+        if self.active_persona() == target_id {
+            return;
+        }
+        let remembered = self
+            .last_tab_per_persona
+            .get(&target_id)
+            .and_then(|&id| self.tabs.iter().position(|t| t.id == id && self.persona(&t.persona).id == target_id));
+        if let Some(idx) = remembered.or_else(|| self.tabs.iter().position(|t| self.persona(&t.persona).id == target_id)) {
+            self.select(idx);
+        } else {
+            self.open_tab_in(None, &target_id, false, tx);
+        }
+    }
+
     /// Changes the persona list (Settings → Personas) and saves it.
     pub fn edit_personas(&mut self, f: impl FnOnce(&mut Vec<Persona>), tx: &mut Tx) {
         let saved = {
@@ -386,6 +456,10 @@ impl Ui {
         crate::bitwarden::sync_config(&self.prefs);
         if let Err(e) = saved {
             self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
+        }
+        // Reload open Start Pages in place so their persona wash, icon and label update without adding history.
+        for t in self.tabs.iter().filter(|t| t.url.starts_with(START)) {
+            web::with(t.id, |v| v.evaluate_script("location.reload()"));
         }
     }
 
@@ -461,6 +535,11 @@ impl Ui {
         let (old, url) = (t.id, web::current_url(t.id).unwrap_or_else(|| t.url.clone()));
         if self.open_tab_in(Some(url), persona, false, tx) {
             close_id(self, old);
+            if self.several_personas() {
+                let p = self.persona(persona);
+                let (pid, name) = (p.id.clone(), p.label());
+                self.set_status_for_persona(tr_with("persona.opened_in", &[("persona", &name)]), Kind::Done, Some(pid), tx);
+            }
         }
     }
 
@@ -541,6 +620,8 @@ impl Ui {
         let changed = self.active != index;
         self.active = index;
         let id = self.tabs[index].id;
+        let pid = self.persona(&self.tabs[index].persona).id.clone();
+        self.last_tab_per_persona.insert(pid, id);
         if self.tabs[index].persona != self.favorites_of {
             self.refresh_favorites();
         }
@@ -940,7 +1021,7 @@ impl Ui {
             return;
         }
         let rows = self.suggestions.clone();
-        let (sel, dark, accent) = (self.sel, self.forced_dark(), self.prefs.accent.clone());
+        let (sel, dark, accent) = (self.sel, self.forced_dark(), self.effective_accent().to_owned());
         let [x, y, w, h] = self.addr_screen;
         // Room for the shadow around the list: 12 pt each side and 24 below.
         let height = 6.0 + 12.0 + 36.0 * (1 + rows.len()) as f32 + if rows.is_empty() { 0.0 } else { 9.0 } + 28.0;
@@ -1261,6 +1342,10 @@ impl Ui {
     }
 
     pub fn set_status(&mut self, text: String, kind: Kind, tx: &mut Tx) {
+        self.set_status_for_persona(text, kind, None, tx);
+    }
+
+    pub fn set_status_for_persona(&mut self, text: String, kind: Kind, persona: Option<String>, tx: &mut Tx) {
         self.busy = kind == Kind::Busy && !text.is_empty();
         if !self.busy {
             self.acting = false;
@@ -1295,7 +1380,7 @@ impl Ui {
         if let Some(u) = until {
             tx.wake_at(u);
         }
-        self.hud = Hud::Answer { kind, text, until };
+        self.hud = Hud::Answer { kind, text, until, persona };
     }
 
     /// What Skipper looks like now: hearing you beats working, working beats how the last request
@@ -1578,7 +1663,10 @@ impl Ui {
                     return;
                 }
                 match fill::plan(&accounts, &persona, None) {
-                    fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, status_reply(&ui.shared)),
+                    fill::Plan::Fill(account) => {
+                        let pid = account.persona.clone();
+                        reveal_and_fill(shared, tab, account, None, status_reply(&ui.shared, Some(pid)));
+                    }
                     fill::Plan::Nothing => {
                         let msg = if outcome.persona_uses_bitwarden && url.starts_with("https://") {
                             tr_with("bw.fill.none", &[("persona", &ui.persona(&persona).label())])
@@ -1616,7 +1704,8 @@ impl Ui {
                 return;
             }
             if account.persona == ui.active_persona() {
-                reveal_and_fill(ui.shared.clone(), tab, account, None, status_reply(&ui.shared));
+                let pid = account.persona.clone();
+                reveal_and_fill(ui.shared.clone(), tab, account, None, status_reply(&ui.shared, Some(pid)));
             } else {
                 ui.ask_cross(tab, account, tx);
             }
@@ -1650,7 +1739,8 @@ impl Ui {
             Cross::Open => self.reopen_in(&account.persona, tx),
             Cross::FillHere => {
                 let here = self.persona(&self.active_persona()).label();
-                reveal_and_fill(self.shared.clone(), tab, account, Some(here), status_reply(&self.shared));
+                let pid = account.persona.clone();
+                reveal_and_fill(self.shared.clone(), tab, account, Some(here), status_reply(&self.shared, Some(pid)));
             }
         }
     }
@@ -1797,15 +1887,16 @@ pub enum Cross {
     FillHere,
 }
 
-/// Where a fill from the key button reports: the status line, and the assistant panel when it
-/// filled (an assistant fill reaches the panel as the assistant's own step).
-fn status_reply(shared: &Arc<Shared>) -> Sender<String> {
+/// Where a fill from the key button reports: the status line (with the account's persona icon),
+/// and the assistant panel when it filled (an assistant fill reaches the panel as the assistant's
+/// own step).
+fn status_reply(shared: &Arc<Shared>, persona: Option<String>) -> Sender<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let shared = shared.clone();
     std::thread::spawn(move || {
         if let Ok(r) = rx.recv_timeout(Duration::from_secs(30)) {
             let failed = r.starts_with("error");
-            shared.status(&r, if failed { Kind::Error } else { Kind::Done });
+            shared.status_for_persona(&r, if failed { Kind::Error } else { Kind::Done }, if failed { None } else { persona.as_deref() });
             if !failed {
                 shared.log(Role::Done, &r);
             }
@@ -2073,7 +2164,12 @@ fn divider(t: &Theme) -> El {
 }
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    let dark = ui.forced_dark().unwrap_or(cx.system_dark());
+    let t = if ui.several_personas() {
+        Theme::with_persona_tint(dark, &ui.persona(&ui.active_persona()).color, cx.accent())
+    } else {
+        Theme::new(dark, &ui.prefs.accent, cx.accent())
+    };
     let chrome = cx.chrome_insets();
     let p = &ui.prefs;
     let side = p.layout == "side";
@@ -2086,7 +2182,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         middle = middle.child(toolbar(ui, &t, sidebar_open, panel, chrome));
     }
     // The sidebar lists the tabs itself, so the strip only shows while it's closed.
-    if !sidebar_open && ui.tabs.len() > 1 {
+    if !sidebar_open && ui.visible_tab_indices().len() > 1 {
         middle = middle.child(tab_strip(ui, &t));
     }
     let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
@@ -2341,7 +2437,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
         );
         if ui.several_personas() {
-            field = field.child(persona_chip(ui, &tab));
+            field = field.child(persona_chip(ui, t, &tab));
         }
         let mut trail = row().key("trail").pin(None, Some(3.0), Some(3.0), None);
         if let Some((index, site, capture)) = capturing {
@@ -2439,16 +2535,19 @@ pub fn persona_icon(p: &Persona) -> &'static Icon {
 }
 
 /// The address field's persona chip (only with several personas): the tab's persona's icon and
-/// name in its color. Click: reopen this page in another persona, or a new tab in one.
-fn persona_chip(ui: &Ui, tab: &Tab) -> El {
+/// name in its color. Click: switch persona, reopen this page in another persona, or open a new
+/// tab in one.
+fn persona_chip(ui: &Ui, t: &Theme, tab: &Tab) -> El {
     let p = ui.persona(&tab.persona);
     let color = persona_color(p);
+    let ink = crate::theme::persona_ink(&p.color, t.dark).color();
     let name = p.label();
+    let a11y = tr_with("persona.a11y", &[("persona", &name)]);
     row()
         .key("persona-chip")
         .role("button")
-        .label(tr_with("address.persona", &[("persona", &name)]))
-        .help(tr_with("address.persona", &[("persona", &name)]))
+        .label(a11y.clone())
+        .help(a11y)
         .pin(Some(4.0), Some(4.0), None, None)
         .h(28.0)
         .max_w(116.0)
@@ -2460,23 +2559,31 @@ fn persona_chip(ui: &Ui, tab: &Tab) -> El {
         .fill(color.alpha(0.14))
         .hover(color.alpha(0.24))
         .on_press_tx(|ui: &mut Ui, tx| persona_menu(ui, tx))
-        .child(glyph(persona_icon(p), 13.0, color))
-        .child(text(name).font(font(12.5, 600.0)).color(color).truncate())
+        .child(glyph(persona_icon(p), 13.0, ink))
+        .child(text(name).font(font(12.5, 600.0)).color(ink).truncate())
 }
 
-/// The chip's menu: each persona to reopen this page in (this one checked), then "New Tab in …".
+/// The chip's menu: each persona to switch to (this one checked), "Reopen in …" for the active
+/// page, then "New Tab in …".
 fn persona_menu(ui: &mut Ui, tx: &mut Tx) {
     let current = ui.active_persona();
+    let on_start = ui.active_tab().is_none_or(|t| is_start(&t.url));
     let mut menu = rune::PopupMenu::new();
     for p in &ui.prefs.personas {
-        let title = if p.id == current { p.label() } else { tr_with("persona.reopen_in", &[("persona", &p.label())]) };
-        menu = menu.item(rune::PopupItem::new(format!("reopen:{}", p.id), title).checked(p.id == current));
+        menu = menu.item(rune::PopupItem::new(format!("switch:{}", p.id), p.label()).checked(p.id == current));
+    }
+    if !on_start {
+        menu = menu.separator();
+        for p in ui.prefs.personas.iter().filter(|p| p.id != current) {
+            menu = menu.item(rune::PopupItem::new(format!("reopen:{}", p.id), tr_with("persona.reopen_in", &[("persona", &p.label())])));
+        }
     }
     menu = menu.separator();
     for p in &ui.prefs.personas {
         menu = menu.item(rune::PopupItem::new(format!("new:{}", p.id), tr_with("persona.new_tab_in", &[("persona", &p.label())])));
     }
     tx.popup_menu(menu, "persona-chip", |ui: &mut Ui, picked, tx| match picked.and_then(|p| p.split_once(':')) {
+        Some(("switch", id)) => ui.switch_persona(id, tx),
         Some(("reopen", id)) => ui.reopen_in(id, tx),
         Some(("new", id)) => {
             ui.open_tab_in(None, id, true, tx);
@@ -2515,7 +2622,7 @@ fn hud(ui: &Ui, t: &Theme) -> El {
         Hud::Working(line) => {
             cap = cap.child(spacer()).child(skipper).child(text(line.clone()).font(font(13.0, 500.0)).color(t.text).truncate()).child(spacer()).child(close);
         }
-        Hud::Answer { kind, text: line, .. } => {
+        Hud::Answer { kind, text: line, persona, .. } => {
             cap = cap
                 .role("button")
                 .label(tr("hud.show_conversation"))
@@ -2528,6 +2635,16 @@ fn hud(ui: &Ui, t: &Theme) -> El {
                 })
                 .child(spacer())
                 .child(skipper);
+            if let Some(pid) = persona.as_deref().filter(|_| ui.several_personas()) {
+                let p = ui.persona(pid);
+                let ink = crate::theme::persona_ink(&p.color, t.dark).color();
+                cap = cap.child(
+                    el().key("hud-persona")
+                        .label(tr_with("persona.a11y", &[("persona", &p.label())]))
+                        .center()
+                        .child(glyph(persona_icon(p), 14.0, ink)),
+                );
+            }
             // A question or a failure also gets its sign; Skipper's face carries the rest.
             match kind {
                 Kind::Error => cap = cap.child(glyph(&icons::WARN, 15.0, t.red)),
@@ -2552,19 +2669,23 @@ fn hud(ui: &Ui, t: &Theme) -> El {
 // ── Tabs on top ──────────────────────────────────────────────────────────────
 
 fn tab_strip(ui: &Ui, t: &Theme) -> El {
+    let several = ui.several_personas();
+    let shown: Vec<(usize, &Tab)> = ui.visible_tab_indices().into_iter().map(|i| (i, &ui.tabs[i])).collect();
+    let active_slot = shown.iter().position(|(i, _)| *i == ui.active);
     let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).center_y().window_drag();
-    for (i, tab) in ui.tabs.iter().enumerate() {
-        let active = i == ui.active;
-        if i > 0 && !active && i != ui.active + 1 {
-            strip = strip.child(el().key(format!("tsep{i}")).w(1.0).h(14.0).fill(t.sep));
+    for (slot, (i, tab)) in shown.iter().enumerate() {
+        let active = *i == ui.active;
+        if slot > 0 && Some(slot) != active_slot && Some(slot) != active_slot.map(|a| a + 1) {
+            strip = strip.child(el().key(format!("tsep{slot}")).w(1.0).h(14.0).fill(t.sep));
         }
         let id = tab.id;
         let title = tab_title(tab);
+        let a11y_label = if several { tr_with("persona.tab_a11y", &[("title", &title), ("persona", &ui.persona(&tab.persona).label())]) } else { title.clone() };
         let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
         let mut cell = row()
             .key(format!("tab{id}"))
             .role("tab")
-            .label(title.clone())
+            .label(a11y_label)
             .checked(active)
             .grow(1.0)
             .min_w(0.0)
@@ -2667,25 +2788,52 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
             .child(text(tr("menu.new_tab")).font(font(size::BODY, 400.0)).color(t.text2))
     };
     if rail {
-        // The rail has no room for names: a hairline between one persona's tabs and the next's.
-        for (i, tab) in ui.tabs.iter().enumerate() {
-            if i > 0 && ui.tabs[i - 1].persona != tab.persona {
-                list = list.child(el().key(format!("ps-sep{}", tab.id)).w(44.0).h(0.5).my(4.0).fill(t.sep));
+        if ui.several_personas() {
+            // Each persona's run of tab icons starts with its icon in its color.
+            let mut last_persona: Option<&str> = None;
+            for (i, tab) in ui.tabs.iter().enumerate() {
+                let p = ui.persona(&tab.persona);
+                if last_persona != Some(p.id.as_str()) {
+                    if last_persona.is_some() {
+                        list = list.child(el().key(format!("ps-sep{}", tab.id)).w(28.0).h(0.5).my(4.0).self_center().fill(t.sep));
+                    }
+                    let pid = p.id.clone();
+                    let color = persona_color(p);
+                    let ink = crate::theme::persona_ink(&p.color, t.dark).color();
+                    let a11y = tr_with("persona.a11y", &[("persona", &p.label())]);
+                    list = list.child(
+                        el().key(format!("ps-rail-{}", p.id))
+                            .role("button")
+                            .label(a11y.clone())
+                            .help(a11y)
+                            .size(44.0, 24.0)
+                            .center()
+                            .on_press_tx(move |ui: &mut Ui, tx| ui.switch_persona(&pid, tx))
+                            .child(el().size(24.0, 20.0).radius(6.0).fill(color.alpha(0.16)).center().child(glyph(persona_icon(p), 13.0, ink))),
+                    );
+                    last_persona = Some(p.id.as_str());
+                }
+                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
             }
-            list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+        } else {
+            for (i, tab) in ui.tabs.iter().enumerate() {
+                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+            }
         }
     } else if ui.several_personas() {
-        // One section per persona, headed by its color dot and name, with its own New Tab.
+        // One section per persona, headed by its icon in its color and its name, with its own New Tab.
         for (n, p) in ui.prefs.personas.iter().enumerate() {
+            let ink = crate::theme::persona_ink(&p.color, t.dark).color();
             list = list.child(
                 row()
                     .key(format!("ps-head{n}"))
+                    .label(tr_with("persona.a11y", &[("persona", &p.label())]))
                     .pt(12.0)
                     .pb(5.0)
                     .px(10.0)
-                    .gap(7.0)
+                    .gap(6.0)
                     .center_y()
-                    .child(el().size(8.0, 8.0).radius(4.0).fill(persona_color(p)))
+                    .child(glyph(persona_icon(p), 12.0, ink))
                     .child(text(p.label()).font(font(11.0, 600.0)).color(t.text2).truncate()),
             );
             for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| ui.persona(&tab.persona).id == p.id) {
@@ -2764,11 +2912,16 @@ fn sb_row(t: &Theme, key: &str, rail: bool) -> El {
 fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
     let id = tab.id;
     let title = tab_title(tab);
+    let a11y_label = if ui.several_personas() {
+        tr_with("persona.tab_a11y", &[("title", &title), ("persona", &ui.persona(&tab.persona).label())])
+    } else {
+        title.clone()
+    };
     let gap = if rail { 4.0 } else { 1.0 };
     let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && !g.horizontal);
     let mut r = sb_row(t, &format!("vtab{id}"), rail)
         .role("tab")
-        .label(title.clone())
+        .label(a11y_label.clone())
         .checked(active)
         .hover_group()
         .no_window_drag()
@@ -2776,7 +2929,7 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
         .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, false, gap, d, tx))
         .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
     if rail {
-        r = r.help(title.clone());
+        r = r.help(a11y_label);
     }
     if active {
         r = r.fill(t.accent.alpha(0.24));
@@ -3133,7 +3286,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     }),
     ("hud-answer", |ui| {
         demo_tabs(ui);
-        ui.hud = Hud::Answer { kind: Kind::Said, text: "This is the Wikipedia article about Lisbon, the capital and largest city of Portugal.".into(), until: None };
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "This is the Wikipedia article about Lisbon, the capital and largest city of Portugal.".into(), until: None, persona: None };
     }),
     ("panel-empty", |ui| ui.prefs.panel = true),
     ("hud-working", |ui| {
@@ -3176,12 +3329,26 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.show_history(true);
         ui.history.reading = Some(id);
     }),
-    // Two personas: the address bar's chip, and the sidebar's sections.
+    // Two personas: top strip (active persona's tabs only), sidebar sections, rail icons, and HUD fill.
     ("personas", demo_personas),
+    ("personas-personal", |ui| {
+        demo_personas(ui);
+        ui.active = 0;
+    }),
     ("personas-sidebar", |ui| {
         demo_personas(ui);
         ui.prefs.layout = "side".into();
         ui.prefs.sidebar = true;
+    }),
+    ("personas-rail", |ui| {
+        demo_personas(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = false;
+    }),
+    ("personas-hud-fill", |ui| {
+        demo_personas(ui);
+        let work = ui.prefs.personas[1].id.clone();
+        ui.hud = Hud::Answer { kind: Kind::Done, text: "Filled ana@acme.com · Work · Hail Keychain".into(), until: None, persona: Some(work) };
     }),
 ];
 
@@ -3260,10 +3427,10 @@ mod tests {
     #[test]
     fn the_hud_takes_the_address_fields_place_and_hides_in_panel_mode() {
         let mut ui = Ui::headless();
-        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None };
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None, persona: None };
         assert!(rt(ui).find("hud").is_some());
         let mut ui = Ui::headless();
-        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None };
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "Hello".into(), until: None, persona: None };
         ui.prefs.panel = true;
         let r = rt(ui);
         assert!(r.find("hud").is_none() && r.find("p-sheet").is_some());
@@ -3272,7 +3439,7 @@ mod tests {
     #[test]
     fn a_long_answer_stays_inside_the_address_field() {
         let mut ui = Ui::headless();
-        ui.hud = Hud::Answer { kind: Kind::Said, text: "It's the Wikipedia article on Alberto Santos-Dumont, the Brazilian aeronaut and inventor. It covers his life, his airships and the 14-bis.".repeat(2), until: None };
+        ui.hud = Hud::Answer { kind: Kind::Said, text: "It's the Wikipedia article on Alberto Santos-Dumont, the Brazilian aeronaut and inventor. It covers his life, his airships and the 14-bis.".repeat(2), until: None, persona: None };
         let mut r = rt(ui);
         r.frame(0.5);
         let els = r.elements();
@@ -3488,7 +3655,7 @@ mod tests {
 
     #[test]
     fn the_hud_stops_the_assistant_from_its_close_button_and_escape() {
-        let answer = || Hud::Answer { kind: Kind::Ask, text: "Which one?".into(), until: None };
+        let answer = || Hud::Answer { kind: Kind::Ask, text: "Which one?".into(), until: None, persona: None };
         let mut ui = Ui::headless();
         ui.hud = answer();
         let mut r = rt(ui);
@@ -3622,7 +3789,7 @@ mod tests {
 
     #[test]
     fn skipper_rides_in_the_voice_hud() {
-        for hud in [Hud::Listening, Hud::Working("open it".into()), Hud::Answer { kind: Kind::Done, text: "Done.".into(), until: None }] {
+        for hud in [Hud::Listening, Hud::Working("open it".into()), Hud::Answer { kind: Kind::Done, text: "Done.".into(), until: None, persona: None }] {
             let mut ui = Ui::headless();
             ui.hud = hud.clone();
             assert!(rt(ui).find("hud-skipper").is_some(), "{hud:?}");
@@ -3859,11 +4026,112 @@ mod tests {
         demo_personas(&mut ui);
         (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
         let r = rt(ui);
-        assert_eq!(label_of(&r, "persona-chip"), "Persona: Work", "the active tab is a Work tab");
+        assert_eq!(label_of(&r, "persona-chip"), "Work persona", "the active tab is a Work tab");
+        assert_eq!(label_of(&r, "ps-head0"), "Personal persona");
+        assert_eq!(label_of(&r, "ps-head1"), "Work persona");
+        assert_eq!(label_of(&r, "vtab4"), "Inbox – Gmail, Work persona");
         assert!(r.find("ps-head0").is_some() && r.find("ps-head1").is_some() && r.find("title-tabs").is_none());
         let y = |k: &str| rect(&r, k)[1];
         assert!(y("ps-head0") < y("vtab1") && y("vtab3") < y("newrow-0") && y("newrow-0") < y("ps-head1"), "Personal's tabs and New Tab sit under Personal");
         assert!(y("ps-head1") < y("vtab4") && y("vtab5") < y("newrow-1"), "and Work's under Work");
+    }
+
+    #[test]
+    fn top_tab_strip_shows_only_the_active_personas_tabs_and_chip_switches_persona() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        let mut r = rt(ui);
+        // Active is Work (tabs 4, 5): Personal's tabs (1, 2, 3) are hidden from the top strip.
+        assert!(r.find("tab4").is_some() && r.find("tab5").is_some());
+        assert!(r.find("tab1").is_none() && r.find("tab2").is_none() && r.find("tab3").is_none());
+        assert_eq!(label_of(&r, "tab4"), "Inbox – Gmail, Work persona");
+        assert_eq!(r.state.effective_accent(), "orange");
+
+        // Remember tab 5 as Work's last active tab, then switch to Personal via the chip menu.
+        r.click("tab5");
+        r.frame(0.1);
+        assert_eq!(r.state.active_id(), 5);
+        r.click("persona-chip");
+        r.frame(0.2);
+        assert!(r.popup_menu().is_some());
+        r.resolve_popup(Some(&format!("switch:{}", crate::persona::DEFAULT_ID))).unwrap();
+        r.frame(0.3);
+        assert_eq!(r.state.active_persona(), crate::persona::DEFAULT_ID);
+        assert_eq!(r.state.effective_accent(), "blue");
+        assert_eq!(label_of(&r, "persona-chip"), "Personal persona");
+        assert!(r.find("tab1").is_some() && r.find("tab2").is_some() && r.find("tab3").is_some());
+        assert!(r.find("tab4").is_none() && r.find("tab5").is_none());
+
+        // Switching back to Work returns to tab 5 (its last active tab).
+        r.click("persona-chip");
+        r.frame(0.4);
+        r.resolve_popup(Some(&format!("switch:{work}"))).unwrap();
+        r.frame(0.5);
+        assert_eq!(r.state.active_id(), 5);
+
+        // ⌘1, ⌘9, ⌃Tab and ⌃⇧Tab stay within Work's visible tabs in top-tab layout.
+        r.update(|ui, _| ui.select_visible_tab(1));
+        assert_eq!(r.state.active_id(), 4, "⌘1 picks Work's first tab, not Personal's hidden tab");
+        r.update(|ui, _| ui.select_visible_tab(9));
+        assert_eq!(r.state.active_id(), 5, "⌘9 picks Work's last tab");
+        r.update(|ui, _| ui.step_tab(1));
+        assert_eq!(r.state.active_id(), 4, "⌃Tab wraps inside Work's visible tabs");
+        r.update(|ui, _| ui.step_tab(-1));
+        assert_eq!(r.state.active_id(), 5, "⌃⇧Tab wraps inside Work's visible tabs");
+
+        // Opening the sidebar reveals every persona's tabs again, so ⌘1 reaches Personal's tab 1.
+        r.update(|ui, _| {
+            ui.prefs.sidebar = true;
+            ui.select_visible_tab(1);
+        });
+        assert_eq!(r.state.active_id(), 1);
+    }
+
+    #[test]
+    fn rail_starts_each_personas_run_with_its_icon_and_keeps_one_persona_plain() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.prefs.layout = "side".into();
+        let plain = rt(ui);
+        assert!(plain.find(&format!("ps-rail-{}", crate::persona::DEFAULT_ID)).is_none(), "one persona draws no rail marker");
+
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        ui.prefs.layout = "side".into();
+        let work = ui.prefs.personas[1].id.clone();
+        let mut r = rt(ui);
+        let p_key = format!("ps-rail-{}", crate::persona::DEFAULT_ID);
+        let w_key = format!("ps-rail-{work}");
+        assert_eq!(label_of(&r, &p_key), "Personal persona");
+        assert_eq!(label_of(&r, &w_key), "Work persona");
+        assert_eq!(label_of(&r, "vtab4"), "Inbox – Gmail, Work persona");
+        let y = |k: &str| rect(&r, k)[1];
+        assert!(y(&p_key) < y("vtab1") && y("vtab3") < y(&w_key) && y(&w_key) < y("vtab4"));
+        r.click(&p_key);
+        r.frame(0.1);
+        assert_eq!(r.state.active_persona(), crate::persona::DEFAULT_ID);
+    }
+
+    #[test]
+    fn hud_starts_with_the_personas_icon_when_an_action_touches_identity() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.set_status_for_persona("Filled ana@acme.com · Work · Hail Keychain".into(), Kind::Done, Some(work.clone()), tx));
+        r.frame(0.1);
+        assert_eq!(label_of(&r, "hud-persona"), "Work persona");
+
+        // With one persona, no persona icon is shown on the HUD.
+        let ui = Ui::headless();
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.set_status_for_persona("Filled you@gmail.com".into(), Kind::Done, Some(crate::persona::DEFAULT_ID.into()), tx));
+        r.frame(0.1);
+        assert!(r.find("hud-persona").is_none());
     }
 
     #[test]

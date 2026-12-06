@@ -637,7 +637,7 @@ fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, s
 // ── The window ───────────────────────────────────────────────────────────────
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let mut t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    let mut t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), ui.effective_accent(), cx.accent());
     if t.dark {
         // A deeper tint than the browser's, so the grouped rows stand off the window in dark mode.
         t.tint = rgb(18, 18, 20).alpha(0.75);
@@ -762,9 +762,12 @@ fn appearance(ui: &Ui, t: &Theme) -> El {
     for (name, c) in ACCENTS {
         swatches = swatches.child(swatch(t, name, Some(c.color()), ui.prefs.accent == name));
     }
+    let several = ui.several_personas();
+    let accent_caption = several.then(|| tr("settings.accent.personas_in_use"));
+    let swatches = if several { swatches.dim(0.45) } else { swatches };
     col()
         .child(heading(t, tr("settings.theme.heading")))
-        .child(group(t, "g-theme", vec![pics, setting(t, "accent-row", tr("settings.accent"), None, swatches)]))
+        .child(group(t, "g-theme", vec![pics, setting(t, "accent-row", tr("settings.accent"), accent_caption, swatches)]))
         .child(note(t, tr("settings.theme.note")))
 }
 
@@ -1289,7 +1292,8 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
                     let mut caption = row().gap(5.0).center_y();
                     if several {
                         let p = ui.persona(&login.persona);
-                        caption = caption.child(el().size(7.0, 7.0).radius(3.5).fill(crate::ui::persona_color(p))).child(label(format!("{user} · {}", p.label()), size::CAPTION, t.text2));
+                        let ink = crate::theme::persona_ink(&p.color, t.dark).color();
+                        caption = caption.child(glyph(crate::ui::persona_icon(p), 11.0, ink)).child(label(format!("{user} · {}", p.label()), size::CAPTION, t.text2));
                     } else {
                         caption = caption.child(label(user, size::CAPTION, t.text2));
                     }
@@ -2851,6 +2855,22 @@ mod tests {
         r.click("pane-general");
         r.frame(0.85);
         assert_eq!(r.state.settings.focused_search, None);
+    }
+
+    #[test]
+    fn appearance_says_personas_colors_are_in_use_only_with_several_personas() {
+        crate::i18n::apply("en");
+        let texts = |r: &rune::Runtime<Ui>| r.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+        let single = rt(Pane::Appearance);
+        assert!(!texts(&single).iter().any(|t| t.contains("personas' colors")), "one persona keeps the row clean");
+
+        let mut ui = Ui::headless();
+        crate::ui::demo_personas(&mut ui);
+        ui.settings.pane = Pane::Appearance;
+        ui.settings.prepare(&ui.prefs.clone(), false);
+        let mut multi = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        multi.frame(0.0);
+        assert!(texts(&multi).iter().any(|t| t == "Your personas' colors are in use. Change them in Personas."), "{:?}", texts(&multi));
     }
 
     #[test]

@@ -38,7 +38,12 @@
   @media (prefers-reduced-motion: reduce) { .skipper .fig, .skipper .eyes { animation: none; } }
   .card h3 { font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
   .card p { color: var(--text-2); font-size: 12px; }
-  .card .persona { font-size: 12px; font-weight: 600; letter-spacing: .2px; color: var(--text-2); }
+  .card .persona { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; letter-spacing: .2px; color: var(--persona-ink-light, var(--text-2)); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+  .card .persona[hidden] { display: none; }
+  .card .persona svg { width: 13px; height: 13px; flex: none; }
+  @media (prefers-color-scheme: dark) {
+    .card .persona { color: var(--persona-ink-dark, var(--text-2)); background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  }
   .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
   .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: inline-flex; align-items: center; font-size: 13px; color: var(--text); text-decoration: none;
     background: var(--card); box-shadow: inset 0 0 0 .5px var(--edge); }
@@ -135,8 +140,25 @@ function fit(img) { img.className = img.naturalWidth >= 96 ? '' : 'small'; }
 const T = DATA.t;
 document.getElementById('skipper').setAttribute('aria-label', T.skipper);
 document.getElementById('where').textContent = T.where_to;
-// With several personas, whose Start Page this is (its favorites and frequent sites are its own).
-if (DATA.persona) Object.assign(document.getElementById('persona'), { textContent: DATA.persona, hidden: false });
+// With several personas, tint the Start Page with this persona's color and show its icon + name.
+const PERSONA_ICONS = {
+  person: '<circle cx="12" cy="8.5" r="3.8"/><path d="M4.8 20c.8-3.9 3.6-6 7.2-6s6.4 2.1 7.2 6"/>',
+  briefcase: '<rect x="3.5" y="7.5" width="17" height="12" rx="2.5"/><path d="M9 7.5V5.8c0-.7.6-1.3 1.3-1.3h3.4c.7 0 1.3.6 1.3 1.3v1.7M3.5 12.5h17"/>',
+  home: '<path d="M4.5 10.5 12 4l7.5 6.5V19a1 1 0 0 1-1 1h-4v-5.5h-5V20h-4a1 1 0 0 1-1-1z"/>',
+  star: '<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>',
+  heart: '<path d="M12 19.5s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7a4.2 4.2 0 0 1 7.5 2.5c0 5.4-7.5 10-7.5 10z"/>',
+  book: '<path d="M12 6.5c-2.2-1.6-4.9-2-7.5-1.5v13c2.6-.5 5.3-.1 7.5 1.5 2.2-1.6 4.9-2 7.5-1.5V5c-2.6-.5-5.3-.1-7.5 1.5zM12 6.5v13"/>',
+};
+if (DATA.color) document.documentElement.style.setProperty('--accent', DATA.color);
+if (DATA.ink_light) document.documentElement.style.setProperty('--persona-ink-light', DATA.ink_light);
+if (DATA.ink_dark) document.documentElement.style.setProperty('--persona-ink-dark', DATA.ink_dark);
+if (DATA.persona) {
+  const el = document.getElementById('persona');
+  const svg = PERSONA_ICONS[DATA.icon] || PERSONA_ICONS.person;
+  el.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${svg}</g></svg><span>${esc(DATA.persona)}</span>`;
+  if (DATA.persona_a11y) el.setAttribute('aria-label', DATA.persona_a11y);
+  el.hidden = false;
+}
 // A chip sends its own words to the assistant as the request.
 document.getElementById('chips').innerHTML = T.chips.map((c) => `<a class="chip" href="vb://command/?q=${encodeURIComponent(c)}">${esc(c)}</a>`).join('');
 document.querySelector('#favorites h2').textContent = T.favorites;

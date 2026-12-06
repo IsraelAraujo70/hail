@@ -17,6 +17,21 @@ impl Rgba {
         Rgba(m(self.0, top.0), m(self.1, top.1), m(self.2, top.2), 1.0)
     }
 
+    /// Porter-Duff source-over: `top` composited over `self` (both straight sRGB alpha).
+    pub fn over(self, top: Rgba) -> Rgba {
+        let a = top.3 + self.3 * (1.0 - top.3);
+        if a <= 0.0 {
+            return Rgba(0, 0, 0, 0.0);
+        }
+        let m = |b: u8, t: u8| ((t as f32 * top.3 + b as f32 * self.3 * (1.0 - top.3)) / a).round().clamp(0.0, 255.0) as u8;
+        Rgba(m(self.0, top.0), m(self.1, top.1), m(self.2, top.2), a)
+    }
+
+    /// `#rrggbb` hex for CSS / page.js.
+    pub fn hex(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.0, self.1, self.2)
+    }
+
     pub fn color(self) -> Color {
         let d = |c: u8| rune::color::srgb_decode(c as f32 / 255.0);
         Color { r: d(self.0), g: d(self.1), b: d(self.2), a: self.3 }
@@ -128,6 +143,60 @@ pub const ACCENTS: [(&str, Rgba); 8] = [
     ("graphite", Rgba(140, 140, 140, 1.0)),
 ];
 
+/// Looks up one of the eight named accents in sRGB.
+pub fn accent_rgba(name: &str) -> Option<Rgba> {
+    ACCENTS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+/// `#rrggbb` hex of one of the eight named accents.
+pub fn accent_hex(name: &str) -> Option<String> {
+    accent_rgba(name).map(Rgba::hex)
+}
+
+/// Accessible foreground ink for a persona color on its tinted chip or section header, in light or
+/// dark mode (holds every color in [`ACCENTS`] to WCAG 4.5:1 on the chip and toolbar surfaces).
+pub fn persona_ink(name: &str, dark: bool) -> Rgba {
+    match (name, dark) {
+        ("blue", false) => Rgba(0, 78, 182, 1.0),
+        ("purple", false) => Rgba(116, 42, 120, 1.0),
+        ("pink", false) => Rgba(170, 24, 96, 1.0),
+        ("red", false) => Rgba(182, 28, 34, 1.0),
+        ("orange", false) => Rgba(144, 64, 0, 1.0),
+        ("yellow", false) => Rgba(118, 86, 0, 1.0),
+        ("green", false) => Rgba(34, 108, 18, 1.0),
+        ("graphite", false) => Rgba(74, 74, 78, 1.0),
+        ("blue", true) => Rgba(106, 180, 255, 1.0),
+        ("purple", true) => Rgba(220, 148, 222, 1.0),
+        ("pink", true) => Rgba(255, 142, 198, 1.0),
+        ("red", true) => Rgba(255, 148, 150, 1.0),
+        ("orange", true) => Rgba(255, 166, 76, 1.0),
+        ("yellow", true) => Rgba(255, 212, 54, 1.0),
+        ("green", true) => Rgba(128, 216, 98, 1.0),
+        ("graphite", true) => Rgba(190, 190, 196, 1.0),
+        _ => accent_rgba(name).unwrap_or(if dark { white(0.9) } else { black(0.86) }),
+    }
+}
+
+impl Tokens {
+    /// Applies a faint wash of a persona's color behind the toolbar/window chrome and tints the
+    /// active top-tab pill to match, while keeping every text surface above WCAG 2.2 minimums.
+    pub fn tinted(self, dark: bool, accent: Rgba) -> Self {
+        let wash = if dark {
+            // Deep, low-luminance tint of the persona's hue so dark surfaces stay rich and legible.
+            let deep = |c: u8| (c as f32 * 0.36).round() as u8;
+            Rgba(deep(accent.0), deep(accent.1), deep(accent.2), 0.28)
+        } else {
+            Rgba(accent.0, accent.1, accent.2, 0.11)
+        };
+        let tab_active = if dark {
+            Rgba(accent.0, accent.1, accent.2, 0.22)
+        } else {
+            white(0.88).over(Rgba(accent.0, accent.1, accent.2, 0.16))
+        };
+        Tokens { tint: self.tint.over(wash), tab_active, ..self }
+    }
+}
+
 /// The tokens a view paints with, resolved for one appearance and accent.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -164,8 +233,19 @@ pub struct Theme {
 impl Theme {
     /// `accent` is a name from [`ACCENTS`]; anything else uses `system` (the user's macOS accent).
     pub fn new(dark: bool, accent: &str, system: Color) -> Self {
-        let t = if dark { DARK } else { LIGHT };
-        let accent = ACCENTS.iter().find(|(n, _)| *n == accent).map(|(_, c)| c.color()).unwrap_or(system);
+        Self::build(dark, if dark { DARK } else { LIGHT }, accent, system)
+    }
+
+    /// Resolves a theme for the active persona when several personas exist: its color replaces the
+    /// configured accent and adds a faint toolbar wash (and tinted active tab fill).
+    pub fn with_persona_tint(dark: bool, persona_color: &str, system: Color) -> Self {
+        let base = if dark { DARK } else { LIGHT };
+        let t = accent_rgba(persona_color).map_or(base, |c| base.tinted(dark, c));
+        Self::build(dark, t, persona_color, system)
+    }
+
+    fn build(dark: bool, t: Tokens, accent: &str, system: Color) -> Self {
+        let accent = accent_rgba(accent).map(Rgba::color).unwrap_or(system);
         Theme {
             dark,
             accent,
@@ -358,6 +438,45 @@ mod tests {
         let light = failures(&LIGHT);
         let dark = failures(&DARK);
         assert!(light.is_empty() && dark.is_empty(), "light: {light:?}\ndark: {dark:?}");
+    }
+
+    #[test]
+    fn every_persona_color_meets_wcag_contrast_on_the_tinted_toolbar_and_chip() {
+        for (name, accent) in ACCENTS {
+            for (mode, dark, base) in [("light", false, LIGHT), ("dark", true, DARK)] {
+                let t = base.tinted(dark, accent);
+                let bad = failures(&t);
+                assert!(bad.is_empty(), "{name} ({mode}): {bad:?}");
+                // Active top tab: primary text over tinted tab_active on the tinted window.
+                let window = over(t.tint, [t.behind.0, t.behind.1, t.behind.2].map(f64::from));
+                let active_tab = over(t.tab_active, window);
+                let tab_ratio = ratio(over(t.text, active_tab), active_tab);
+                assert!(tab_ratio >= 4.5, "{name} ({mode}) text on active tab: {tab_ratio:.2} (min 4.5)");
+                // Sidebar active tab: primary text over accent@0.24 on the sidebar panel.
+                let panel = over(t.panel, window);
+                let vtab = over(Rgba(accent.0, accent.1, accent.2, 0.24), panel);
+                let vtab_ratio = ratio(over(t.text, vtab), vtab);
+                assert!(vtab_ratio >= 4.5, "{name} ({mode}) text on sidebar active tab: {vtab_ratio:.2} (min 4.5)");
+                // Persona chip inside the address field: ink over accent@0.14 on the field.
+                let field = over(t.field, window);
+                let chip = over(Rgba(accent.0, accent.1, accent.2, 0.14), field);
+                let ink = persona_ink(name, dark);
+                let chip_ratio = ratio(over(ink, chip), chip);
+                assert!(chip_ratio >= 4.5, "{name} ({mode}) chip ink: {chip_ratio:.2} (min 4.5)");
+                // Persona icon on the HUD (address field) and sidebar section header (panel).
+                let hud_ratio = ratio(over(ink, field), field);
+                assert!(hud_ratio >= 4.5, "{name} ({mode}) hud icon ink: {hud_ratio:.2} (min 4.5)");
+                let rail_chip = over(Rgba(accent.0, accent.1, accent.2, 0.14), panel);
+                let rail_ratio = ratio(over(ink, rail_chip), rail_chip);
+                assert!(rail_ratio >= 4.5, "{name} ({mode}) rail icon ink: {rail_ratio:.2} (min 4.5)");
+                // Start Page persona pill (start.html): ink over accent wash on #f5f5f7 / #1c1c1e.
+                let start_base = if dark { [28.0, 28.0, 30.0] } else { [245.0, 245.0, 247.0] };
+                let start_wash = over(Rgba(accent.0, accent.1, accent.2, if dark { 0.11 } else { 0.14 }), start_base);
+                let start_pill = over(Rgba(accent.0, accent.1, accent.2, if dark { 0.18 } else { 0.13 }), start_wash);
+                let start_ratio = ratio(over(ink, start_pill), start_pill);
+                assert!(start_ratio >= 4.5, "{name} ({mode}) start page pill ink: {start_ratio:.2} (min 4.5)");
+            }
+        }
     }
 
     #[test]
