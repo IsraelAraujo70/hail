@@ -547,9 +547,19 @@ fn general(ui: &Ui, t: &Theme) -> El {
         .pb(14.0)
         .child(choice(t, "top", tr("settings.tabs.top"), layout == "top", mini_window(bg, bar, page, line, t.accent, false), |ui, tx| ui.set_pref("layout", json!("top"), tx)))
         .child(choice(t, "side", tr("settings.tabs.side"), layout == "side", mini_window(bg, bar, page, line, t.accent, true), |ui, tx| ui.set_pref("layout", json!("side"), tx)));
+    let restore = setting(
+        t,
+        "restore-tabs-row",
+        tr("settings.tabs.restore"),
+        Some(tr("settings.tabs.restore_caption")),
+        switch(t, "restore-tabs-switch", ui.prefs.restore_tabs, |ui, tx| {
+            let v = !ui.prefs.restore_tabs;
+            ui.set_pref("restore_tabs", json!(v), tx);
+        }),
+    );
     col()
         .child(heading(t, tr("settings.tabs.heading")))
-        .child(group(t, "g-tabs", vec![pics]))
+        .child(group(t, "g-tabs", vec![pics, restore]))
         .child(note(t, tr("settings.tabs.note")))
         .child(heading(t, tr("settings.language.heading")))
         .child(group(t, "g-language", vec![language_row(ui, t)]))
@@ -1759,6 +1769,21 @@ mod tests {
     }
 
     #[test]
+    fn general_toggles_restore_tabs_setting() {
+        let mut r = rt(Pane::General);
+        assert!(r.state.prefs.restore_tabs, "remembering open tabs starts enabled");
+        assert!(r.find("restore-tabs-switch").is_some());
+        r.click("restore-tabs-switch");
+        r.frame(0.1);
+        assert!(!r.state.prefs.restore_tabs);
+        assert!(!r.state.shared.config().restore_tabs);
+        r.click("restore-tabs-switch");
+        r.frame(0.2);
+        assert!(r.state.prefs.restore_tabs);
+        assert!(r.state.shared.config().restore_tabs);
+    }
+
+    #[test]
     fn every_pane_is_drawn_in_portuguese_without_a_word_of_english_left_in_its_labels() {
         crate::i18n::apply("pt");
         for pane in PANES.map(|(p, _)| p) {
@@ -1917,5 +1942,47 @@ mod tests {
         r.click("conv-clear-yes");
         r.frame(0.4);
         assert!(r.state.shared.memory.lock().unwrap().sessions.is_empty() && r.state.log.is_empty());
+    }
+
+    #[test]
+    fn switching_to_google_selects_its_default_models_and_key_field() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-prov");
+        r.frame(0.1);
+        r.resolve_popup(Some("google")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "google");
+        assert_eq!(r.state.prefs.model, "gemini-3.5-flash-lite");
+        assert!(r.find("a-cred-key").is_some(), "the Gemini API key input is shown");
+
+        r.state.settings.pane = Pane::Voice;
+        r.frame(0.3);
+        r.click("v-prov");
+        r.frame(0.4);
+        r.resolve_popup(Some("google")).unwrap();
+        r.frame(0.5);
+        assert_eq!(r.state.prefs.voice_provider, "google");
+        assert_eq!(r.state.prefs.voice_model, "gemini-4-live");
+    }
+
+    #[test]
+    fn switching_to_antigravity_uses_acp_and_local_speech_without_api_key() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-prov");
+        r.frame(0.1);
+        r.resolve_popup(Some("antigravity")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "antigravity");
+        assert_eq!(r.state.prefs.model, "gemini-4-hydrogen-low");
+        assert!(r.find("a-cred-key").is_none(), "Antigravity uses agy CLI login, not an API key");
+
+        r.state.settings.pane = Pane::Voice;
+        r.frame(0.3);
+        r.click("v-prov");
+        r.frame(0.4);
+        r.resolve_popup(Some("antigravity")).unwrap();
+        r.frame(0.5);
+        assert_eq!(r.state.prefs.voice_provider, "antigravity");
+        assert_eq!(r.state.prefs.voice_model, "handy-computer/parakeet-unified-en-0.6b-gguf");
     }
 }

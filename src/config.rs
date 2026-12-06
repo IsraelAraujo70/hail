@@ -62,6 +62,8 @@ pub struct Config {
     /// second each); off, it acts at once and only the page's glow shows it has the page.
     pub show_cursor: bool,
     pub auto_update: bool,
+    /// Reopen the tabs that were open when Hail last quit.
+    pub restore_tabs: bool,
     /// The language of Hail's own interface: "auto" (the macOS language), "en" or "pt".
     pub language: String,
     /// The identities a tab can belong to, in the order the sidebar and menus list them. Never
@@ -91,6 +93,7 @@ impl Default for Config {
             mic_paused: false,
             show_cursor: true,
             auto_update: true,
+            restore_tabs: true,
             language: "auto".into(),
             personas: vec![Persona::personal()],
         }
@@ -237,6 +240,7 @@ impl Config {
             "mic_paused" if b.is_some() => self.mic_paused = b.unwrap(),
             "show_cursor" if b.is_some() => self.show_cursor = b.unwrap(),
             "auto_update" if b.is_some() => self.auto_update = b.unwrap(),
+            "restore_tabs" if b.is_some() => self.restore_tabs = b.unwrap(),
             "language" if value.as_str().is_some_and(|l| crate::i18n::SETTINGS.contains(&l)) => self.language = s().unwrap(),
             _ => {}
         }
@@ -316,6 +320,19 @@ mod tests {
         assert_eq!(serde_json::to_value(&c).unwrap()["language"], "pt", "it is saved in config.json");
         c.set("language", &json!("auto"));
         assert_eq!(c.language, "auto");
+    }
+
+    #[test]
+    fn restore_tabs_defaults_to_on_and_accepts_only_booleans() {
+        let mut c = parse("{}");
+        assert!(c.restore_tabs, "an old config file remembers open tabs by default");
+        c.set("restore_tabs", &json!(false));
+        assert!(!c.restore_tabs);
+        c.set("restore_tabs", &json!("yes"));
+        assert!(!c.restore_tabs);
+        assert_eq!(serde_json::to_value(&c).unwrap()["restore_tabs"], false);
+        c.set("restore_tabs", &json!(true));
+        assert!(c.restore_tabs);
     }
 
     #[test]
