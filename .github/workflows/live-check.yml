@@ -1,0 +1,74 @@
+name: Live check
+
+# Builds a ref, launches the bundled app on a real macOS runner and runs one scenario from
+# scripts/live/, recording the screen. Dispatch it with scripts/live-check.sh <scenario> [ref].
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA of Hail to build
+        default: main
+      scenario:
+        description: What to do with the app (scripts/live/<scenario>.sh)
+        type: choice
+        options: [smoke, sidebar, settings, assistant, url]
+        default: smoke
+  # Lets another workflow run a scenario, the same way the dispatch does.
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: main
+      scenario:
+        type: string
+        default: smoke
+    secrets:
+      OPENROUTER_API_KEY:
+        required: false
+
+jobs:
+  live:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      # The scenarios come from the ref this workflow was dispatched on, so an old ref can be checked
+      # with today's scripts; the app comes from the input.
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: hail
+
+      - name: Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hail
+
+      - name: Build and bundle Hail
+        working-directory: hail
+        run: |
+          echo "building $(git rev-parse HEAD) (${{ inputs.ref }})"
+          scripts/bundle-macos.sh
+
+      - name: Run the scenario
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          OPENROUTER_API_KEY: ${{ inputs.scenario == 'assistant' && secrets.OPENROUTER_API_KEY || '' }}
+        run: |
+          set -o pipefail
+          APP="$PWD/hail/dist/Hail.app" OUT="$PWD/live-out" WAVS="$PWD/hail/tests/fixtures" \
+            "tools/scripts/live/$SCENARIO.sh" 2>&1 | tee -a live-out.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-${{ inputs.scenario }}
+          path: |
+            live-out/
+            live-out.log
+          if-no-files-found: warn
