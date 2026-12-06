@@ -12,11 +12,12 @@ use crate::memory::{self, Skill, Store};
 use crate::providers::ChatProvider;
 
 /// One open tab as the agent sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabInfo {
     pub title: String,
     pub url: String,
     pub persona: String,
+    pub pinned: bool,
 }
 
 /// What `Browser::fill_login` did.
@@ -58,7 +59,7 @@ Rules:
   - \"switch to Work\" / \"show my work stuff\" → switch_persona(persona=\"Work\", finish=true).
   - \"which account is this?\" → answer with say naming this tab's persona and, when the page shows a signed-in account, that account (e.g. \"Work. You're signed in to Gmail as ana@acme.com.\").
   - \"create a work persona\" → new_persona(name=\"Work\", finish=true) to open Settings → Personas with the name filled in; never invent a persona outside the enum.
-- Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
+- Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab; \"pin this\" / \"unpin this\" → pin_tab with on=true or on=false. A plain \"open X\" stays in the current tab.
 
 Forms (data entry by voice):
 - The user dictates fields, one or several per sentence, usually as field name + value: \"issue number twelve\", \"grade nine point eight, price twenty five\". Match each field by its label and fill it with type_text; several fields in one sentence means several type_text calls in the same response, all with finish=true (unless the sentence also says next/save, below). A whole record in one sentence (\"title code fan two, issue twelve, grade nine point eight, price twenty five, next\") is one request: fill everything it names, then save because it said next. Save ONLY when the user said next/save/submit; a sentence that only dictates fields never saves, the user may still be checking them.
@@ -115,6 +116,8 @@ pub fn tools(personas: &[String]) -> Value {
         action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
         action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
         action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
+        action("pin_tab", "Pin or unpin the current tab in its persona. Pinned tabs stay across relaunches and ⌘W.",
+          json!({"on": {"type": "boolean", "description": "true to pin the current tab, false to unpin it"}}), &["on"]),
         action("open_in_persona", "Open a URL (or the current page when url is omitted) in a tab of the chosen persona. Set move=true to close the current tab after reopening its page there (\"move this tab to …\").",
           json!({"persona": persona_param("target persona"),
                  "url": {"type": "string", "description": "URL to open; omit to reopen the current page"},
@@ -160,7 +163,7 @@ pub trait Browser {
     /// Adds a line to the assistant conversation (role: step, done, said, ask, error, note).
     fn log(&self, role: &str, text: &str);
     fn speak(&self, text: &str);
-    /// Title, URL and persona of every tab, and the index of the current one.
+    /// Title, URL, persona and pin state of every tab, and the index of the current one.
     fn tabs(&self) -> (Vec<TabInfo>, usize);
     /// Names of every existing persona, in order.
     fn personas(&self) -> Vec<String>;
@@ -168,6 +171,8 @@ pub trait Browser {
     /// Switches to the tab at this 0-based position.
     fn switch_tab(&self, index: usize);
     fn close_tab(&self, index: Option<usize>);
+    /// Pins (`on = true`) or unpins (`on = false`) the current tab in its persona.
+    fn pin_tab(&self, on: bool) -> String;
     /// Opens `url` (or the current page when None) in `persona`. When `close_current` is true,
     /// closes the previous tab once the new one opens.
     fn open_in_persona(&self, persona: &str, url: Option<&str>, close_current: bool) -> String;
@@ -254,14 +259,15 @@ impl Agent {
             }
         };
         let several_personas = personas.len() > 1;
-        let tabs = if tabs.len() > 1 {
+        let tabs = if tabs.len() > 1 || tabs.iter().any(|t| t.pinned) {
             let list: Vec<String> = tabs
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
                     let title = if t.title.is_empty() { "Untitled" } else { &t.title };
+                    let pin = if t.pinned { "[pinned] " } else { "" };
                     let p = if several_personas && !t.persona.is_empty() { format!(" [{}]", t.persona) } else { String::new() };
-                    format!("{}. {} — {}{}{}", i + 1, title, t.url, p, if i == current { " (current)" } else { "" })
+                    format!("{}. {}{} — {}{}{}", i + 1, pin, title, t.url, p, if i == current { " (current)" } else { "" })
                 })
                 .collect();
             format!("Tabs:\n{}\n", list.join("\n"))
@@ -584,6 +590,10 @@ impl Agent {
                 browser.close_tab(n);
                 "closed the tab".into()
             }
+            "pin_tab" => {
+                let on = args["on"].as_bool().unwrap_or(true);
+                browser.pin_tab(on)
+            }
             "open_in_persona" => {
                 let persona = text("persona");
                 let persona = persona.trim();
@@ -782,7 +792,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Agent, Browser, Outcome};
+    use super::{Agent, Browser, Outcome, TabInfo};
     use crate::providers::ChatProvider;
 
     /// A model that always clicks the first element, finishing the request with it or not.
@@ -837,7 +847,7 @@ mod tests {
         }
         fn speak(&self, _: &str) {}
         fn tabs(&self) -> (Vec<super::TabInfo>, usize) {
-            (vec![super::TabInfo { title: "Example".into(), url: "https://www.example.com/form".into(), persona: "Personal".into() }], 0)
+            (vec![super::TabInfo { title: "Example".into(), url: "https://www.example.com/form".into(), persona: "Personal".into(), pinned: false }], 0)
         }
         fn personas(&self) -> Vec<String> {
             vec!["Personal".into()]
@@ -845,6 +855,10 @@ mod tests {
         fn new_tab(&self, _: Option<&str>) {}
         fn switch_tab(&self, _: usize) {}
         fn close_tab(&self, _: Option<usize>) {}
+        fn pin_tab(&self, on: bool) -> String {
+            self.log.borrow_mut().push(format!("pin_tab({on})"));
+            if on { "pinned the tab".into() } else { "unpinned the tab".into() }
+        }
         fn open_in_persona(&self, _: &str, _: Option<&str>, _: bool) -> String {
             String::new()
         }
@@ -1156,7 +1170,7 @@ mod tests {
             self.spoken.borrow_mut().push(text.to_owned());
         }
         fn tabs(&self) -> (Vec<super::TabInfo>, usize) {
-            (self.tabs.iter().map(|t| super::TabInfo { title: t.0.clone(), url: t.1.clone(), persona: t.3.clone() }).collect(), *self.active.borrow())
+            (self.tabs.iter().map(|t| super::TabInfo { title: t.0.clone(), url: t.1.clone(), persona: t.3.clone(), pinned: false }).collect(), *self.active.borrow())
         }
         fn personas(&self) -> Vec<String> {
             vec!["Personal".into(), "Work".into()]
@@ -1166,6 +1180,9 @@ mod tests {
             *self.active.borrow_mut() = index;
         }
         fn close_tab(&self, _: Option<usize>) {}
+        fn pin_tab(&self, _: bool) -> String {
+            String::new()
+        }
         fn open_in_persona(&self, _: &str, _: Option<&str>, _: bool) -> String {
             "opened".into()
         }
@@ -1260,8 +1277,8 @@ mod tests {
     impl PersonaBrowser {
         fn new(active_persona: &str) -> Self {
             let tabs = vec![
-                super::TabInfo { title: "Home".into(), url: "https://mail.google.com/login".into(), persona: "Personal".into() },
-                super::TabInfo { title: "Inbox - ana@acme.com - Gmail".into(), url: "https://mail.google.com/login".into(), persona: "Work".into() },
+                super::TabInfo { title: "Home".into(), url: "https://mail.google.com/login".into(), persona: "Personal".into(), pinned: false },
+                super::TabInfo { title: "Inbox - ana@acme.com - Gmail".into(), url: "https://mail.google.com/login".into(), persona: "Work".into(), pinned: false },
             ];
             let active = if active_persona == "Work" { 1 } else { 0 };
             let acct = |u: &str, p: &str| crate::vault::Account {
@@ -1331,7 +1348,7 @@ mod tests {
         fn new_tab(&self, url: Option<&str>) {
             let cur_p = self.tabs.borrow()[*self.active.borrow()].persona.clone();
             let mut tabs = self.tabs.borrow_mut();
-            tabs.push(super::TabInfo { title: "New".into(), url: url.unwrap_or("vb://start/").into(), persona: cur_p });
+            tabs.push(super::TabInfo { title: "New".into(), url: url.unwrap_or("vb://start/").into(), persona: cur_p, pinned: false });
             *self.active.borrow_mut() = tabs.len() - 1;
         }
         fn switch_tab(&self, index: usize) {
@@ -1346,13 +1363,16 @@ mod tests {
                 *a = len.saturating_sub(1);
             }
         }
+        fn pin_tab(&self, _: bool) -> String {
+            String::new()
+        }
         fn open_in_persona(&self, persona: &str, url: Option<&str>, close_current: bool) -> String {
             let Some(canonical) = self.personas.iter().find(|p| p.eq_ignore_ascii_case(persona)).cloned() else {
                 return format!("error: there is no persona “{persona}”");
             };
             let old_idx = *self.active.borrow();
             let target_url = url.map(str::to_owned).unwrap_or_else(|| self.tabs.borrow()[old_idx].url.clone());
-            self.tabs.borrow_mut().push(super::TabInfo { title: canonical.clone(), url: target_url.clone(), persona: canonical.clone() });
+            self.tabs.borrow_mut().push(super::TabInfo { title: canonical.clone(), url: target_url.clone(), persona: canonical.clone(), pinned: false });
             let new_idx = self.tabs.borrow().len() - 1;
             *self.active.borrow_mut() = new_idx;
             if close_current {
@@ -1699,5 +1719,64 @@ mod tests {
             assert!(samples.len() >= crate::audio::RATE as usize, "{name}: too short ({} samples)", samples.len());
             assert!(crate::audio::Vad::rms(&samples) > 0.01, "{name}: appears silent");
         }
+    }
+
+    #[test]
+    fn pin_tab_tool_pins_and_unpins_and_page_state_marks_pinned_tabs() {
+        let all_tools = super::tools(&["Personal".into()]);
+        let pin_tool = all_tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "pin_tab").expect("pin_tab tool exists");
+        assert_eq!(pin_tool["function"]["parameters"]["required"], json!(["on", "finish"]));
+
+        let (model, _) = script(vec![
+            vec![call("pin_tab", json!({"on": true, "finish": true}))],
+            vec![call("pin_tab", json!({"on": false, "finish": true}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let (outcome, log, _) = go(&mut agent, "pin this");
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Pinned the tab"));
+        assert!(log.iter().any(|e| e == "pin_tab(true)"), "{log:?}");
+
+        let (outcome, log, _) = go(&mut agent, "unpin this");
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Unpinned the tab"));
+        assert!(log.iter().any(|e| e == "pin_tab(false)"), "{log:?}");
+
+        struct PinnedBrowser;
+        impl Browser for PinnedBrowser {
+            fn eval(&self, _: &str) -> Result<Value, String> {
+                Ok(json!({"url": "https://mail.google.com/", "title": "Gmail", "scroll": "0/0", "elements": [], "notes": [], "text": ""}))
+            }
+            fn navigate(&self, _: &str) {}
+            fn settle(&self) {}
+            fn wait_if_loading(&self) {}
+            fn status(&self, _: &str, _: &str) {}
+            fn log(&self, _: &str, _: &str) {}
+            fn speak(&self, _: &str) {}
+            fn tabs(&self) -> (Vec<TabInfo>, usize) {
+                (
+                    vec![
+                        TabInfo { title: "Gmail".into(), url: "https://mail.google.com/".into(), persona: "Personal".into(), pinned: true },
+                        TabInfo { title: "Hacker News".into(), url: "https://news.ycombinator.com/".into(), persona: "Personal".into(), pinned: false },
+                    ],
+                    0,
+                )
+            }
+            fn personas(&self) -> Vec<String> { vec!["Personal".into()] }
+            fn new_tab(&self, _: Option<&str>) {}
+            fn switch_tab(&self, _: usize) {}
+            fn close_tab(&self, _: Option<usize>) {}
+            fn pin_tab(&self, _: bool) -> String { String::new() }
+            fn open_in_persona(&self, _: &str, _: Option<&str>, _: bool) -> String { String::new() }
+            fn switch_persona(&self, _: &str) -> String { String::new() }
+            fn fill_login(&self, _: Option<&str>, _: Option<&str>, _: bool) -> super::FillOutcome { super::FillOutcome::Message(String::new()) }
+            fn pending_fill(&self) -> Option<(String, bool)> { None }
+            fn answer_fill(&self, _: crate::fill::CrossAnswer) -> Option<String> { None }
+            fn open_new_persona_settings(&self, _: Option<&str>) -> String { String::new() }
+            fn lock_passwords(&self) -> String { String::new() }
+            fn acting(&self, _: bool) {}
+            fn hands_off(&self) {}
+        }
+        let state = Agent::page_state(&PinnedBrowser);
+        assert!(state.contains("1. [pinned] Gmail — https://mail.google.com/ (current)"), "{state}");
+        assert!(state.contains("2. Hacker News — https://news.ycombinator.com/"), "{state}");
     }
 }

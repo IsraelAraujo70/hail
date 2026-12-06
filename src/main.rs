@@ -68,7 +68,7 @@ pub struct Shared {
     /// The agent is working on a request.
     pub working: AtomicBool,
     pub loading: AtomicBool,
-    /// Title, URL and persona of each tab and the active index, for the agent.
+    /// Title, URL, persona and pin state of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<agent::TabInfo>, usize)>,
     /// Origins with a saved password and the personas that have one there (no passwords, no
     /// usernames), so page loads never touch the Keychain.
@@ -255,6 +255,14 @@ impl Browser for PageHandle {
 
     fn close_tab(&self, index: Option<usize>) {
         self.0.ui(move |ui, _| ui.close(index.unwrap_or(ui.active)));
+    }
+
+    fn pin_tab(&self, on: bool) -> String {
+        let (tx, rx) = mpsc::channel();
+        self.0.ui(move |ui, _| {
+            let _ = tx.send(ui.pin_active(on));
+        });
+        self.ask_ui(rx, Duration::from_secs(5)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
     fn open_in_persona(&self, persona: &str, url: Option<&str>, close_current: bool) -> String {
@@ -886,8 +894,9 @@ fn main() {
             }
         });
     // A simulated run (tests, CI) or VOICE_BROWSER_BACKGROUND=1 opens without taking focus from
-    // the app you're working in.
-    if simulating || std::env::var_os("VOICE_BROWSER_BACKGROUND").is_some() {
+    // the app you're working in, and must not read or write the real tabs.json.
+    let background = session::is_background();
+    if simulating || background {
         app = app.open_inactive();
     }
     let handle = app.handle();
@@ -906,7 +915,7 @@ fn main() {
         let s = shared.clone();
         std::thread::spawn(move || agent_thread(s, cmd_rx, idle_tx));
     }
-    app = app.init(move || Ui::new(init_shared, simulating, suggest));
+    app = app.init(move || Ui::new(init_shared, simulating, background, suggest));
     app.on_window(move |window| {
         web::attach(window);
         // Lock external password sources immediately on macOS sleep or screen lock.
@@ -934,24 +943,21 @@ fn main() {
                     ui.set_status(tr_with("mic.unavailable", &[("error", e)]), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
-                let saved = (!ui.simulating && ui.prefs.restore_tabs).then(session::Session::load).flatten();
+                let ephemeral = ui.ephemeral();
+                let saved = (!ephemeral).then(session::TabsState::load).flatten();
                 let first_launch_empty = !config::Config::exists() && saved.is_none() && settings::is_empty_hail(&ui.prefs, &ui.shared.library);
-                // Restored tabs come first, in order: each reopens in the persona it was in.
-                let restored = saved.clone().filter(|s| !s.tabs.is_empty());
-                let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, ui.simulating, saved);
-                let first = ui.active_persona();
-                let mut active_id = None;
-                for (i, u) in startup.into_iter().enumerate() {
-                    let persona = restored.as_ref().and_then(|s| s.persona(i)).map_or(first.clone(), str::to_owned);
-                    if ui.open_tab_in(Some(u), &persona, false, tx) && i == active {
-                        active_id = Some(ui.active_id());
-                    }
-                }
-                // Tabs sit in their persona's section, so the one to show is found by id, not slot.
-                let at = active_id.and_then(|id| ui.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
-                ui.select(at.min(ui.tabs.len().saturating_sub(1)));
-                ui.session_ready = true;
-                ui.save_session();
+                let personas: Vec<String> = ui.prefs.personas.iter().map(|p| p.id.clone()).collect();
+                let default_persona = ui.prefs.first_persona().id.clone();
+                let (plan, active) = session::startup_plan(
+                    urls,
+                    std::mem::take(&mut ui.launch_urls),
+                    ui.prefs.restore_tabs,
+                    ephemeral,
+                    &personas,
+                    &default_persona,
+                    saved,
+                );
+                ui.restore_tabs(plan, active);
                 ui.set_mode();
                 ui.register_hotkey();
                 updater::confirm_current_start();

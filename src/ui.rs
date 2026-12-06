@@ -111,7 +111,13 @@ pub struct Tab {
     /// The persona the tab belongs to, for its whole life (`Persona::id`).
     pub persona: String,
     pub url: String,
+    /// For pinned tabs: the URL it was pinned at (restored on ⌘W / "Return to Pinned URL").
+    pub home_url: String,
     pub title: String,
+    /// Whether this tab is pinned in its persona.
+    pub pinned: bool,
+    /// Whether this tab's webview has been created (lazy tabs start false until first shown).
+    pub loaded: bool,
     /// The load line under the address field, which also knows whether the page is loading.
     pub line: load::Line,
     /// The page's icon URL, once it has loaded.
@@ -223,6 +229,8 @@ pub struct Ui {
     pub level: f32,
     pub mic_error: Option<String>,
     pub simulating: bool,
+    /// Launched with `VOICE_BROWSER_BACKGROUND`: must not read or write the real `tabs.json`.
+    pub background: bool,
     pub heard: String,
     pub hud: Hud,
     hotkey: Option<rune::ShortcutId>,
@@ -255,10 +263,15 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(shared: Arc<Shared>, simulating: bool, suggest: OverlayHandle<Suggest>) -> Self {
-        let mut ui = Ui { simulating, suggest: Some(suggest), tabs: Vec::new(), next_id: 1, ..Ui::with_shared(shared) };
+    pub fn new(shared: Arc<Shared>, simulating: bool, background: bool, suggest: OverlayHandle<Suggest>) -> Self {
+        let mut ui = Ui { simulating, background, suggest: Some(suggest), tabs: Vec::new(), next_id: 1, ..Ui::with_shared(shared) };
         ui.refresh_favorites();
         ui
+    }
+
+    /// True for `--simulate` and `VOICE_BROWSER_BACKGROUND` runs, which must not read or write `tabs.json`.
+    pub fn ephemeral(&self) -> bool {
+        self.simulating || self.background
     }
 
     fn with_shared(shared: Arc<Shared>) -> Self {
@@ -288,6 +301,7 @@ impl Ui {
             level: 0.0,
             mic_error: None,
             simulating: true,
+            background: false,
             heard: String::new(),
             hud: Hud::Hidden,
             hotkey: None,
@@ -525,9 +539,14 @@ impl Ui {
                 return;
             }
         }
+        let had_mic = self.tabs.iter().any(|t| t.persona == id && t.capture.microphone);
+        let active_id = self.active_id();
         let doomed: Vec<u64> = self.tabs.iter().filter(|t| t.persona == id).map(|t| t.id).collect();
-        for tab in doomed {
-            close_id(self, tab);
+        for tab_id in doomed {
+            if self.tab_drag.is_some_and(|g| g.id == tab_id) {
+                self.tab_drag = None;
+            }
+            web::remove(tab_id);
         }
         self.last_tab.remove(id);
         {
@@ -536,7 +555,20 @@ impl Ui {
                 *pending = None;
             }
         }
+        self.tabs.retain(|t| t.persona != id);
+        if had_mic {
+            self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
+        }
+        let next = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .or_else(|| self.tabs.iter().position(|t| !t.pinned))
+            .or_else(|| self.tabs.iter().position(|t| t.loaded))
+            .unwrap_or(0);
+        self.select(next.min(self.tabs.len().saturating_sub(1)));
         self.edit_personas(|list| list.retain(|p| p.id != id), tx);
+        self.save_session();
         if self.settings.login_persona.as_deref() == Some(id) {
             self.settings.login_persona = None;
         }
@@ -567,14 +599,15 @@ impl Ui {
     }
 
     /// Reopens the active tab's page in `persona` (a tab's persona never changes): a new tab there,
-    /// and this one closes. Returns true when a new tab was opened.
+    /// and this one closes unless it's pinned (a pin never moves between personas).
+    /// Returns true when a new tab was opened.
     pub fn reopen_in(&mut self, persona: &str, tx: &mut Tx) -> bool {
         let Some(t) = self.active_tab() else { return false };
         if t.persona == persona {
             return false;
         }
-        let (old, url) = (t.id, web::current_url(t.id).unwrap_or_else(|| t.url.clone()));
-        if self.open_tab_in(Some(url), persona, false, tx) {
+        let (old, pinned, url) = (t.id, t.pinned, web::current_url(t.id).unwrap_or_else(|| t.url.clone()));
+        if self.open_tab_in(Some(url), persona, false, tx) && !pinned {
             close_id(self, old);
             if self.several_personas() {
                 let p = self.persona(persona);
@@ -661,8 +694,8 @@ impl Ui {
         tx.quit();
     }
 
-    /// Snapshot of currently open tabs for session restore.
-    pub fn session_snapshot(&self) -> session::Session {
+    /// Snapshot of current pins and open tabs for `tabs.json`.
+    pub fn session_snapshot(&self) -> session::TabsState {
         let urls: Vec<String> = self
             .tabs
             .iter()
@@ -671,21 +704,97 @@ impl Ui {
                 _ => t.url.clone(),
             })
             .collect();
-        let entries = urls.iter().map(String::as_str).zip(self.tabs.iter().map(|t| t.persona.as_str()));
-        session::Session::from_entries(entries, self.active)
+        let entries = self.tabs.iter().zip(urls.iter()).map(|(t, url)| session::TabEntry {
+            persona: &t.persona,
+            pinned: t.pinned,
+            url: url.as_str(),
+            home_url: &t.home_url,
+            title: &t.title,
+            icon: &t.icon,
+        });
+        session::TabsState::from_entries(entries, self.active, self.prefs.restore_tabs)
     }
 
     pub fn save_session(&self) {
-        if self.simulating || !self.session_ready || !self.prefs.restore_tabs {
+        if self.ephemeral() || !self.session_ready {
             return;
         }
         let s = self.session_snapshot();
-        if !s.tabs.is_empty() {
+        if s.is_empty() {
+            session::clear();
+        } else {
             let _ = s.save();
         }
     }
 
+    /// Populates startup tabs lazily (without creating webviews yet), then materializes only `active`.
+    pub fn restore_tabs(&mut self, plan: Vec<session::RestoredTab>, active: usize) {
+        let mut icons_to_fetch = Vec::new();
+        for item in plan {
+            let id = self.next_id;
+            self.next_id += 1;
+            let persona = self.persona(&item.persona).id.clone();
+            let icon = if !item.icon.is_empty() {
+                item.icon
+            } else if item.pinned {
+                favicon_url(&item.url)
+            } else {
+                String::new()
+            };
+            if !icon.is_empty() {
+                icons_to_fetch.push(icon.clone());
+            }
+            self.tabs.push(Tab {
+                id,
+                persona,
+                url: item.url,
+                home_url: item.home_url,
+                title: item.title,
+                pinned: item.pinned,
+                loaded: false,
+                icon,
+                zoom: 1.0,
+                ..Tab::default()
+            });
+        }
+        if self.tabs.is_empty() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let persona = self.prefs.first_persona().id.clone();
+            self.tabs.push(Tab { id, persona, url: START.into(), zoom: 1.0, ..Tab::default() });
+        }
+        for icon in icons_to_fetch {
+            self.want_icon(&icon);
+        }
+        let at = active.min(self.tabs.len().saturating_sub(1));
+        self.select(at);
+        self.session_ready = true;
+        self.save_session();
+    }
+
     // ── Tabs ──────────────────────────────────────────────
+
+    /// Materializes the webview for tab `index` if it hasn't been created yet.
+    fn ensure_loaded(&mut self, index: usize) -> bool {
+        let Some(t) = self.tabs.get(index) else { return false };
+        if t.loaded {
+            return true;
+        }
+        let (id, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).clone());
+        match web::create(id, &url, &persona, &self.shared) {
+            Ok(()) => {
+                if let Some(t) = self.tabs.get_mut(index) {
+                    t.loaded = true;
+                    t.line.start(web::progress(id));
+                }
+                true
+            }
+            Err(_) => {
+                self.shared.loading.store(false, Ordering::Relaxed);
+                false
+            }
+        }
+    }
 
     /// Opens a tab in the active tab's persona.
     pub fn open_tab(&mut self, url: Option<String>, focus_address: bool, tx: &mut Tx) {
@@ -706,7 +815,7 @@ impl Ui {
             self.set_status(tr_with("status.tab_failed", &[("error", &e)]), Kind::Error, tx);
             return false;
         }
-        let mut tab = Tab { id, persona: persona.id.clone(), url, zoom: 1.0, ..Tab::default() };
+        let mut tab = Tab { id, persona: persona.id.clone(), url, loaded: true, zoom: 1.0, ..Tab::default() };
         tab.line.start(web::progress(id));
         let at = self.insert_index(&persona.id);
         self.tabs.insert(at, tab);
@@ -725,12 +834,155 @@ impl Ui {
         self.tabs.iter().rposition(|t| rank(&t.persona) <= r).map_or(0, |i| i + 1)
     }
 
+    /// Where a pin (or newly unpinned tab) of `persona` lands: immediately after `persona`'s
+    /// remaining pins, and after all tabs of earlier personas.
+    fn pin_boundary(&self, persona: &str) -> usize {
+        let rank = |id: &str| self.prefs.personas.iter().position(|p| p.id == id).unwrap_or(0);
+        let r = rank(persona);
+        self.tabs
+            .iter()
+            .rposition(|t| {
+                let tr = rank(&t.persona);
+                tr < r || (tr == r && t.pinned)
+            })
+            .map_or(0, |i| i + 1)
+    }
+
+    /// Pins (`on = true`) or unpins (`on = false`) the tab at `index` inside its own persona.
+    pub fn pin_tab(&mut self, index: usize, on: bool) -> Result<String, String> {
+        let Some(tab) = self.tabs.get(index) else {
+            return Err("no such tab".into());
+        };
+        let active_id = self.active_id();
+        let id = tab.id;
+        let persona = self.persona(&tab.persona).id.clone();
+        if on {
+            if tab.pinned {
+                return Ok("already pinned".into());
+            }
+            let url = web::current_url(id).filter(|u| !u.is_empty() && u != "about:blank").unwrap_or_else(|| tab.url.clone());
+            let Some(clean_url) = session::pinnable_url(&url) else {
+                return Err("only web pages (http or https) can be pinned".into());
+            };
+            let pin_count = self.tabs.iter().filter(|t| t.pinned && self.persona(&t.persona).id == persona).count();
+            if pin_count >= session::MAX_PINS_PER_PERSONA {
+                return Err(format!("this persona already has the maximum of {} pinned tabs", session::MAX_PINS_PER_PERSONA));
+            }
+            let mut t = self.tabs.remove(index);
+            t.pinned = true;
+            t.url = clean_url.clone();
+            t.home_url = clean_url;
+            if t.icon.is_empty() {
+                t.icon = favicon_url(&t.url);
+                let icon = t.icon.clone();
+                self.want_icon(&icon);
+            }
+            let at = self.pin_boundary(&persona);
+            self.tabs.insert(at, t);
+            if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+                self.active = i;
+            }
+            self.sync_tabs();
+            self.save_session();
+            Ok("pinned the tab".into())
+        } else {
+            if !tab.pinned {
+                return Ok("the tab isn't pinned".into());
+            }
+            let mut t = self.tabs.remove(index);
+            t.pinned = false;
+            t.home_url.clear();
+            let at = self.pin_boundary(&persona);
+            self.tabs.insert(at, t);
+            if let Some(i) = self.tabs.iter().position(|t| t.id == active_id) {
+                self.active = i;
+            }
+            self.sync_tabs();
+            self.save_session();
+            Ok("unpinned the tab".into())
+        }
+    }
+
+    /// Voice/assistant entry point for `pin_tab(on)`.
+    pub fn pin_active(&mut self, on: bool) -> String {
+        match self.pin_tab(self.active, on) {
+            Ok(msg) => msg,
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// Returns a pinned tab to its home URL.
+    pub fn return_pin_home(&mut self, index: usize) {
+        let Some(t) = self.tabs.get(index) else { return };
+        if !t.pinned || t.home_url.is_empty() {
+            return;
+        }
+        let home = t.home_url.clone();
+        let id = t.id;
+        let loaded = t.loaded;
+        if loaded {
+            if index == self.active {
+                self.load(&home);
+            } else {
+                web::with(id, |v| v.load_url(&home));
+                if let Some(t) = self.tabs.get_mut(index) {
+                    t.url = home;
+                    t.line.start(web::progress(id));
+                }
+            }
+        } else if let Some(t) = self.tabs.get_mut(index) {
+            t.url = home;
+        }
+        self.sync_tabs();
+        self.save_session();
+    }
+
+    /// Context menu for any tab or pin (top strip, sidebar, rail).
+    fn tab_context_menu(&mut self, id: u64, at: rune::PointerPress, tx: &mut Tx) {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let t = &self.tabs[index];
+        let persona = self.persona(&t.persona).id.clone();
+        let url = web::current_url(t.id).filter(|u| !u.is_empty() && u != "about:blank").unwrap_or_else(|| t.url.clone());
+        let mut menu = rune::PopupMenu::new();
+        if t.pinned {
+            menu = menu.item(rune::PopupItem::new("unpin", tr("tab.unpin")));
+            if !t.home_url.is_empty() && url != t.home_url {
+                menu = menu.item(rune::PopupItem::new("home", tr("tab.return_home")));
+            }
+            if t.loaded {
+                menu = menu.separator().item(rune::PopupItem::new("unload", tr("tab.unload")));
+            }
+        } else {
+            let pin_count = self.tabs.iter().filter(|tab| tab.pinned && self.persona(&tab.persona).id == persona).count();
+            let can_pin = session::pinnable_url(&url).is_some() && pin_count < session::MAX_PINS_PER_PERSONA;
+            menu = menu
+                .item(rune::PopupItem::new("pin", tr("tab.pin")).enabled(can_pin))
+                .separator()
+                .item(rune::PopupItem::new("close", tr("menu.close_tab")));
+        }
+        tx.popup_menu(menu, at, move |ui: &mut Ui, picked, _| {
+            let Some(idx) = ui.tabs.iter().position(|t| t.id == id) else { return };
+            match picked {
+                Some("pin") => {
+                    let _ = ui.pin_tab(idx, true);
+                }
+                Some("unpin") => {
+                    let _ = ui.pin_tab(idx, false);
+                }
+                Some("home") => ui.return_pin_home(idx),
+                Some("unload") | Some("close") => ui.close(idx),
+                _ => {}
+            }
+        });
+    }
+
     pub fn select(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
         }
         let changed = self.active != index;
         self.active = index;
+        self.ensure_loaded(index);
         let id = self.tabs[index].id;
         let pid = self.persona(&self.tabs[index].persona).id.clone();
         self.last_tab.insert(pid, id);
@@ -754,11 +1006,63 @@ impl Ui {
         if index >= self.tabs.len() {
             return;
         }
-        if self.tabs.len() == 1 {
-            self.load(START);
-            if let Some(t) = self.tabs.first_mut() {
+        if self.tabs[index].pinned {
+            // ⌘W on a pin leaves it and unloads its page; the pin stays.
+            let id = self.tabs[index].id;
+            let persona = self.tabs[index].persona.clone();
+            let had_mic = self.tabs[index].capture.microphone;
+            if self.tabs[index].loaded {
+                web::remove(id);
+            }
+            let t = &mut self.tabs[index];
+            t.loaded = false;
+            if !t.home_url.is_empty() && t.url != t.home_url {
+                t.url = t.home_url.clone();
+                t.title.clear();
+                t.icon = favicon_url(&t.home_url);
+            }
+            t.line = load::Line::default();
+            t.login = false;
+            t.zoom = 1.0;
+            t.capture = Capture::default();
+            if had_mic {
+                self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
+            }
+            if index == self.active {
+                let next = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, t)| *i != index && !t.pinned && t.persona == persona)
+                    .or_else(|| self.tabs.iter().enumerate().find(|(i, t)| *i != index && !t.pinned))
+                    .or_else(|| self.tabs.iter().enumerate().find(|(i, t)| *i != index && t.loaded))
+                    .map(|(i, _)| i);
+                if let Some(next) = next {
+                    self.select(next);
+                } else {
+                    let new_id = self.next_id;
+                    self.next_id += 1;
+                    let at = self.insert_index(&persona);
+                    self.tabs.insert(at, Tab { id: new_id, persona, url: START.into(), zoom: 1.0, ..Tab::default() });
+                    self.select(at);
+                }
+            }
+            self.sync_tabs();
+            self.save_session();
+            return;
+        }
+
+        let has_other_unpinned = self.tabs.iter().enumerate().any(|(i, t)| i != index && !t.pinned);
+        let has_loaded_pin = self.tabs.iter().enumerate().any(|(i, t)| i != index && t.pinned && t.loaded);
+        if !has_other_unpinned && !has_loaded_pin {
+            if index == self.active {
+                self.load(START);
+            }
+            if let Some(t) = self.tabs.get_mut(index) {
                 t.url = START.into();
                 t.title.clear();
+                t.icon.clear();
+                t.login = false;
             }
             self.sync_tabs();
             self.save_session();
@@ -774,12 +1078,31 @@ impl Ui {
                 *pending = None;
             }
         }
-        web::remove(closed.id);
+        if closed.loaded {
+            web::remove(closed.id);
+        }
         if closed.capture.microphone {
             // Its webview is gone without saying so; resume listening if it was the last holder.
             self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
         }
-        let next = if index < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+        let next = if index == self.active {
+            let candidate = if self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+            if self.tabs.get(candidate).is_some_and(|t| t.pinned && !t.loaded) {
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| !t.pinned)
+                    .or_else(|| self.tabs.iter().enumerate().find(|(_, t)| t.loaded))
+                    .map(|(i, _)| i)
+                    .unwrap_or(candidate)
+            } else {
+                candidate
+            }
+        } else if index < self.active {
+            self.active.saturating_sub(1)
+        } else {
+            self.active
+        };
         self.select(next.min(self.tabs.len() - 1));
         self.save_session();
     }
@@ -829,12 +1152,14 @@ impl Ui {
                     }
                     drag.active = true;
                 }
-                // A tab stays in its persona's section: its sign-ins can't move with it.
+                // A tab stays in its persona's section and its own group (pins among pins, tabs among tabs).
                 let persona = self.tabs[current].persona.clone();
-                let lo = self.tabs.iter().position(|t| t.persona == persona).unwrap_or(0);
-                let hi = self.tabs.iter().rposition(|t| t.persona == persona).unwrap_or(n - 1);
-                let pos = (drag.origin as f32 * drag.pitch + travel).clamp(lo as f32 * drag.pitch, hi as f32 * drag.pitch);
-                let target = (pos / drag.pitch).round().clamp(lo as f32, hi as f32) as usize;
+                let pinned = self.tabs[current].pinned;
+                let lo = self.tabs.iter().position(|t| t.persona == persona && t.pinned == pinned).unwrap_or(0);
+                let hi = self.tabs.iter().rposition(|t| t.persona == persona && t.pinned == pinned).unwrap_or(n - 1);
+                let span = (hi - lo) as f32 * drag.pitch;
+                let pos = ((drag.origin.saturating_sub(lo)) as f32 * drag.pitch + travel).clamp(0.0, span);
+                let target = lo + (pos / drag.pitch).round().clamp(0.0, (hi - lo) as f32) as usize;
                 if target != current {
                     self.move_tab(current, target);
                     // Animate the neighbor tab sliding into the vacated slot; the dragged tab
@@ -843,7 +1168,7 @@ impl Ui {
                 } else {
                     tx.instant();
                 }
-                drag.offset = pos - target as f32 * drag.pitch;
+                drag.offset = pos - (target - lo) as f32 * drag.pitch;
                 self.tab_drag = Some(drag);
             }
             Phase::Up => {
@@ -853,7 +1178,11 @@ impl Ui {
                 }
                 let Some(current) = self.tabs.iter().position(|t| t.id == id) else { return };
                 if d.cancelled() {
-                    let target = drag.origin.min(self.tabs.len().saturating_sub(1));
+                    let persona = self.tabs[current].persona.clone();
+                    let pinned = self.tabs[current].pinned;
+                    let lo = self.tabs.iter().position(|t| t.persona == persona && t.pinned == pinned).unwrap_or(0);
+                    let hi = self.tabs.iter().rposition(|t| t.persona == persona && t.pinned == pinned).unwrap_or(self.tabs.len().saturating_sub(1));
+                    let target = drag.origin.clamp(lo, hi);
                     self.move_tab(current, target);
                     tx.animated();
                 } else if drag.active {
@@ -871,7 +1200,7 @@ impl Ui {
         let list = self
             .tabs
             .iter()
-            .map(|t| agent::TabInfo { title: t.title.clone(), url: t.url.clone(), persona: self.persona(&t.persona).label() })
+            .map(|t| agent::TabInfo { title: t.title.clone(), url: t.url.clone(), persona: self.persona(&t.persona).label(), pinned: t.pinned })
             .collect();
         *self.shared.tabs.lock().unwrap() = (list, self.active);
     }
@@ -886,6 +1215,15 @@ impl Ui {
     /// mustn't pull the keys out of the field the user is typing the next request in.
     pub fn navigate(&mut self, url: &str) {
         self.shared.loading.store(true, Ordering::Relaxed);
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            if !t.loaded {
+                t.url = url.to_owned();
+                self.ensure_loaded(self.active);
+                self.sync_tabs();
+                self.save_session();
+                return;
+            }
+        }
         let id = self.active_id();
         web::with(id, |v| v.load_url(url));
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -1015,19 +1353,30 @@ impl Ui {
     }
 
     pub fn page_title(&mut self, id: u64, title: String) {
+        let mut save = false;
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             self.shared.library.lock().unwrap().get(&t.persona).title(&t.url, &title);
+            // Persist immediately while the page is loading or getting its first title; ignore
+            // idle title flashes (e.g. unread badges) until navigation, tab switch, or quit.
+            save = t.title != title && (t.title.is_empty() || t.loading());
             t.title = title;
         }
         self.sync_tabs();
+        if save {
+            self.save_session();
+        }
     }
 
     fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
         self.shared.library.lock().unwrap().get(&t.persona).set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
+        let first_icon = t.icon.is_empty() && !icon.is_empty();
         t.icon = icon.clone();
         t.login = login;
         self.want_icon(&icon);
+        if first_icon {
+            self.save_session();
+        }
     }
 
     /// The key button: hidden unless the page has a login form and either the tab's persona uses
@@ -1622,17 +1971,13 @@ impl Ui {
                     crate::refresh_menu(app);
                 }
                 // The Start Page is a web page: it takes its words when it loads.
-                for t in self.tabs.iter().filter(|t| t.url.starts_with(START)) {
+                for t in self.tabs.iter().filter(|t| t.loaded && t.url.starts_with(START)) {
                     web::with(t.id, |v| v.load_url(START));
                 }
             }
             "panel" => self.hide_hud(),
             "restore_tabs" => {
-                if self.prefs.restore_tabs {
-                    self.save_session();
-                } else if !self.simulating {
-                    session::clear();
-                }
+                self.save_session();
             }
             "hotkey" => {
                 self.register_hotkey();
@@ -2465,7 +2810,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         middle = middle.child(toolbar(ui, &t, sidebar_open, panel, chrome));
     }
     // The sidebar lists the tabs itself, so the strip only shows while it's closed.
-    if !sidebar_open && ui.visible_tab_indices().len() > 1 {
+    if !sidebar_open && (ui.visible_tab_indices().len() > 1 || ui.tabs.iter().any(|t| t.pinned)) {
         middle = middle.child(tab_strip(ui, &t));
     }
     let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
@@ -2960,13 +3305,61 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
     let mut strip = row().key("tabstrip").h(TABSTRIP_H).w_full().px(10.0).pb(6.0).center_y().window_drag();
     for (slot, (i, tab)) in shown.iter().enumerate() {
         let active = *i == ui.active;
-        if slot > 0 && Some(slot) != active_slot && Some(slot) != active_slot.map(|a| a + 1) {
-            strip = strip.child(el().key(format!("tsep{slot}")).w(1.0).h(14.0).fill(t.sep));
+        if slot > 0 {
+            let prev = shown[slot - 1].1;
+            let pins_to_tabs = prev.pinned && !tab.pinned;
+            if pins_to_tabs {
+                strip = strip.child(el().key(format!("tsep-pins-{slot}")).w(1.0).h(16.0).mx(4.0).fill(t.sep));
+            } else if !tab.pinned && Some(slot) != active_slot && Some(slot) != active_slot.map(|a| a + 1) {
+                strip = strip.child(el().key(format!("tsep{slot}")).w(1.0).h(14.0).fill(t.sep));
+            }
         }
         let id = tab.id;
         let title = tab_title(tab);
         let a11y_label = if several { tr_with("persona.tab_a11y", &[("title", &title), ("persona", &ui.persona(&tab.persona).label())]) } else { title.clone() };
         let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
+        if tab.pinned {
+            let mut cell = el()
+                .key(format!("tab{id}"))
+                .role("tab")
+                .label(title.clone())
+                .help(title)
+                .checked(active)
+                .size(34.0, 28.0)
+                .mr(2.0)
+                .radius(7.0)
+                .center()
+                .no_window_drag()
+                .on_press(move |ui: &mut Ui| select_id(ui, id))
+                .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 2.0, d, tx))
+                .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+                .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
+            cell = if active {
+                cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12))
+            } else {
+                cell.fill(t.ctl.alpha(t.ctl.a * 0.7)).hover(t.hover)
+            };
+            if let Some(drag) = dragging {
+                cell = cell
+                    .offset(drag.offset, 0.0)
+                    .frame_motion(Anim::INSTANT)
+                    .offset_motion(Anim::INSTANT)
+                    .paint_order(10)
+                    .cursor(Cursor::Grabbing)
+                    .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+            }
+            let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 16.0);
+            if tab.loading() {
+                fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+            }
+            cell = cell.child(fav);
+            if ui.several_personas() {
+                let dot = persona_color(ui.persona(&tab.persona));
+                cell = cell.child(el().pin(None, None, Some(3.0), Some(3.0)).size(5.0, 5.0).radius(2.5).fill(dot));
+            }
+            strip = strip.child(cell);
+            continue;
+        }
         let mut cell = row()
             .key(format!("tab{id}"))
             .role("tab")
@@ -2983,7 +3376,8 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
             .no_window_drag()
             .on_press(move |ui: &mut Ui| select_id(ui, id))
             .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 0.0, d, tx))
-            .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
+            .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+            .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
         cell = if active { cell.fill(t.tab_active).border(0.5, t.glass_edge).shadow(1.0, 1.5, t.shadow.alpha(0.12)) } else { cell.hover(t.hover) };
         if let Some(drag) = dragging {
             cell = cell
@@ -3097,16 +3491,21 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
                             .child(el().size(24.0, 20.0).radius(6.0).fill(color.alpha(0.16)).center().child(glyph(persona_icon(p), 13.0, ink))),
                     );
                     last_persona = Some(p.id.as_str());
+                } else if i > 0 && ui.tabs[i - 1].pinned && !tab.pinned {
+                    list = list.child(el().key(format!("pin-sep{}", tab.id)).w(24.0).h(0.5).my(2.0).self_center().fill(t.sep));
                 }
                 list = list.child(vtab(ui, t, tab, i == ui.active, rail));
             }
         } else {
             for (i, tab) in ui.tabs.iter().enumerate() {
+                if i > 0 && ui.tabs[i - 1].pinned && !tab.pinned {
+                    list = list.child(el().key(format!("pin-sep{}", tab.id)).w(24.0).h(0.5).my(2.0).self_center().fill(t.sep));
+                }
                 list = list.child(vtab(ui, t, tab, i == ui.active, rail));
             }
         }
     } else if ui.several_personas() {
-        // One section per persona, headed by its icon in its color and its name, with its own New Tab.
+        // One section per persona, headed by its icon in its color and its name, with its pins and New Tab.
         for (n, p) in ui.prefs.personas.iter().enumerate() {
             let ink = crate::theme::persona_ink(&p.color, t.dark).color();
             list = list.child(
@@ -3121,14 +3520,20 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
                     .child(glyph(persona_icon(p), 12.0, ink))
                     .child(text(p.label()).font(font(11.0, 600.0)).color(t.text2).truncate()),
             );
-            for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| ui.persona(&tab.persona).id == p.id) {
+            if let Some(pins) = pin_row(ui, t, Some(&p.id), &n.to_string()) {
+                list = list.child(pins);
+            }
+            for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned && ui.persona(&tab.persona).id == p.id) {
                 list = list.child(vtab(ui, t, tab, i == ui.active, rail));
             }
             list = list.child(new_row(format!("newrow-{n}"), Some(p.id.clone())));
         }
     } else {
         list = list.child(section_title(t, "tabs", tr("sidebar.tabs")));
-        for (i, tab) in ui.tabs.iter().enumerate() {
+        if let Some(pins) = pin_row(ui, t, None, "0") {
+            list = list.child(pins);
+        }
+        for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| !tab.pinned) {
             list = list.child(vtab(ui, t, tab, i == ui.active, rail));
         }
         list = list.child(new_row("newrow".into(), None));
@@ -3194,6 +3599,63 @@ fn sb_row(t: &Theme, key: &str, rail: bool) -> El {
     if rail { r.size(44.0, 40.0).center() } else { r.h(32.0).w_full().gap(9.0).pl(10.0).pr(8.0) }
 }
 
+/// Row of compact site-icon tiles for one persona's pinned tabs in the expanded sidebar.
+fn pin_row(ui: &Ui, t: &Theme, persona_id: Option<&str>, section_key: &str) -> Option<El> {
+    let pins: Vec<(usize, &Tab)> = ui
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| tab.pinned && persona_id.is_none_or(|pid| ui.persona(&tab.persona).id == pid))
+        .collect();
+    if pins.is_empty() {
+        return None;
+    }
+    let mut r = row().key(format!("pins-{section_key}")).w_full().flex_wrap().gap(4.0).px(4.0).pb(4.0);
+    for (i, tab) in pins {
+        r = r.child(pin_tile(ui, t, tab, i == ui.active));
+    }
+    Some(r)
+}
+
+fn pin_tile(ui: &Ui, t: &Theme, tab: &Tab, active: bool) -> El {
+    let id = tab.id;
+    let title = tab_title(tab);
+    let dragging = ui.tab_drag.filter(|g| g.id == id && g.active && g.horizontal);
+    let mut tile = el()
+        .key(format!("pin{id}"))
+        .role("tab")
+        .label(title.clone())
+        .help(title)
+        .checked(active)
+        .size(34.0, 32.0)
+        .radius(8.0)
+        .center()
+        .no_window_drag()
+        .on_press(move |ui: &mut Ui| select_id(ui, id))
+        .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, true, 4.0, d, tx))
+        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+        .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
+    tile = if active {
+        tile.fill(t.accent.alpha(0.24)).border(0.5, t.accent.alpha(0.45))
+    } else {
+        tile.fill(t.ctl).hover(t.hover).press(t.press)
+    };
+    if let Some(drag) = dragging {
+        tile = tile
+            .offset(drag.offset, 0.0)
+            .frame_motion(Anim::INSTANT)
+            .offset_motion(Anim::INSTANT)
+            .paint_order(10)
+            .cursor(Cursor::Grabbing)
+            .shadow(2.0, 8.0, t.shadow.alpha(0.18));
+    }
+    let mut fav = site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 18.0);
+    if tab.loading() {
+        fav = fav.looping(LoopSpec::opacity(1.0, 0.0, 0.35, 1.0));
+    }
+    tile.child(fav)
+}
+
 fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
     let id = tab.id;
     let title = tab_title(tab);
@@ -3212,7 +3674,8 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
         .no_window_drag()
         .on_press(move |ui: &mut Ui| select_id(ui, id))
         .on_drag(move |ui: &mut Ui, d: &mut Drag, tx: &mut Tx| ui.drag_tab(id, false, gap, d, tx))
-        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id));
+        .on_middle_press(move |ui: &mut Ui, _| close_id(ui, id))
+        .on_secondary_press(move |ui: &mut Ui, p, tx| ui.tab_context_menu(id, p, tx));
     if rail {
         r = r.help(a11y_label);
     }
@@ -3660,6 +4123,13 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         let work = ui.prefs.personas[1].id.clone();
         ui.hud = Hud::Answer { kind: Kind::Done, text: "Filled ana@acme.com · Work · Hail Keychain".into(), until: None, persona: Some(work) };
     }),
+    // Pinned tabs per persona: top icon tabs and sidebar icon rows.
+    ("pins", demo_pins),
+    ("pins-sidebar", |ui| {
+        demo_pins(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+    }),
 ];
 
 pub fn demo_tabs(ui: &mut Ui) {
@@ -3680,6 +4150,43 @@ pub fn demo_personas(ui: &mut Ui) {
     ui.tabs.push(Tab { id: 4, persona: work.id.clone(), url: "https://mail.google.com/mail/u/0/".into(), title: "Inbox – Gmail".into(), zoom: 1.0, ..Tab::default() });
     ui.tabs.push(Tab { id: 5, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() });
     ui.active = 3;
+}
+
+/// Two personas, Personal and Work, with pins and open tabs in each.
+pub fn demo_pins(ui: &mut Ui) {
+    let personal = ui.prefs.first_persona().id.clone();
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
+    ui.prefs.personas.push(work.clone());
+    let pin = |id: u64, persona: &str, url: &str, title: &str| Tab {
+        id,
+        persona: persona.into(),
+        url: url.into(),
+        home_url: url.into(),
+        title: title.into(),
+        pinned: true,
+        zoom: 1.0,
+        ..Tab::default()
+    };
+    let tab = |id: u64, persona: &str, url: &str, title: &str| Tab {
+        id,
+        persona: persona.into(),
+        url: url.into(),
+        title: title.into(),
+        zoom: 1.0,
+        ..Tab::default()
+    };
+    ui.tabs = vec![
+        pin(1, &personal, "https://github.com/", "GitHub"),
+        pin(2, &personal, "https://youtube.com/", "YouTube"),
+        tab(3, &personal, "https://news.ycombinator.com/", "Hacker News"),
+        pin(4, &work.id, "https://mail.google.com/", "Mail"),
+        pin(5, &work.id, "https://calendar.google.com/", "Calendar"),
+        pin(6, &work.id, "https://slack.com/", "Slack"),
+        pin(7, &work.id, "https://acme.atlassian.net/", "Jira"),
+        tab(8, &work.id, "https://docs.google.com/spreadsheets/", "Budget – Sheets"),
+    ];
+    ui.active = 7;
+    ui.next_id = 9;
 }
 
 fn demo_log(ui: &mut Ui) {
@@ -4325,8 +4832,9 @@ mod tests {
         let s = ui.session_snapshot();
         let work = ui.prefs.personas[1].id.clone();
         let first = ui.prefs.first_persona().id.clone();
-        assert_eq!(s.personas, [first.clone(), first.clone(), first, work.clone(), work]);
-        assert_eq!(s.active, 3, "a Work tab was in front");
+        assert_eq!(s.personas[&first].tabs.len(), 3);
+        assert_eq!(s.personas[&work].tabs.len(), 2);
+        assert_eq!(s.active, Some(session::ActiveTab { persona: work, pinned: false, index: 0 }), "a Work tab was in front");
     }
 
     #[test]
@@ -4694,9 +5202,9 @@ mod tests {
         r.state.simulating = false;
         r.state.session_ready = true;
         r.state.save_session();
-        let initial = session::Session::load().expect("session saved");
-        assert_eq!(initial.tabs.len(), 3);
-        assert_eq!(initial.active, 0);
+        let initial = session::TabsState::load().expect("session saved");
+        assert_eq!(initial.personas["default"].tabs.len(), 3);
+        assert_eq!(initial.active, Some(session::ActiveTab { persona: "default".into(), pinned: false, index: 0 }));
 
         // Drag tab 1 past tab 2 and drop: saved session reflects the new order and active index.
         let r1 = rect(&r, "tab1");
@@ -4706,17 +5214,219 @@ mod tests {
         r.frame(1.0 / 60.0);
         r.pointer_up(x1 + r1[2], y1);
         r.frame(1.0 / 60.0);
-        let after_drag = session::Session::load().expect("reordered session saved");
-        assert_eq!(after_drag.tabs, ["https://news.ycombinator.com/", "https://en.wikipedia.org/wiki/Lisbon", "https://github.com/"]);
-        assert_eq!(after_drag.active, 1);
+        let after_drag = session::TabsState::load().expect("reordered session saved");
+        assert_eq!(
+            after_drag.personas["default"].tabs.iter().map(|t| t.url.as_str()).collect::<Vec<_>>(),
+            ["https://news.ycombinator.com/", "https://en.wikipedia.org/wiki/Lisbon", "https://github.com/"]
+        );
+        assert_eq!(after_drag.active, Some(session::ActiveTab { persona: "default".into(), pinned: false, index: 1 }));
 
-        // Turning off restore_tabs clears the saved session.
+        // Turning off restore_tabs clears the saved open tabs when there are no pins.
         r.update(|ui, tx| ui.set_pref("restore_tabs", json!(false), tx));
-        assert_eq!(session::Session::load(), None);
+        assert_eq!(session::TabsState::load(), None);
 
         // Turning it back on saves the current tabs again.
         r.update(|ui, tx| ui.set_pref("restore_tabs", json!(true), tx));
-        assert_eq!(session::Session::load(), Some(after_drag));
+        assert_eq!(session::TabsState::load(), Some(after_drag));
+        session::clear();
+    }
+
+    #[test]
+    fn pinning_and_unpinning_respect_persona_boundaries_start_page_and_cap() {
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+
+        // Pin Work's second tab (Jira, index 4): it moves before Work's first tab (Gmail, index 3), never into Personal.
+        assert_eq!(ui.pin_tab(4, true).unwrap(), "pinned the tab");
+        assert_eq!(ui.tabs.iter().map(|t| (t.id, t.pinned)).collect::<Vec<_>>(), [(1, false), (2, false), (3, false), (5, true), (4, false)]);
+        assert_eq!(ui.tabs[3].home_url, "https://acme.atlassian.net/");
+        assert_eq!(ui.active_id(), 4, "active stays on the same tab");
+
+        // Unpinning returns it to Work's regular tabs and clears home_url.
+        assert_eq!(ui.pin_tab(3, false).unwrap(), "unpinned the tab");
+        assert!(!ui.tabs[3].pinned && ui.tabs[3].home_url.is_empty());
+
+        // Start Page cannot be pinned.
+        ui.tabs.push(Tab { id: 99, persona: work.clone(), url: START.into(), zoom: 1.0, ..Tab::default() });
+        let start_idx = ui.tabs.len() - 1;
+        assert!(ui.pin_tab(start_idx, true).is_err());
+
+        // Pin cap per persona (8).
+        for n in 0..session::MAX_PINS_PER_PERSONA {
+            ui.tabs.push(Tab { id: 100 + n as u64, persona: work.clone(), url: format!("https://p{n}.work.test/"), zoom: 1.0, ..Tab::default() });
+            let idx = ui.tabs.len() - 1;
+            assert!(ui.pin_tab(idx, true).is_ok(), "pin {n} succeeds");
+        }
+        ui.tabs.push(Tab { id: 200, persona: work.clone(), url: "https://overflow.work.test/".into(), zoom: 1.0, ..Tab::default() });
+        let over_idx = ui.tabs.len() - 1;
+        assert!(ui.pin_tab(over_idx, true).is_err(), "9th pin in the same persona is rejected");
+        // Another persona can still pin independently.
+        assert!(ui.pin_tab(0, true).is_ok(), "Personal has its own pin budget");
+    }
+
+    #[test]
+    fn closing_a_pin_leaves_and_unloads_it_while_keeping_the_pin() {
+        let mut ui = Ui::headless();
+        demo_pins(&mut ui);
+        // Active is Work's pin 4 (Mail), loaded and navigated away from home_url.
+        ui.active = 3;
+        ui.tabs[3].loaded = true;
+        ui.tabs[3].url = "https://mail.google.com/mail/u/0/#inbox/msg123".into();
+
+        ui.tabs[3].title = "Secret Email Subject".into();
+
+        ui.close(3);
+        assert!(ui.tabs[3].pinned, "the pin stays");
+        assert!(!ui.tabs[3].loaded, "the pin's page is unloaded");
+        assert_eq!(ui.tabs[3].url, "https://mail.google.com/", "URL resets to home_url");
+        assert!(ui.tabs[3].title.is_empty(), "navigated-away title clears on reset");
+        assert_eq!(ui.active_id(), 8, "leaves the pin for Work's open tab");
+
+        // When ONLY pins exist and you ⌘W the active pin, a fresh Start Page tab opens so the pin stays unloaded.
+        let mut only_pins = Ui::headless();
+        only_pins.tabs = vec![Tab {
+            id: 1,
+            persona: crate::persona::DEFAULT_ID.into(),
+            url: "https://mail.google.com/thread".into(),
+            home_url: "https://mail.google.com/".into(),
+            title: "Mail".into(),
+            pinned: true,
+            loaded: true,
+            zoom: 1.0,
+            ..Tab::default()
+        }];
+        only_pins.active = 0;
+        only_pins.next_id = 2;
+        only_pins.close(0);
+        assert_eq!(only_pins.tabs.len(), 2);
+        assert!(only_pins.tabs[0].pinned && !only_pins.tabs[0].loaded && only_pins.tabs[0].url == "https://mail.google.com/");
+        assert_eq!(only_pins.active, 1);
+        assert_eq!(only_pins.tabs[1].url, START);
+    }
+
+    #[test]
+    fn pins_render_in_sidebar_and_top_strip_and_context_menu_pins_unpins_and_returns_home() {
+        crate::i18n::apply("en");
+        // Sidebar with two personas and pins.
+        let mut ui = Ui::headless();
+        demo_pins(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
+        let mut r = rt(ui);
+        let y = |k: &str| rect(&r, k)[1];
+        assert!(y("ps-head0") < y("pins-0") && y("pins-0") < y("vtab3") && y("vtab3") < y("newrow-0"));
+        assert!(y("ps-head1") < y("pins-1") && y("pins-1") < y("vtab8") && y("vtab8") < y("newrow-1"));
+
+        // Right-click a regular tab (vtab8) -> Pin Tab.
+        let (x, cy) = r.find("vtab8").unwrap();
+        r.secondary_down(x, cy);
+        r.secondary_up(x, cy);
+        r.frame(0.1);
+        let menu = r.popup_menu().expect("tab context menu opens");
+        assert!(menu.find("pin").is_some_and(|i| i.is_enabled()));
+        r.resolve_popup(Some("pin")).unwrap();
+        r.frame(0.1);
+        assert!(r.state.tabs.iter().find(|t| t.id == 8).unwrap().pinned);
+
+        // Navigate pin 4 away from its home_url, right-click it -> Return to Pinned URL, then Unpin.
+        r.state.tabs.iter_mut().find(|t| t.id == 4).unwrap().url = "https://mail.google.com/mail/u/0/#sent".into();
+        r.frame(0.1);
+        let (px, py) = r.find("pin4").unwrap();
+        r.secondary_down(px, py);
+        r.secondary_up(px, py);
+        r.frame(0.1);
+        let menu = r.popup_menu().expect("pin context menu opens");
+        assert!(menu.find("home").is_some() && menu.find("unpin").is_some());
+        r.resolve_popup(Some("home")).unwrap();
+        r.frame(0.1);
+        assert_eq!(r.state.tabs.iter().find(|t| t.id == 4).unwrap().url, "https://mail.google.com/");
+
+        // Top layout: compact icon tabs sit at the start of each persona's segment, matching `ui.tabs` order.
+        let mut ui = Ui::headless();
+        demo_pins(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("top".into(), false);
+        let r = rt(ui);
+        let pin1 = rect(&r, "tab1");
+        let sep_p = rect(&r, "tsep-pins-2");
+        let reg3 = rect(&r, "tab3");
+        let sep_ps = rect(&r, "tsep-ps-3");
+        let pin4 = rect(&r, "tab4");
+        let reg8 = rect(&r, "tab8");
+        assert_eq!(pin1[2], 34.0, "compact icon tab width");
+        assert!(pin1[0] < sep_p[0] && sep_p[0] < reg3[0] && reg3[0] < sep_ps[0] && sep_ps[0] < pin4[0] && pin4[0] < reg8[0], "visual order matches ui.tabs order");
+        assert!(reg3[2] > pin1[2], "regular tabs expand");
+
+        // Top strip still shows when there is a single pinned tab.
+        let mut one_pin = Ui::headless();
+        one_pin.tabs = vec![Tab {
+            id: 1,
+            persona: crate::persona::DEFAULT_ID.into(),
+            url: "https://github.com/".into(),
+            home_url: "https://github.com/".into(),
+            title: "GitHub".into(),
+            pinned: true,
+            zoom: 1.0,
+            ..Tab::default()
+        }];
+        assert!(rt(one_pin).find("tabstrip").is_some());
+    }
+
+    #[test]
+    fn dragging_a_pin_reorders_only_within_its_own_persona() {
+        let mut ui = Ui::headless();
+        demo_pins(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
+        let mut r = rt(ui);
+        // Drag Personal's first pin (id 1) right past pin 2 and way further: swaps with pin 2, never enters Work.
+        let p1 = rect(&r, "pin1");
+        let (x, y) = (p1[0] + p1[2] / 2.0, p1[1] + p1[3] / 2.0);
+        r.pointer_down(x, y);
+        r.pointer_move(x + 200.0, y);
+        r.frame(1.0 / 60.0);
+        r.pointer_up(x + 200.0, y);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [2, 1, 3, 4, 5, 6, 7, 8], "pin 1 only reorders within Personal's pins");
+    }
+
+    #[test]
+    fn background_runs_never_write_tabs_json_and_pins_survive_restore_tabs_off_and_persona_delete() {
+        session::clear();
+        let mut ui = Ui::headless();
+        demo_pins(&mut ui);
+        *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+        ui.simulating = false;
+        ui.session_ready = true;
+
+        // VOICE_BROWSER_BACKGROUND mode never writes tabs.json.
+        ui.background = true;
+        ui.save_session();
+        assert_eq!(session::TabsState::load(), None, "background run must not write tabs.json");
+
+        // Normal run writes pins + open tabs per persona.
+        ui.background = false;
+        ui.save_session();
+        let saved = session::TabsState::load().expect("tabs.json written");
+        let work = ui.prefs.personas[1].id.clone();
+        assert_eq!(saved.personas["default"].pins.len(), 2);
+        assert_eq!(saved.personas["default"].tabs.len(), 1);
+        assert_eq!(saved.personas[&work].pins.len(), 4);
+        assert_eq!(saved.personas[&work].tabs.len(), 1);
+
+        // Turning off restore_tabs keeps the pins in tabs.json and drops only the open tabs.
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.set_pref("restore_tabs", json!(false), tx));
+        let pins_only = session::TabsState::load().expect("pins survive restore_tabs=false");
+        assert_eq!(pins_only.personas["default"].pins.len(), 2);
+        assert!(pins_only.personas["default"].tabs.is_empty());
+        assert_eq!(pins_only.personas[&work].pins.len(), 4);
+        assert!(pins_only.personas[&work].tabs.is_empty());
+
+        // Deleting Work removes both its pins and its open tabs from memory and from tabs.json.
+        r.update(|ui, tx| ui.delete_persona(&work, tx));
+        assert!(!r.state.tabs.iter().any(|t| t.persona == work), "all Work pins and tabs are gone");
+        let after_delete = session::TabsState::load().expect("Personal's pins remain");
+        assert!(!after_delete.personas.contains_key(&work));
+        assert_eq!(after_delete.personas["default"].pins.len(), 2);
         session::clear();
     }
 
