@@ -212,7 +212,11 @@ pub trait WindowFill {
 
 impl WindowFill for El {
     fn window_fill(self, t: &Theme, reduced_transparency: bool) -> El {
-        if reduced_transparency { self.fill(t.window) } else { self.fill(t.tint).system_material(SystemMaterial::Sidebar) }
+        if reduced_transparency || !cfg!(target_os = "macos") {
+            self.fill(t.window)
+        } else {
+            self.fill(t.tint).system_material(SystemMaterial::Sidebar)
+        }
     }
 }
 
