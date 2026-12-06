@@ -15,6 +15,7 @@ mod chrome;
 mod config;
 mod library;
 mod mascot;
+mod media;
 mod providers;
 mod settings;
 mod theme;

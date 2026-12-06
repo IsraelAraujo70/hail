@@ -22,16 +22,18 @@ pub enum Pane {
     Voice,
     Assistant,
     Passwords,
+    Websites,
     Import,
     Updates,
 }
 
-const PANES: [(Pane, &str, &Icon); 7] = [
+const PANES: [(Pane, &str, &Icon); 8] = [
     (Pane::General, "General", &icons::GEAR),
     (Pane::Appearance, "Appearance", &icons::APPEARANCE),
     (Pane::Voice, "Voice", &icons::MIC),
     (Pane::Assistant, "Assistant", &icons::SPARKLES),
     (Pane::Passwords, "Passwords", &icons::KEY),
+    (Pane::Websites, "Websites", &icons::GLOBE),
     (Pane::Import, "Import", &icons::IMPORT),
     (Pane::Updates, "Updates", &icons::RELOAD),
 ];
@@ -115,6 +117,8 @@ pub struct SettingsUi {
     pub changing: HashSet<String>,
     pub notes: TextEdit,
     pub icon: Option<Pixels>,
+    /// Sites with a camera or microphone answer (site key, summary), as of the last read.
+    pub sites: Vec<(String, String)>,
 }
 
 impl SettingsUi {
@@ -134,6 +138,7 @@ impl SettingsUi {
         self.changing.clear();
         self.notes = TextEdit::new(prefs.instructions.clone());
         self.search = TextEdit::new("");
+        self.sites = crate::media::sites();
         if self.icon.is_none() {
             self.icon = image::load_from_memory(include_bytes!("../packaging/AppIcon.png")).ok().map(|i| {
                 let i = image::imageops::resize(&i.into_rgba8(), 128, 128, image::imageops::FilterType::Lanczos3);
@@ -425,6 +430,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::Voice => voice(ui, &t),
         Pane::Assistant => assistant(ui, &t),
         Pane::Passwords => passwords(ui, &t),
+        Pane::Websites => websites(ui, &t),
         Pane::Import => import(ui, &t),
         Pane::Updates => updates(ui, &t),
     };
@@ -843,6 +849,43 @@ fn remove_login(ui: &mut Ui, origin: String, username: String) {
     });
 }
 
+fn websites(ui: &Ui, t: &Theme) -> El {
+    let sites = &ui.settings.sites;
+    let list: El = if sites.is_empty() {
+        col().key("sites-empty").w_full().padding(26.0).center().child(label("No website has asked for your camera or microphone yet.", size::BODY, t.text2))
+    } else {
+        let mut g = col().key("sites").w_full();
+        for (i, (site, summary)) in sites.iter().enumerate() {
+            if i > 0 {
+                g = g.child(el().h(0.5).mx(12.0).fill(t.sep));
+            }
+            let key = site.clone();
+            g = g.child(
+                row()
+                    .key(format!("site{i}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(col().grow(1.0).min_w(0.0).child(text(crate::media::display(site)).font(font(size::BODY, 500.0)).color(t.text).truncate()).child(label(summary.clone(), size::CAPTION, t.text2)))
+                    .child(push_button(t, &format!("forget{i}"), "Remove", false, move |ui, _| forget_site(ui, &key))),
+            );
+        }
+        g
+    };
+    col()
+        .child(heading(t, "Camera and microphone"))
+        .child(col().key("g-sites").w_full().max_h(380.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
+        .child(note(t, "A website asks the first time it wants your camera or microphone, and Hail remembers your answer. Remove a website to be asked again; one using them now stops. Screen sharing is asked every time."))
+}
+
+fn forget_site(ui: &mut Ui, site: &str) {
+    crate::media::forget(site);
+    crate::web::stop_capture(crate::media::page_of(site));
+    ui.settings.sites = crate::media::sites();
+}
+
 fn import(ui: &Ui, t: &Theme) -> El {
     let s = &ui.settings;
     let current = s.profiles.get(s.profile).map_or("Chrome not found".to_owned(), |p| p.name.clone());
@@ -1023,6 +1066,25 @@ mod tests {
         let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    #[test]
+    fn websites_lists_each_answer_and_remove_asks_again() {
+        let mut store = crate::media::Store::new();
+        crate::media::remember(&mut store, "https://meet.google.com", &[crate::media::Device::Camera, crate::media::Device::Microphone], true);
+        crate::media::remember(&mut store, "https://zoom.us in https://evil.example", &[crate::media::Device::Microphone], false);
+        crate::media::save(&store);
+        let mut r = rt(Pane::Websites);
+        let labels: Vec<String> = r.elements().iter().filter_map(|e| e.text.clone()).collect();
+        for want in ["meet.google.com", "Camera: Allowed · Microphone: Allowed", "zoom.us (on evil.example)", "Microphone: Not allowed"] {
+            assert!(labels.iter().any(|l| l == want), "{want} in {labels:?}");
+        }
+        r.click("forget0");
+        r.frame(0.1);
+        assert!(!crate::media::load().contains_key("https://meet.google.com"), "removed, so Meet is asked again");
+        assert_eq!(r.state.settings.sites.len(), 1);
+        crate::media::forget("https://zoom.us in https://evil.example");
+        assert!(rt(Pane::Websites).find("sites-empty").is_some());
     }
 
     #[test]
