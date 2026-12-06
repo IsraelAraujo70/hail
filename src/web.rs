@@ -30,8 +30,15 @@ struct Web {
     media: Vec<(u64, crate::media::Hooks)>,
 }
 
+/// The registry is never dropped. A quit ends the process without running destructors (Rune's
+/// fast exit), but a panic Rune re-raises out of `main` ends it through libc `exit`, which runs
+/// this thread's thread-local destructors, newest first: wry's own registry goes before this one,
+/// and dropping a page after it aborts the process (issue #27). The OS takes the pages back.
+type Registry = std::mem::ManuallyDrop<RefCell<Web>>;
+const _: () = assert!(!std::mem::needs_drop::<Registry>(), "the page registry must never run a destructor at exit");
+
 thread_local! {
-    static WEB: RefCell<Web> = RefCell::new(Web::default());
+    static WEB: Registry = std::mem::ManuallyDrop::new(RefCell::new(Web::default()));
 }
 
 struct Raw<'a>(WindowHandle<'a>);
@@ -264,12 +271,30 @@ pub fn page_has_focus() -> bool {
 }
 
 /// Puts imported cookies into WebKit's store (shared by every tab); returns how many it took.
+/// Cookies WebKit can't hold are skipped.
 pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
     WEB.with(|w| {
         let w = w.borrow();
         let Some((_, view)) = w.views.first() else { return 0 };
-        cookies.iter().filter(|c| view.set_cookie(c).is_ok()).count()
+        cookies.iter().filter(|c| webkit_can_store(c) && set_cookie(view, c)).count()
     })
+}
+
+/// When WebKit can't make an `NSHTTPCookie` of a cookie, wry panics instead of returning an error
+/// (issue #27). It does so before touching the page, so a shape `webkit_can_store` doesn't know
+/// yet is skipped here rather than ending the app.
+fn set_cookie(view: &WebView, c: &cookie::Cookie<'static>) -> bool {
+    matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.set_cookie(c))), Ok(Ok(())))
+}
+
+/// The cookies WebKit refuses (macOS 15): nameless ones, a line break in the name or value, and a
+/// name and value over 4096 bytes together, Chrome's own limit. Chrome keeps the first two. Other
+/// control characters have no place in a cookie either (RFC 6265); a tab does.
+fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
+    let clean = |s: &str| !s.chars().any(|ch| ch.is_control() && ch != '\t');
+    !c.name().is_empty()
+        && c.name().len() + c.value().len() <= 4096
+        && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
 }
 
 /// A debug run in the background (`VOICE_BROWSER_BACKGROUND=1`: an agent testing while you work)
@@ -305,4 +330,35 @@ fn round_corners(view: &WebView, radius: f64) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (view, radius);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::webkit_can_store;
+
+    fn cookie(name: &str, value: &str) -> cookie::Cookie<'static> {
+        cookie::Cookie::build((name.to_owned(), value.to_owned())).domain("..example.com").path("/").build()
+    }
+
+    // What a macOS 15 runner's WebKit refused (wry panicked on each, issue #27's CI probe), and
+    // control characters anywhere.
+    #[test]
+    fn cookies_webkit_refuses_are_skipped() {
+        assert!(!webkit_can_store(&cookie("", "1")), "nameless");
+        assert!(!webkit_can_store(&cookie("a", "line\nbreak")), "a line break in the value");
+        assert!(!webkit_can_store(&cookie("a", "carriage\rreturn")));
+        assert!(!webkit_can_store(&cookie("a\n", "1")));
+        let path = cookie::Cookie::build(("a", "1")).path("/a\nb").build();
+        assert!(!webkit_can_store(&path), "a control character in the path");
+        assert!(!webkit_can_store(&cookie("a", &"x".repeat(8000))), "a long value");
+        assert!(!webkit_can_store(&cookie("a", &"x".repeat(4096))), "over Chrome's 4096 bytes");
+    }
+
+    // Shapes the same WebKit stored, which must still go through.
+    #[test]
+    fn ordinary_cookies_still_go_through() {
+        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓"), ("a", "tab\there"), ("a", &"x".repeat(4095))] {
+            assert!(webkit_can_store(&cookie(name, value)), "{name:?}={value:?}");
+        }
+    }
 }
