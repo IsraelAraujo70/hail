@@ -3,6 +3,7 @@
 
 use rune::{Align, Color, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
 
+use crate::i18n::{tr, tr_n};
 use crate::memory::{self, Line, Session};
 use crate::theme::{Theme, icons, size};
 use crate::ui::{Entry, Role, Ui, entry, font, glyph, label};
@@ -94,7 +95,7 @@ pub fn panel(ui: &Ui, t: &Theme) -> El {
 fn list(ui: &Ui, t: &Theme, sessions: &[Session]) -> El {
     let search = text_input(&ui.history.search, font(size::BODY, 400.0))
         .key("hist-search")
-        .label("Search conversations")
+        .label(tr("history.search"))
         .single_line()
         .w_full()
         .px(10.0)
@@ -104,13 +105,13 @@ fn list(ui: &Ui, t: &Theme, sessions: &[Session]) -> El {
         .border(0.5, t.glass_edge)
         .focus_ring(3.0, 0.0, t.accent.alpha(0.4))
         .color(t.text)
-        .placeholder("Search conversations", t.text3)
+        .placeholder(tr("history.search"), t.text3)
         .on_edit(|ui: &mut Ui| &mut ui.history.search);
     let now = memory::now();
     let shown: Vec<&Session> = sessions.iter().filter(|s| s.matches(&ui.history.search.text)).collect();
     let mut items = col().key("hist-list").w_full().gap(2.0).px(10.0).pb(10.0);
     if shown.is_empty() {
-        let empty = if sessions.is_empty() { "No conversations yet. They’re kept here as you talk." } else { "No matches." };
+        let empty = if sessions.is_empty() { tr("history.empty") } else { tr("settings.passwords.no_match") };
         items = items.child(label(empty, size::SMALL, t.text2).key("hist-empty").wrap().w_full().align(Align::Center).pt(40.0));
     }
     let mut day = String::new();
@@ -138,7 +139,7 @@ fn list(ui: &Ui, t: &Theme, sessions: &[Session]) -> El {
                 .hover_group()
                 .on_press(move |ui: &mut Ui| ui.history.reading = Some(id))
                 .child(col().grow(1.0).min_w(0.0).gap(1.0).child(label(s.title(), size::BODY, t.text).truncate()).child(label(caption, size::CAPTION, t.text2).truncate()))
-                .child(icon_button(t, &format!("hist-del-{id}"), &icons::TRASH, "Delete", move |ui, _| ui.delete_session(id)).group_opacity(0.0, 1.0)),
+                .child(icon_button(t, &format!("hist-del-{id}"), &icons::TRASH, tr("settings.passwords.delete"), move |ui, _| ui.delete_session(id)).group_opacity(0.0, 1.0)),
         );
     }
     let foot = if sessions.is_empty() {
@@ -151,11 +152,11 @@ fn list(ui: &Ui, t: &Theme, sessions: &[Session]) -> El {
             .py(8.0)
             .gap(6.0)
             .center_y()
-            .child(label(format!("Delete all {} conversations?", sessions.len()), size::SMALL, t.text).grow(1.0))
-            .child(small_button(t, "hist-clear-no", "Cancel", false, |ui, _| ui.history.clearing = false))
-            .child(small_button(t, "hist-clear-yes", "Delete All", true, |ui, _| ui.clear_sessions()))
+            .child(label(tr_n("history.confirm_clear.one", "history.confirm_clear.other", sessions.len()), size::SMALL, t.text).grow(1.0))
+            .child(small_button(t, "hist-clear-no", tr("fill.cancel"), false, |ui, _| ui.history.clearing = false))
+            .child(small_button(t, "hist-clear-yes", tr("settings.memory.delete_all"), true, |ui, _| ui.clear_sessions()))
     } else {
-        row().key("hist-foot").w_full().px(14.0).py(8.0).center_y().child(el().grow(1.0)).child(small_button(t, "hist-clear", "Clear All…", false, |ui, _| ui.history.clearing = true))
+        row().key("hist-foot").w_full().px(14.0).py(8.0).center_y().child(el().grow(1.0)).child(small_button(t, "hist-clear", tr("settings.memory.clear_all"), false, |ui, _| ui.history.clearing = true))
     };
     col()
         .key("hist")
@@ -178,10 +179,10 @@ fn reading(t: &Theme, s: &Session, current: bool) -> El {
         .gap(4.0)
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], t.sep)
-        .child(icon_button(t, "read-back", &icons::BACK, "All conversations", |ui, _| ui.history.reading = None))
+        .child(icon_button(t, "read-back", &icons::BACK, tr("history.all"), |ui, _| ui.history.reading = None))
         .child(label(when, size::SMALL, t.text2).grow(1.0).min_w(0.0).truncate())
-        .child(icon_button(t, "read-del", &icons::TRASH, "Delete", move |ui, _| ui.delete_session(id)))
-        .child(small_button(t, "read-continue", if current { "Back to It" } else { "Continue" }, true, move |ui, _| ui.continue_session(id)));
+        .child(icon_button(t, "read-del", &icons::TRASH, tr("settings.passwords.delete"), move |ui, _| ui.delete_session(id)))
+        .child(small_button(t, "read-continue", if current { tr("history.back_to_it") } else { tr("history.continue") }, true, move |ui, _| ui.continue_session(id)));
     let mut log = col().key("read-log").w_full().gap(14.0).px(14.0).pt(14.0).pb(6.0);
     for e in entries(&s.lines) {
         log = log.child(entry(t, &e));
@@ -193,7 +194,7 @@ fn reading(t: &Theme, s: &Session, current: bool) -> El {
         .w_full()
         .child(bar)
         .child(col().key("read-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(log))
-        .child(label("Continue to pick it up: the assistant gets these requests back. Until then, nothing from it is sent.", size::CAPTION, t.text2).key("read-note").wrap().w_full().px(14.0).py(8.0).fill(Color::TRANSPARENT))
+        .child(label(tr("history.read_note"), size::CAPTION, t.text2).key("read-note").wrap().w_full().px(14.0).py(8.0).fill(Color::TRANSPARENT))
 }
 
 /// Sample conversations for the headless scenes, in a store of their own (never your files).
@@ -316,5 +317,58 @@ mod tests {
         r.update(|ui, _| ui.new_conversation());
         r.frame(0.1);
         assert!(r.find("confirm-yes").is_none());
+    }
+
+    #[test]
+    fn history_and_skill_confirmation_are_drawn_in_portuguese() {
+        let strings = |r: &rune::Runtime<Ui>| -> Vec<String> {
+            r.elements().into_iter().flat_map(|e| e.label.into_iter().chain(e.text)).collect()
+        };
+        crate::i18n::apply("pt");
+
+        // Skill confirmation buttons in the assistant panel.
+        let r = panel_with(|ui| {
+            let q = ui.shared.memory.lock().unwrap().propose_save(crate::memory::Skill { name: "x".into(), when: "y".into(), site: String::new(), steps: "z".into(), enabled: true }).unwrap();
+            assert!(q.starts_with("Salvar a habilidade “x”?"), "{q}");
+            ui.add_log(Role::Ask, q, false);
+        });
+        let all = strings(&r);
+        assert!(all.iter().any(|s| s == "Sim") && all.iter().any(|s| s == "Não"), "{all:?}");
+        assert!(!all.iter().any(|s| s == "Yes" || s == "No"), "{all:?}");
+
+        // History list, clear confirmation, reading view and empty state.
+        let mut r = panel_with(two_conversations);
+        let older = ids(&r)[1];
+        r.click("history");
+        r.frame(0.1);
+        let all = strings(&r);
+        for want in ["Buscar conversas", "Hoje", "Limpar Tudo…", "Excluir"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        r.click("hist-clear");
+        r.frame(0.2);
+        let all = strings(&r);
+        for want in ["Excluir todas as 2 conversas?", "Cancelar", "Excluir Tudo"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        r.click("hist-clear-no");
+        r.frame(0.3);
+        r.click(&format!("hist-{older}"));
+        r.frame(0.4);
+        let all = strings(&r);
+        for want in ["Todas as conversas", "Continuar", "Excluir"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert!(all.iter().any(|s| s.contains("Continue para retomar")), "{all:?}");
+        r.click("read-back");
+        r.frame(0.5);
+        r.click("hist-clear");
+        r.frame(0.6);
+        r.click("hist-clear-yes");
+        r.frame(0.7);
+        let all = strings(&r);
+        assert!(all.iter().any(|s| s.contains("Nenhuma conversa ainda")), "{all:?}");
+
+        crate::i18n::apply("en");
     }
 }

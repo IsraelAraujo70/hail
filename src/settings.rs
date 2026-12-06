@@ -1279,12 +1279,12 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
-                .child(field(t, &s.memory_text, "mem-field", "What it remembers", 380.0).grow(1.0).on_edit(|ui: &mut Ui| &mut ui.settings.memory_text).on_submit(|ui: &mut Ui, _| save_memory(ui)))
-                .child(push_button(t, "mem-cancel", "Cancel", false, |ui, _| {
+                .child(field(t, &s.memory_text, "mem-field", tr("settings.memory.memories.heading"), 380.0).grow(1.0).on_edit(|ui: &mut Ui| &mut ui.settings.memory_text).on_submit(|ui: &mut Ui, _| save_memory(ui)))
+                .child(push_button(t, "mem-cancel", tr("fill.cancel"), false, |ui, _| {
                     ui.settings.memory_edit = None;
                     ui.settings.edit_error = None;
                 }))
-                .child(push_button(t, "mem-save", "Save", true, |ui, _| save_memory(ui)))
+                .child(push_button(t, "mem-save", tr("settings.memory.save"), true, |ui, _| save_memory(ui)))
         } else {
             {
                 let text = mem.text.clone();
@@ -1296,20 +1296,20 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                     .gap(6.0)
                     .center_y()
                     .child(label(mem.text.clone(), size::BODY, t.text).wrap().grow(1.0).min_w(0.0))
-                    .child(icon_button(format!("mem-edit{id}"), &icons::COMPOSE, "Edit", Box::new(move |ui, tx| {
+                    .child(icon_button(format!("mem-edit{id}"), &icons::COMPOSE, tr("settings.memory.edit"), Box::new(move |ui, tx| {
                         ui.settings.memory_edit = Some(id);
                         ui.settings.memory_text = TextEdit::new(text.clone());
                         ui.settings.edit_error = None;
                         tx.focus_when_shown("mem-field", true);
                     })))
-                    .child(icon_button(format!("mem-del{id}"), &icons::TRASH, "Delete", Box::new(move |ui, _| {
+                    .child(icon_button(format!("mem-del{id}"), &icons::TRASH, tr("settings.passwords.delete"), Box::new(move |ui, _| {
                         let _ = ui.shared.memory.lock().unwrap().forget(id);
                     })))
             }
         });
     }
     if memories.is_empty() {
-        memories.push(col().key("mem-empty").w_full().padding(18.0).center().child(label("Nothing yet. Say “remember that …” and it’s kept here.", size::BODY, t.text2)));
+        memories.push(col().key("mem-empty").w_full().padding(18.0).center().child(label(tr("settings.memory.memories.empty"), size::BODY, t.text2)));
     }
 
     // Skills, or the one being edited.
@@ -1318,7 +1318,7 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
             let e = &s.skill;
             let steps = text_input(&e.steps, font(size::BODY, 400.0).lh(18.0))
                 .key("skill-steps")
-                .label("Steps")
+                .label(tr("settings.memory.skill.steps"))
                 .w_full()
                 .min_h(90.0)
                 .px(8.0)
@@ -1331,14 +1331,14 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                 .placeholder("1. …\n2. …", t.text3)
                 .on_edit(|ui: &mut Ui| &mut ui.settings.skill.steps);
             group(t, "g-skill-edit", vec![
-                setting(t, "skill-name-row", "Name", None, field(t, &e.name, "skill-name", "register comic", 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.name)),
-                setting(t, "skill-when-row", "Use it for", None, field(t, &e.when, "skill-when", "adding a comic to the stock form", 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.when)),
-                setting(t, "skill-site-row", "Site", Some("Empty for any site."), field(t, &e.site, "skill-site", "stock.example.com", 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.site)),
-                col().key("skill-steps-row").w_full().px(12.0).py(8.0).gap(6.0).child(text("Steps").font(font(size::BODY, 400.0)).color(t.text)).child(steps),
-                row().key("skill-actions").w_full().px(12.0).py(8.0).gap(8.0).child(el().grow(1.0)).child(push_button(t, "skill-cancel", "Cancel", false, |ui, _| {
+                setting(t, "skill-name-row", tr("settings.memory.skill.name"), None, field(t, &e.name, "skill-name", tr("settings.memory.skill.name_placeholder"), 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.name)),
+                setting(t, "skill-when-row", tr("settings.memory.skill.when"), None, field(t, &e.when, "skill-when", tr("settings.memory.skill.when_placeholder"), 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.when)),
+                setting(t, "skill-site-row", tr("settings.memory.skill.site"), Some(tr("settings.memory.skill.site_caption")), field(t, &e.site, "skill-site", tr("settings.memory.skill.site_placeholder"), 300.0).on_edit(|ui: &mut Ui| &mut ui.settings.skill.site)),
+                col().key("skill-steps-row").w_full().px(12.0).py(8.0).gap(6.0).child(text(tr("settings.memory.skill.steps")).font(font(size::BODY, 400.0)).color(t.text)).child(steps),
+                row().key("skill-actions").w_full().px(12.0).py(8.0).gap(8.0).child(el().grow(1.0)).child(push_button(t, "skill-cancel", tr("fill.cancel"), false, |ui, _| {
                     ui.settings.skill_edit = None;
                     ui.settings.edit_error = None;
-                })).child(push_button(t, "skill-save", "Save", true, |ui, _| save_skill(ui))),
+                })).child(push_button(t, "skill-save", tr("settings.memory.save"), true, |ui, _| save_skill(ui))),
             ])
         }
         None => {
@@ -1356,7 +1356,7 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                         .center_y()
                         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(sk.name.clone()).font(font(size::BODY, 500.0)).color(if on { t.text } else { t.text2 }).truncate()).child(label(where_, size::CAPTION, t.text2).truncate()))
                         .child(switch(t, &format!("skill-on{i}"), on, move |ui, _| ui.shared.memory.lock().unwrap().set_skill_enabled(&n1, !on)))
-                        .child(icon_button(format!("skill-edit{i}"), &icons::COMPOSE, "Edit", Box::new(move |ui, _| {
+                        .child(icon_button(format!("skill-edit{i}"), &icons::COMPOSE, tr("settings.memory.edit"), Box::new(move |ui, _| {
                             ui.settings.skill_edit = Some(n3.name.clone());
                             ui.settings.skill = SkillForm {
                                 name: TextEdit::new(n3.name.clone()),
@@ -1367,11 +1367,11 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                             };
                             ui.settings.edit_error = None;
                         })))
-                        .child(icon_button(format!("skill-del{i}"), &icons::TRASH, "Delete", Box::new(move |ui, _| ui.shared.memory.lock().unwrap().delete_skill(&n2)))),
+                        .child(icon_button(format!("skill-del{i}"), &icons::TRASH, tr("settings.passwords.delete"), Box::new(move |ui, _| ui.shared.memory.lock().unwrap().delete_skill(&n2)))),
                 );
             }
             if rows.is_empty() {
-                rows.push(col().key("skill-empty").w_full().padding(18.0).center().child(label("No skills yet. After a task, say “save this as a skill called …”.", size::BODY, t.text2)));
+                rows.push(col().key("skill-empty").w_full().padding(18.0).center().child(label(tr("settings.memory.skills.empty"), size::BODY, t.text2)));
             }
             list_group(t, "g-skills", rows, 200.0)
         }
@@ -1379,32 +1379,32 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
 
     // Conversations.
     let n = m.sessions.len();
-    let count = match n {
-        0 => "No saved conversations".to_owned(),
-        1 => "1 saved conversation".to_owned(),
-        n => format!("{n} saved conversations"),
+    let count = if n == 0 {
+        tr("settings.memory.conversations.none").to_owned()
+    } else {
+        tr_n("settings.memory.conversations.one", "settings.memory.conversations.other", n)
     };
     let clear = if n == 0 {
         row().key("conv-actions")
     } else if s.clearing {
-        row().key("conv-actions").gap(8.0).child(push_button(t, "conv-cancel", "Cancel", false, |ui, _| ui.settings.clearing = false)).child(push_button(t, "conv-clear-yes", "Delete All", true, |ui, _| {
+        row().key("conv-actions").gap(8.0).child(push_button(t, "conv-cancel", tr("fill.cancel"), false, |ui, _| ui.settings.clearing = false)).child(push_button(t, "conv-clear-yes", tr("settings.memory.delete_all"), true, |ui, _| {
             ui.clear_sessions();
             ui.settings.clearing = false;
         }))
     } else {
-        row().key("conv-actions").child(push_button(t, "conv-clear", "Clear All…", false, |ui, _| ui.settings.clearing = true))
+        row().key("conv-actions").child(push_button(t, "conv-clear", tr("settings.memory.clear_all"), false, |ui, _| ui.settings.clearing = true))
     };
     let folder = m.dir().map(|d| d.join("skills"));
     drop(m);
 
-    let mut out = col().child(heading(t, "What it remembers")).child(list_group(t, "g-memories", memories, 170.0));
+    let mut out = col().child(heading(t, tr("settings.memory.memories.heading"))).child(list_group(t, "g-memories", memories, 170.0));
     if s.skill_edit.is_none() {
         out = out.children(error.clone());
     }
-    out = out.child(note(t, "Kept when you ask (“remember that …”) and sent with every request, next to your Notes in the Assistant pane. Passwords, card numbers and one-time codes are never kept."));
-    let mut skills_head = row().key("skills-head").w_full().center_y().child(heading(t, "Skills")).child(el().grow(1.0));
+    out = out.child(note(t, tr("settings.memory.memories.note")));
+    let mut skills_head = row().key("skills-head").w_full().center_y().child(heading(t, tr("settings.memory.skills.heading"))).child(el().grow(1.0));
     if let Some(dir) = folder {
-        skills_head = skills_head.child(push_button(t, "skills-folder", "Show in Finder", false, move |_, _| {
+        skills_head = skills_head.child(push_button(t, "skills-folder", tr("settings.memory.skills.show_in_finder"), false, move |_, _| {
             let _ = crate::memory::private_dir(&dir);
             let _ = std::process::Command::new("open").arg(&dir).spawn();
         }));
@@ -1413,10 +1413,10 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
     if s.skill_edit.is_some() {
         out = out.children(error);
     }
-    out.child(note(t, "Saved procedures, one plain file each. The assistant sees their names and what they’re for, and reads a skill’s steps only when a request needs it. It asks before it saves or deletes one."))
-        .child(heading(t, "Conversations"))
-        .child(group(t, "g-conv", vec![setting(t, "conv-row", &count, Some("Open, continue or delete one from the history in the assistant panel."), clear)]))
-        .child(note(t, "Everything stays in files on this Mac. A past conversation is sent to the model only when you continue it."))
+    out.child(note(t, tr("settings.memory.skills.note")))
+        .child(heading(t, tr("settings.memory.conversations.heading")))
+        .child(group(t, "g-conv", vec![setting(t, "conv-row", &count, Some(tr("settings.memory.conversations.caption")), clear)]))
+        .child(note(t, tr("settings.memory.conversations.note")))
 }
 
 /// A group whose rows scroll past `max_h`.
@@ -1522,7 +1522,7 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
             &format!("{prefix}-custom-row"),
             tr("settings.model_id"),
             Some(b.custom_help()),
-            field(t, &s.model_ids[i], &format!("{prefix}-model"), "provider/model", 260.0)
+            field(t, &s.model_ids[i], &format!("{prefix}-model"), tr("settings.model_id_placeholder"), 260.0)
                 .on_edit(move |ui: &mut Ui| &mut ui.settings.model_ids[b.index()])
                 .on_submit(move |ui: &mut Ui, tx| commit_model(ui, b, tx))
                 .on_focus_change(move |ui: &mut Ui, focused, tx| {
@@ -3262,11 +3262,101 @@ mod tests {
         crate::i18n::apply("pt");
         for pane in PANES.map(|(p, _)| p) {
             let r = rt(pane);
-            let labels: Vec<String> = r.elements().into_iter().filter_map(|e| e.label).collect();
-            for english in ["Settings", "Save", "Show", "Speak", "Search", "Delete", "Change…", "Check Now", "Import from", "Provider", "Model ID", "Notes for the assistant", "Keyboard shortcut", "Microphone", "Accent color"] {
-                assert!(!labels.iter().any(|l| l == english), "{pane:?} still says {english:?}: {labels:?}");
+            let strings: Vec<String> = r.elements().into_iter().flat_map(|e| e.label.into_iter().chain(e.text)).collect();
+            for english in [
+                "Settings", "Save", "Show", "Show in Finder", "Speak", "Search", "Delete", "Delete All", "Clear All…",
+                "Cancel", "Edit", "Change…", "Check Now", "Import from", "Provider", "Model ID", "Notes for the assistant",
+                "Keyboard shortcut", "Microphone", "Accent color", "What it remembers", "Skills", "Conversations",
+                "No saved conversations", "Use it for", "Steps", "Empty for any site.",
+            ] {
+                assert!(!strings.iter().any(|s| s == english), "{pane:?} still says {english:?}: {strings:?}");
             }
         }
+        crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn memory_pane_is_drawn_in_portuguese_across_all_states() {
+        let strings = |r: &rune::Runtime<Ui>| -> Vec<String> {
+            r.elements().into_iter().flat_map(|e| e.label.into_iter().chain(e.text)).collect()
+        };
+        let assert_no_english = |all: &[String], state: &str| {
+            for english in [
+                "What it remembers", "Skills", "Show in Finder", "Use it for", "Empty for any site.", "Steps",
+                "Cancel", "Save", "Edit", "Delete", "Conversations", "No saved conversations", "Clear All…", "Delete All",
+            ] {
+                assert!(!all.iter().any(|s| s == english), "Memory pane ({state}) still says {english:?}: {all:?}");
+            }
+            for english in [
+                "Nothing yet.", "No skills yet.", "saved conversation", "not saved, it looks like",
+                "Everything stays in files on this Mac",
+            ] {
+                assert!(!all.iter().any(|s| s.contains(english)), "Memory pane ({state}) still has {english:?}: {all:?}");
+            }
+        };
+
+        crate::i18n::apply("pt");
+        // Empty state.
+        let r = rt(Pane::Memory);
+        let all = strings(&r);
+        for want in ["O que ele lembra", "Habilidades", "Conversas", "Nenhuma conversa salva"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert!(all.iter().any(|s| s.contains("lembre que")), "{all:?}");
+        assert!(all.iter().any(|s| s.contains("salve isso como uma habilidade")), "{all:?}");
+        assert_no_english(&all, "empty");
+
+        // Populated state + conversation counts + clear confirmation.
+        let mut r = memory_rt();
+        r.update(|ui, _| ui.add_log(crate::ui::Role::User, "abrir hacker news".into(), false));
+        r.frame(0.2);
+        let all = strings(&r);
+        for want in ["1 conversa salva", "Limpar Tudo…", "Editar", "Excluir"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert_no_english(&all, "populated-1");
+
+        r.update(|ui, _| {
+            ui.new_conversation();
+            ui.add_log(crate::ui::Role::User, "resumir página".into(), false);
+        });
+        r.frame(0.3);
+        let all = strings(&r);
+        assert!(all.iter().any(|s| s == "2 conversas salvas"), "{all:?}");
+        assert_no_english(&all, "populated-2");
+
+        r.click("conv-clear");
+        r.frame(0.4);
+        let all = strings(&r);
+        for want in ["Cancelar", "Excluir Tudo"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert_no_english(&all, "clearing");
+
+        // Memory edit + secret refusal error.
+        r.click("mem-edit1");
+        r.frame(0.5);
+        r.state.settings.memory_text = TextEdit::new("my PIN is 4921");
+        r.click("mem-save");
+        r.frame(0.6);
+        let all = strings(&r);
+        for want in ["Cancelar", "Salvar"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert!(all.iter().any(|s| s.contains("não salvo") && s.contains("um código de uso único")), "{all:?}");
+        assert_no_english(&all, "memory-edit");
+
+        // Skill editor.
+        r.click("mem-cancel");
+        r.frame(0.7);
+        r.click("skill-edit0");
+        r.frame(0.8);
+        let all = strings(&r);
+        for want in ["Nome", "Usar para", "Site", "Vazio para qualquer site.", "Passos", "Cancelar", "Salvar"] {
+            assert!(all.iter().any(|s| s == want), "missing {want:?} in {all:?}");
+        }
+        assert_no_english(&all, "skill-edit");
+
         crate::i18n::apply("en");
     }
 

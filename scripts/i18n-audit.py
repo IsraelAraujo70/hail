@@ -19,9 +19,10 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent / "src"
 
 CALLS = [
-    "text", "label", ".label", ".help", ".placeholder", "heading", "note", "setting", "push_button", "section_title",
-    "choice", "popup", "field", "MenuItem::new", "MenuItem::about", "MenuItem::submenu", "MenuItem::with_action",
-    "item", "set_status", "status", ".status", ".log", "add_log", "tool_button", "chip", "seg",
+    "text", "label", ".label", ".help", ".placeholder", "heading", "note", "setting", "push_button", "small_button",
+    "icon_button", "button", "section_title", "choice", "popup", "field", "MenuItem::new", "MenuItem::about",
+    "MenuItem::submenu", "MenuItem::with_action", "item", "set_status", "status", ".status", ".log", "add_log",
+    "tool_button", "chip", "seg",
 ]
 
 # Never shown to a person, or the same in every language. The menu names are English keys that
@@ -77,13 +78,13 @@ def args_of(src: str, open_at: int):
     return args
 
 
-LITERAL = re.compile(r'^\s*(?:format!\(\s*)?"((?:[^"\\]|\\.)*)"')
+LITERAL = re.compile(r'^\s*(?:Some\(\s*)?(?:format!\(\s*)?"((?:[^"\\]|\\.)*)"')
 
 
 def visible(text: str) -> bool:
     words = re.sub(r"\{[^}]*\}", "", text)
-    # `sidebar`, `prev-tab`, `provider/model`: element keys, ids and formats are not words.
-    if re.fullmatch(r"[a-z0-9_./\-]+", words):
+    # `sidebar`, `prev-tab`, `provider/model`, `cmd+t`: element keys, ids, shortcuts and formats are not words.
+    if re.fullmatch(r"[a-z0-9_./\-+]+", words):
         return False
     return bool(re.search(r"[A-Za-z]{2,}", words)) and words.strip() not in ALLOWED
 
