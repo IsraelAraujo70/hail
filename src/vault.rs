@@ -79,41 +79,34 @@ pub fn save(logins: &[Login]) -> Result<(), String> {
     keychain::set(&service(), ACCOUNT, &json)
 }
 
-/// Which persona a login belongs to, and the first persona's id that a login without one means.
-#[derive(Clone, Copy)]
-pub struct Owner<'a> {
-    pub persona: &'a str,
-    pub first: &'a str,
+/// Whether `l` is the login `origin` + `username` of `persona`: logins are keyed by all three.
+fn same(l: &Login, origin: &str, username: &str, persona: &str) -> bool {
+    l.origin == origin && l.username == username && l.persona() == persona
 }
 
-/// Whether `l` is the login `origin` + `username` of `owner`'s persona: logins are keyed by all three.
-fn same(l: &Login, origin: &str, username: &str, owner: Owner) -> bool {
-    l.origin == origin && l.username == username && l.persona_or(owner.first) == owner.persona
-}
-
-/// Adds logins to `owner`'s persona, keyed by persona + origin + username; a later password for the
+/// Adds logins to `persona`, keyed by persona + origin + username; a later password for the
 /// same key replaces the old one. Returns `(added, updated)`; a login already stored unchanged
 /// counts as neither.
-pub fn merge(imported: Vec<Login>, owner: Owner) -> Result<(usize, usize), String> {
+pub fn merge(imported: Vec<Login>, persona: &str) -> Result<(usize, usize), String> {
     let mut all = load()?;
-    let (added, updated) = merge_into(&mut all, imported, owner);
+    let (added, updated) = merge_into(&mut all, imported, persona);
     if added + updated > 0 {
         save(&all)?;
     }
     Ok((added, updated))
 }
 
-fn merge_into(all: &mut Vec<Login>, imported: Vec<Login>, owner: Owner) -> (usize, usize) {
+fn merge_into(all: &mut Vec<Login>, imported: Vec<Login>, persona: &str) -> (usize, usize) {
     let (mut added, mut updated) = (0, 0);
     for mut l in imported {
-        match all.iter_mut().find(|e| same(e, &l.origin, &l.username, owner)) {
+        match all.iter_mut().find(|e| same(e, &l.origin, &l.username, persona)) {
             Some(e) if e.password == l.password => {}
             Some(e) => {
                 e.password = l.password;
                 updated += 1;
             }
             None => {
-                l.persona = Some(owner.persona.to_owned());
+                l.persona = Some(persona.to_owned());
                 all.push(l);
                 added += 1;
             }
@@ -122,11 +115,11 @@ fn merge_into(all: &mut Vec<Login>, imported: Vec<Login>, owner: Owner) -> (usiz
     (added, updated)
 }
 
-/// Deletes one login of `owner`'s persona; `Ok(false)` if there was none.
-pub fn remove(origin: &str, username: &str, owner: Owner) -> Result<bool, String> {
+/// Deletes one login of `persona`; `Ok(false)` if there was none.
+pub fn remove(origin: &str, username: &str, persona: &str) -> Result<bool, String> {
     let mut all = load()?;
     let before = all.len();
-    all.retain(|l| !same(l, origin, username, owner));
+    all.retain(|l| !same(l, origin, username, persona));
     if all.len() == before {
         return Ok(false);
     }
@@ -134,9 +127,9 @@ pub fn remove(origin: &str, username: &str, owner: Owner) -> Result<bool, String
     Ok(true)
 }
 
-/// Moves one login from `from`'s persona to `to`; a login the other persona already had under the
+/// Moves one login from persona `from` to `to`; a login the other persona already had under the
 /// same site and username gives way to it. `Ok(false)` if there was none to move.
-pub fn move_login(origin: &str, username: &str, from: Owner, to: &str) -> Result<bool, String> {
+pub fn move_login(origin: &str, username: &str, from: &str, to: &str) -> Result<bool, String> {
     let mut all = load()?;
     let moved = move_in(&mut all, origin, username, from, to);
     if moved {
@@ -145,20 +138,20 @@ pub fn move_login(origin: &str, username: &str, from: Owner, to: &str) -> Result
     Ok(moved)
 }
 
-fn move_in(all: &mut Vec<Login>, origin: &str, username: &str, from: Owner, to: &str) -> bool {
+fn move_in(all: &mut Vec<Login>, origin: &str, username: &str, from: &str, to: &str) -> bool {
     let Some(i) = all.iter().position(|l| same(l, origin, username, from)) else { return false };
     let mut l = all.remove(i);
-    all.retain(|e| !same(e, origin, username, Owner { persona: to, first: from.first }));
+    all.retain(|e| !same(e, origin, username, to));
     l.persona = Some(to.to_owned());
     all.push(l);
     true
 }
 
 /// Deletes every login of a persona that is being deleted; returns how many went.
-pub fn remove_persona(owner: Owner) -> Result<usize, String> {
+pub fn remove_persona(persona: &str) -> Result<usize, String> {
     let mut all = load()?;
     let before = all.len();
-    all.retain(|l| l.persona_or(owner.first) != owner.persona);
+    all.retain(|l| l.persona() != persona);
     let gone = before - all.len();
     if gone > 0 {
         save(&all)?;
@@ -188,9 +181,9 @@ pub enum SourceState {
 pub trait LoginSource: Sync {
     fn name(&self) -> &'static str;
     fn state(&self) -> SourceState;
-    /// Every account saved for exactly `origin`, in every persona (`first` is the first persona's id).
-    fn find(&self, origin: &str, first: &str) -> Result<Vec<Account>, String>;
-    fn reveal(&self, account: &Account, first: &str) -> Result<String, String>;
+    /// Every account saved for exactly `origin`, in every persona.
+    fn find(&self, origin: &str) -> Result<Vec<Account>, String>;
+    fn reveal(&self, account: &Account) -> Result<String, String>;
 }
 
 /// The Keychain item above.
@@ -205,20 +198,19 @@ impl LoginSource for Keychain {
         if cfg!(target_os = "macos") { SourceState::Ready } else { SourceState::Unavailable("the login vault needs the macOS Keychain".into()) }
     }
 
-    fn find(&self, origin: &str, first: &str) -> Result<Vec<Account>, String> {
-        Ok(accounts(&load()?, origin, first, self.name()))
+    fn find(&self, origin: &str) -> Result<Vec<Account>, String> {
+        Ok(accounts(&load()?, origin, self.name()))
     }
 
-    fn reveal(&self, account: &Account, first: &str) -> Result<String, String> {
-        let owner = Owner { persona: &account.persona, first };
-        load()?.into_iter().find(|l| same(l, &account.origin, &account.username, owner)).map(|l| l.password).ok_or_else(|| "the saved login is gone".to_owned())
+    fn reveal(&self, account: &Account) -> Result<String, String> {
+        load()?.into_iter().find(|l| same(l, &account.origin, &account.username, &account.persona)).map(|l| l.password).ok_or_else(|| "the saved login is gone".to_owned())
     }
 }
 
-fn accounts(all: &[Login], origin: &str, first: &str, source: &'static str) -> Vec<Account> {
+fn accounts(all: &[Login], origin: &str, source: &'static str) -> Vec<Account> {
     all.iter()
         .filter(|l| l.origin == origin)
-        .map(|l| Account { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona_or(first).to_owned(), source })
+        .map(|l| Account { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona().to_owned(), source })
         .collect()
 }
 
@@ -228,11 +220,11 @@ pub static SOURCES: &[&dyn LoginSource] = &[&Keychain];
 /// The accounts saved for the page at `url`, from every ready source and in every persona. Scheme,
 /// host and port must match exactly: an http page never gets an https login, and no subdomain or
 /// suffix matching. A source that fails reads as "none saved" there.
-pub fn find(url: &str, first: &str) -> Vec<Account> {
+pub fn find(url: &str) -> Vec<Account> {
     let Some(origin) = origin_of(url) else { return Vec::new() };
     let mut out = Vec::new();
     for source in SOURCES.iter().filter(|s| s.state() == SourceState::Ready) {
-        match source.find(&origin, first) {
+        match source.find(&origin) {
             Ok(found) => out.extend(found),
             Err(e) => eprintln!("[vault] {}: {e}", source.name()),
         }
@@ -241,9 +233,9 @@ pub fn find(url: &str, first: &str) -> Vec<Account> {
 }
 
 /// The password of an account `find` returned, from the source that holds it.
-pub fn reveal(account: &Account, first: &str) -> Result<String, String> {
+pub fn reveal(account: &Account) -> Result<String, String> {
     let source = SOURCES.iter().find(|s| s.name() == account.source).ok_or("that login source is gone")?;
-    source.reveal(account, first)
+    source.reveal(account)
 }
 
 #[cfg(test)]
@@ -257,13 +249,9 @@ mod tests {
     const FIRST: &str = crate::persona::DEFAULT_ID;
     const WORK: &str = "0123456789abcdef4123456789abcdef";
 
-    fn owner(persona: &str) -> Owner<'_> {
-        Owner { persona, first: FIRST }
-    }
-
     fn users(all: &[Login], url: &str) -> Vec<(String, String)> {
         let o = origin_of(url).unwrap_or_default();
-        accounts(all, &o, FIRST, "Hail Keychain").into_iter().map(|a| (a.username, a.persona)).collect()
+        accounts(all, &o, "Hail Keychain").into_iter().map(|a| (a.username, a.persona)).collect()
     }
 
     #[test]
@@ -286,7 +274,7 @@ mod tests {
         assert!(names("https://www.example.com/").is_empty()); // no subdomain matching
         assert!(names("https://evil-example.com/").is_empty()); // no suffix matching
         assert!(names("https://example.com.evil.test/").is_empty());
-        assert!(find("about:blank", FIRST).is_empty());
+        assert!(find("about:blank").is_empty());
     }
 
     #[test]
@@ -295,23 +283,23 @@ mod tests {
         let (added, updated) = merge_into(
             &mut all,
             vec![login("https://a.test", "ana", "new"), login("https://a.test", "bia", "x"), login("https://b.test", "ana", "y"), login("https://b.test", "ana", "y")],
-            owner(FIRST),
+            FIRST,
         );
         assert_eq!((added, updated), (2, 1));
         assert_eq!(all.len(), 3);
         assert_eq!(all[0].password, "new");
-        assert_eq!(merge_into(&mut all, vec![login("https://a.test", "ana", "new")], owner(FIRST)), (0, 0));
+        assert_eq!(merge_into(&mut all, vec![login("https://a.test", "ana", "new")], FIRST), (0, 0));
     }
 
     #[test]
-    fn logins_are_keyed_by_persona_and_a_vault_from_before_personas_is_the_first_personas() {
+    fn logins_are_keyed_by_persona_and_a_vault_from_before_personas_is_personals() {
         // The vault as an install from before personas saved it: no persona field at all.
         let old: Vec<Login> = serde_json::from_str(r#"[{"origin":"https://mail.example.com","username":"you@gmail.com","password":"p1"}]"#).unwrap();
         let mut all = old.clone();
         assert_eq!(users(&all, "https://mail.example.com/"), [("you@gmail.com".to_owned(), FIRST.to_owned())]);
         // The same site and username in Work is a second login, not an update of the first.
-        assert_eq!(merge_into(&mut all, vec![login("https://mail.example.com", "you@gmail.com", "p2")], owner(WORK)), (1, 0));
-        assert_eq!(merge_into(&mut all, vec![login("https://mail.example.com", "ana@acme.com", "p3")], owner(WORK)), (1, 0));
+        assert_eq!(merge_into(&mut all, vec![login("https://mail.example.com", "you@gmail.com", "p2")], WORK), (1, 0));
+        assert_eq!(merge_into(&mut all, vec![login("https://mail.example.com", "ana@acme.com", "p3")], WORK), (1, 0));
         let mut got = users(&all, "https://mail.example.com/");
         got.sort();
         assert_eq!(got.len(), 3);
@@ -320,18 +308,26 @@ mod tests {
         let json = serde_json::to_string(&all).unwrap();
         assert!(json.contains(&format!(r#""persona":"{WORK}""#)) && !json.contains(r#""persona":null"#), "{}", json.replace(|c: char| c.is_ascii_digit(), "#"));
 
-        assert!(move_in(&mut all, "https://mail.example.com", "ana@acme.com", owner(WORK), FIRST));
+        assert!(move_in(&mut all, "https://mail.example.com", "ana@acme.com", WORK, FIRST));
         assert_eq!(users(&all, "https://mail.example.com/").iter().filter(|(_, p)| p == FIRST).count(), 2, "moved to Personal");
-        assert!(!move_in(&mut all, "https://mail.example.com", "ana@acme.com", owner(WORK), FIRST), "nothing left to move");
+        assert!(!move_in(&mut all, "https://mail.example.com", "ana@acme.com", WORK, FIRST), "nothing left to move");
         // Moving onto a login the other persona already has: the moved one wins, no duplicate.
-        assert!(move_in(&mut all, "https://mail.example.com", "you@gmail.com", owner(WORK), FIRST));
+        assert!(move_in(&mut all, "https://mail.example.com", "you@gmail.com", WORK, FIRST));
         assert_eq!(all.iter().filter(|l| l.username == "you@gmail.com").map(|l| l.password.as_str()).collect::<Vec<_>>(), ["p2"]);
+    }
+
+    #[test]
+    fn a_login_from_before_personas_never_follows_another_persona_to_first_place() {
+        // Personal deleted, its logins not yet gone from the Keychain (or the removal was refused):
+        // they still read as Personal's, never as the persona that's first now.
+        let all: Vec<Login> = serde_json::from_str(r#"[{"origin":"https://mail.example.com","username":"you@gmail.com","password":"p1"}]"#).unwrap();
+        assert_eq!(users(&all, "https://mail.example.com/"), [("you@gmail.com".to_owned(), FIRST.to_owned())]);
     }
 
     #[test]
     fn an_account_never_carries_the_password() {
         let all = [login("https://a.test", "ana", "hunter2-secret")];
-        let found = accounts(&all, "https://a.test", FIRST, "Hail Keychain");
+        let found = accounts(&all, "https://a.test", "Hail Keychain");
         assert!(!format!("{found:?}").contains("hunter2"));
         assert!(!format!("{:?}", all[0]).contains("hunter2"), "the Debug impl hides it");
     }
@@ -353,18 +349,18 @@ mod tests {
         let _cleanup = Cleanup(svc.clone());
 
         assert_eq!(load().unwrap(), []); // missing item reads as empty
-        assert_eq!(merge(vec![login("https://example.com", "ana", "pw1"), login("http://example.com", "ana", "pw2")], owner(FIRST)).unwrap(), (2, 0));
-        assert_eq!(merge(vec![login("https://example.com", "ana", "pw3")], owner(FIRST)).unwrap(), (0, 1));
+        assert_eq!(merge(vec![login("https://example.com", "ana", "pw1"), login("http://example.com", "ana", "pw2")], FIRST).unwrap(), (2, 0));
+        assert_eq!(merge(vec![login("https://example.com", "ana", "pw3")], FIRST).unwrap(), (0, 1));
         assert_eq!(load().unwrap().len(), 2);
-        let reveal_first = |url: &str| find(url, FIRST).first().map(|a| reveal(a, FIRST).unwrap());
+        let reveal_first = |url: &str| find(url).first().map(|a| reveal(a).unwrap());
         assert_eq!(reveal_first("https://example.com/path").as_deref(), Some("pw3"));
         assert_eq!(reveal_first("http://example.com/").as_deref(), Some("pw2"));
-        assert!(find("https://www.example.com/", FIRST).is_empty());
-        assert!(find("https://example.com:8443/", FIRST).is_empty());
-        assert!(remove("https://example.com", "nobody", owner(FIRST)).unwrap() == false);
-        assert!(remove("https://example.com", "ana", owner(WORK)).unwrap() == false, "Work has no such login");
-        assert!(remove("https://example.com", "ana", owner(FIRST)).unwrap());
-        assert!(remove("http://example.com", "ana", owner(FIRST)).unwrap());
+        assert!(find("https://www.example.com/").is_empty());
+        assert!(find("https://example.com:8443/").is_empty());
+        assert!(remove("https://example.com", "nobody", FIRST).unwrap() == false);
+        assert!(remove("https://example.com", "ana", WORK).unwrap() == false, "Work has no such login");
+        assert!(remove("https://example.com", "ana", FIRST).unwrap());
+        assert!(remove("http://example.com", "ana", FIRST).unwrap());
         // Last removal deletes the Keychain item itself.
         assert_eq!(keychain::get(&svc, ACCOUNT).unwrap(), None);
         println!("vault round trip ok on service {svc}");

@@ -361,7 +361,6 @@ impl Ui {
             return;
         }
         let Some(persona) = self.prefs.persona(id).cloned() else { return };
-        let first = self.prefs.first_persona().id.clone();
         if self.tabs.iter().all(|t| t.persona == id) {
             let other = self.prefs.personas.iter().find(|p| p.id != id).map(|p| p.id.clone()).unwrap_or_default();
             if !self.open_tab_in(None, &other, false, tx) {
@@ -373,17 +372,20 @@ impl Ui {
             close_id(self, tab);
         }
         self.edit_personas(|list| list.retain(|p| p.id != id), tx);
+        if self.settings.login_persona.as_deref() == Some(id) {
+            self.settings.login_persona = None;
+        }
         self.shared.library.lock().unwrap().remove(id);
         self.refresh_favorites();
         let shared = self.shared.clone();
         let gone = id.to_owned();
         std::thread::spawn(move || {
-            if let Err(e) = vault::remove_persona(vault::Owner { persona: &gone, first: &first }) {
+            if let Err(e) = vault::remove_persona(&gone) {
                 eprintln!("[vault] {e}");
             }
             crate::refresh_logins(&shared);
         });
-        remove_store(self.shared.clone(), persona, true);
+        remove_store(self.shared.clone(), persona, 5);
     }
 
     /// Reopens the active tab's page in `persona` (a tab's persona never changes): a new tab there,
@@ -646,9 +648,12 @@ impl Ui {
         }
         let origin = vault::origin_of(&t.url)?;
         let origins = self.shared.login_origins.lock().unwrap();
-        let personas = origins.get(&origin).filter(|p| !p.is_empty())?;
+        let personas: Vec<String> = origins.get(&origin)?.iter().filter(|p| self.prefs.persona(p).is_some()).cloned().collect();
+        if personas.is_empty() {
+            return None;
+        }
         let own = self.persona(&t.persona).id.clone();
-        Some(if personas.contains(&own) { KeyLook::Own } else { KeyLook::Elsewhere(personas.clone()) })
+        Some(if personas.contains(&own) { KeyLook::Own } else { KeyLook::Elsewhere(personas) })
     }
 
     // ── Favicons ──────────────────────────────────────────
@@ -1214,9 +1219,9 @@ impl Ui {
             return;
         }
         let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
-        let (shared, first, names) = (self.shared.clone(), self.prefs.first_persona().id.clone(), self.persona_names());
+        let (shared, known, names) = (self.shared.clone(), self.persona_ids(), self.persona_names());
         std::thread::spawn(move || {
-            let accounts = vault::find(&url, &first);
+            let accounts = known_accounts(&url, &known);
             match fill::plan(&accounts, &persona, username.as_deref()) {
                 fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, reply),
                 // What only the model reads stays in English, like its other tool results.
@@ -1225,14 +1230,23 @@ impl Ui {
                     let _ = reply.send(format!("several accounts are saved for this site in {}: {list}. Call fill_login again with the username the user wants.", names(&persona)));
                 }
                 fill::Plan::Elsewhere(others) => {
-                    let mut where_: Vec<String> = others.iter().map(|a| names(&a.persona)).collect();
-                    where_.dedup();
+                    let mut where_: Vec<String> = Vec::new();
+                    for name in others.iter().map(|a| names(&a.persona)) {
+                        if !where_.contains(&name) {
+                            where_.push(name);
+                        }
+                    }
                     let _ = reply.send(format!("no {} login for this site; one is saved in {}. Nothing was filled: crossing personas is the user's choice, from the key button in the address bar.", names(&persona), where_.join(", ")));
                 }
                 fill::Plan::Nothing if username.is_some() => drop(reply.send(format!("no saved account named {} in {} for this site", username.unwrap_or_default(), names(&persona)))),
                 fill::Plan::Nothing => drop(reply.send(tr_with("fill.none", &[("site", &library::host(&url))]))),
             }
         });
+    }
+
+    /// Every persona's id, for threads that can't reach `prefs`.
+    fn persona_ids(&self) -> Vec<String> {
+        self.prefs.personas.iter().map(|p| p.id.clone()).collect()
     }
 
     /// A function naming personas by id, for threads that can't reach `prefs`.
@@ -1247,9 +1261,9 @@ impl Ui {
     fn fill_from_key_button(&mut self) {
         let Some(t) = self.active_tab() else { return };
         let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
-        let (shared, first) = (self.shared.clone(), self.prefs.first_persona().id.clone());
+        let (shared, known) = (self.shared.clone(), self.persona_ids());
         std::thread::spawn(move || {
-            let accounts = vault::find(&url, &first);
+            let accounts = known_accounts(&url, &known);
             shared.clone().ui(move |ui, tx| {
                 if ui.active_id() != tab {
                     return;
@@ -1463,30 +1477,40 @@ pub enum Cross {
     FillHere,
 }
 
-/// Where a fill from the key button reports: the status line (the fill itself logs the line).
+/// Where a fill from the key button reports: the status line, and the assistant panel when it
+/// filled (an assistant fill reaches the panel as the assistant's own step).
 fn status_reply(shared: &Arc<Shared>) -> Sender<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let shared = shared.clone();
     std::thread::spawn(move || {
         if let Ok(r) = rx.recv_timeout(Duration::from_secs(30)) {
-            let kind = if r.starts_with("error") { Kind::Error } else { Kind::Done };
-            shared.status(&r, kind);
+            let failed = r.starts_with("error");
+            shared.status(&r, if failed { Kind::Error } else { Kind::Done });
+            if !failed {
+                shared.log(Role::Done, &r);
+            }
         }
     });
     tx
 }
 
+/// The accounts saved for `url` in personas that still exist: a deleted persona's logins, still on
+/// their way out of the Keychain, belong to nobody.
+fn known_accounts(url: &str, known: &[String]) -> Vec<vault::Account> {
+    vault::find(url).into_iter().filter(|a| known.contains(&a.persona)).collect()
+}
+
 /// Deletes a persona's data store; WebKit refuses while a page of it is still going away, so a
-/// refusal is tried once more a moment later.
-fn remove_store(shared: Arc<Shared>, persona: Persona, retry: bool) {
+/// refusal is tried again a second later, `tries` times in all.
+fn remove_store(shared: Arc<Shared>, persona: Persona, tries: u32) {
     let again = shared.clone();
     let p = persona.clone();
     web::remove_store(&persona, move |ok| {
-        if !ok && retry {
+        if !ok && tries > 1 {
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(1));
                 let s = again.clone();
-                again.ui(move |_, _| remove_store(s, p, false));
+                again.ui(move |_, _| remove_store(s, p, tries - 1));
             });
         } else if !ok {
             eprintln!("[persona] WebKit kept the data store of a deleted persona");
@@ -1498,13 +1522,11 @@ fn remove_store(shared: Arc<Shared>, persona: Persona, retry: bool) {
 /// `crossed` names the tab's persona when the user chose another persona's login for it.
 fn reveal_and_fill(shared: Arc<Shared>, tab: u64, account: vault::Account, crossed: Option<String>, reply: Sender<String>) {
     std::thread::spawn(move || {
-        let first = shared.config.lock().unwrap().first_persona().id.clone();
-        match vault::reveal(&account, &first) {
+        match vault::reveal(&account) {
             Ok(password) => {
-                let s = shared.clone();
                 shared.ui(move |ui, _| {
                     let line = fill::line(&account, &ui.persona(&account.persona).label(), crossed.as_deref());
-                    fill_with(&s, tab, &account, &password, line, reply);
+                    fill_with(tab, &account, &password, line, reply);
                 });
             }
             Err(e) => drop(reply.send(format!("error: {e}"))),
@@ -1514,7 +1536,7 @@ fn reveal_and_fill(shared: Arc<Shared>, tab: u64, account: vault::Account, cross
 
 /// Fills a saved login into tab `tab` and reports `line` (account · persona · source). The password
 /// goes straight into the page; neither the reply nor any log carries it.
-fn fill_with(shared: &Arc<Shared>, tab: u64, account: &vault::Account, password: &str, line: String, reply: Sender<String>) {
+fn fill_with(tab: u64, account: &vault::Account, password: &str, line: String, reply: Sender<String>) {
     // The page checks the origin too, but the password shouldn't reach a page that already left.
     if web::current_url(tab).and_then(|u| vault::origin_of(&u)).as_deref() != Some(account.origin.as_str()) {
         let _ = reply.send("error: the page moved to another site before the password was filled".into());
@@ -1527,7 +1549,6 @@ fn fill_with(shared: &Arc<Shared>, tab: u64, account: &vault::Account, password:
         Value::String(account.origin.clone())
     ));
     let r2 = reply.clone();
-    let shared = shared.clone();
     let found = web::with(tab, move |v| {
         v.evaluate_script_with_callback(&js, move |r| {
             let r: Value = serde_json::from_str(&r).unwrap_or(Value::String(r));
@@ -1537,10 +1558,7 @@ fn fill_with(shared: &Arc<Shared>, tab: u64, account: &vault::Account, password:
             };
             let msg = match r.get("__error").and_then(Value::as_str) {
                 Some(e) => format!("error: {e}"),
-                None => {
-                    shared.log(Role::Done, &line);
-                    line.clone()
-                }
+                None => line.clone(),
             };
             let _ = r2.send(msg);
         })
@@ -3471,18 +3489,29 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_personas_logins_draw_no_key() {
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.shared.login_origins.lock().unwrap().insert("https://news.ycombinator.com".into(), vec!["0123456789abcdef4123456789abcdef".into()]);
+        ui.tabs[1].login = true;
+        assert_eq!(ui.key_button(&ui.tabs[1]), None, "a persona that's gone has no logins to offer");
+    }
+
+    #[test]
     fn deleting_a_persona_takes_its_tabs_and_the_last_one_stays() {
         let mut ui = Ui::headless();
         demo_personas(&mut ui);
         *ui.shared.config.lock().unwrap() = ui.prefs.clone();
         let work = ui.prefs.personas[1].id.clone();
         ui.shared.library.lock().unwrap().get(&work).visit("https://acme.atlassian.net/", "Jira");
+        ui.settings.login_persona = Some(work.clone());
         let mut r = rt(ui);
         r.update(|ui, tx| ui.delete_persona(&work, tx));
         r.frame(0.1);
         assert_eq!(r.state.prefs.personas.len(), 1);
         assert_eq!(r.state.shared.config().personas.len(), 1, "saved");
         assert_eq!(r.state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3], "its tabs went first");
+        assert_eq!(r.state.settings.login_persona, None, "Passwords no longer filters on it");
         assert!(r.state.shared.library.lock().unwrap().get(&work).history.is_empty(), "its history went too");
         assert!(r.find("persona-chip").is_none(), "one persona again: no chip");
         r.update(|ui, tx| ui.delete_persona(crate::persona::DEFAULT_ID, tx));

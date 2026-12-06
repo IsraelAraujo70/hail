@@ -58,15 +58,17 @@ pub struct Login {
     pub username: String,
     pub password: String,
     /// The persona this login belongs to (`persona::Persona::id`). None, as every login saved before
-    /// personas has, means the first persona; an older build reading the vault ignores the field.
+    /// personas has, means the persona that install became ("Personal", `persona::DEFAULT_ID`), and
+    /// only that one: deleting it never hands such a login to another persona. An older build
+    /// reading the vault ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
 }
 
 impl Login {
-    /// The persona this login belongs to, given the first persona's id.
-    pub fn persona_or<'a>(&'a self, first: &'a str) -> &'a str {
-        self.persona.as_deref().unwrap_or(first)
+    /// The persona this login belongs to.
+    pub fn persona(&self) -> &str {
+        self.persona.as_deref().unwrap_or(crate::persona::DEFAULT_ID)
     }
 }
 

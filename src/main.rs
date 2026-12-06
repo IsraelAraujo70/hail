@@ -108,21 +108,30 @@ pub fn refresh_logins(shared: &Arc<Shared>) {
             eprintln!("[vault] {e}");
             Vec::new()
         });
-        let first = shared.config.lock().unwrap().first_persona().id.clone();
-        let mut origins: HashMap<String, Vec<String>> = HashMap::new();
-        for l in &logins {
-            let personas = origins.entry(l.origin.clone()).or_default();
-            if !personas.iter().any(|p| p == l.persona_or(&first)) {
-                personas.push(l.persona_or(&first).to_owned());
-            }
-        }
+        let personas: Vec<String> = shared.config.lock().unwrap().personas.iter().map(|p| p.id.clone()).collect();
+        let (origins, list) = index_logins(&logins, &personas);
         *shared.login_origins.lock().unwrap() = origins;
-        let list: Vec<settings::SavedLogin> = logins.iter().map(|l| settings::SavedLogin { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona_or(&first).to_owned() }).collect();
         shared.ui(move |ui, _| {
             ui.settings.logins = Some(list);
             ui.sync_tabs();
         });
     });
+}
+
+/// What the window knows of the saved logins (no passwords): the personas with a login at each
+/// origin, and the list Settings shows. A login of a persona that no longer exists (its deletion
+/// still on its way out of the Keychain, or refused there) belongs to nobody: it's left out.
+fn index_logins(logins: &[chrome::Login], personas: &[String]) -> (HashMap<String, Vec<String>>, Vec<settings::SavedLogin>) {
+    let mut origins: HashMap<String, Vec<String>> = HashMap::new();
+    let mut list = Vec::new();
+    for l in logins.iter().filter(|l| personas.iter().any(|p| p == l.persona())) {
+        let at = origins.entry(l.origin.clone()).or_default();
+        if !at.iter().any(|p| p == l.persona()) {
+            at.push(l.persona().to_owned());
+        }
+        list.push(settings::SavedLogin { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona().to_owned() });
+    }
+    (origins, list)
 }
 
 /// The agent's view of the window: every call hops to the UI thread.
@@ -830,6 +839,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deleted_personas_logins_belong_to_nobody_until_they_are_gone() {
+        let login = |user: &str, persona: Option<&str>| crate::chrome::Login { origin: "https://mail.example.com".into(), username: user.into(), password: "pw".into(), persona: persona.map(str::to_owned) };
+        let work = "0123456789abcdef4123456789abcdef".to_owned();
+        // Personal was deleted, so Work is first now; its logins (saved before personas, so with no
+        // persona) haven't left the Keychain yet.
+        let logins = [login("you@gmail.com", None), login("ana@acme.com", Some(&work))];
+        let (origins, list) = super::index_logins(&logins, &[work.clone()]);
+        assert_eq!(origins["https://mail.example.com"], [work.clone()], "Personal's login doesn't become Work's");
+        assert_eq!(list.iter().map(|l| l.username.as_str()).collect::<Vec<_>>(), ["ana@acme.com"]);
+        let (origins, _) = super::index_logins(&logins, &[crate::persona::DEFAULT_ID.into(), work.clone()]);
+        assert_eq!(origins["https://mail.example.com"], [crate::persona::DEFAULT_ID.to_owned(), work]);
+    }
+
     #[test]
     fn shortcuts_are_written_the_mac_way() {
         assert_eq!(super::hotkey_label("alt+Space"), "⌥Space");

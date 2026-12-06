@@ -150,7 +150,7 @@ pub struct SettingsUi {
     pub search: TextEdit,
     /// Passwords shows only this persona's logins (None: every persona's).
     pub login_persona: Option<String>,
-    /// Personas pane: each persona's name as it's typed, by persona id.
+    /// Personas pane: the names being typed, by persona id.
     pub persona_names: HashMap<String, TextEdit>,
     pub profiles: Vec<chrome::Profile>,
     pub profile: usize,
@@ -208,7 +208,8 @@ impl SettingsUi {
         self.notes = TextEdit::new(prefs.instructions.clone());
         self.search = TextEdit::new("");
         self.login_persona = None;
-        self.persona_names = prefs.personas.iter().map(|p| (p.id.clone(), TextEdit::new(p.label()))).collect();
+        // Only names someone types: an untouched "Personal" keeps following the language.
+        self.persona_names.clear();
         self.sites = crate::media::sites();
         self.memory_edit = None;
         self.skill_edit = None;
@@ -1063,13 +1064,14 @@ fn commit_cred(ui: &mut Ui, id: &str, tx: &mut Tx) {
 fn passwords(ui: &Ui, t: &Theme) -> El {
     let s = &ui.settings;
     let several = ui.several_personas();
-    // With several personas a filter picks whose logins show; a login of a persona that's gone
-    // can't be listed under one, so it shows under All.
-    let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| s.login_persona.as_ref().is_none_or(|p| *p == l.persona)).collect();
+    // With several personas a filter picks whose logins show. A filter on a persona deleted since
+    // (or with one persona left, and no menu to change it) is no filter.
+    let filter = s.login_persona.as_ref().filter(|p| several && ui.prefs.persona(p).is_some());
+    let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| filter.is_none_or(|p| *p == l.persona)).collect();
     let count = if all.is_empty() { String::new() } else { format!("({})", all.len()) };
     let mut head = row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).center_y().child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2));
     if several {
-        let current = s.login_persona.as_ref().map_or(tr("settings.passwords.all_personas").to_owned(), |p| ui.persona(p).label());
+        let current = filter.map_or(tr("settings.passwords.all_personas").to_owned(), |p| ui.persona(p).label());
         head = head.child(el().grow(1.0)).child(popup(t, "pw-persona", &current, |ui, tx| {
             let mut items = vec![(String::new(), tr("settings.passwords.all_personas").to_owned())];
             items.extend(ui.prefs.personas.iter().map(|p| (p.id.clone(), p.label())));
@@ -1188,9 +1190,8 @@ fn move_menu(ui: &mut Ui, login: SavedLogin, row: usize, tx: &mut Tx) {
 
 fn move_login(ui: &mut Ui, login: SavedLogin, to: String) {
     let shared = ui.shared.clone();
-    let first = ui.prefs.first_persona().id.clone();
     std::thread::spawn(move || {
-        if let Err(e) = vault::move_login(&login.origin, &login.username, vault::Owner { persona: &login.persona, first: &first }, &to) {
+        if let Err(e) = vault::move_login(&login.origin, &login.username, &login.persona, &to) {
             eprintln!("[vault] {e}");
         }
         crate::refresh_logins(&shared);
@@ -1218,9 +1219,8 @@ fn letter_tile(hue: u32) -> Color {
 
 fn remove_login(ui: &mut Ui, login: SavedLogin) {
     let shared = ui.shared.clone();
-    let first = ui.prefs.first_persona().id.clone();
     std::thread::spawn(move || {
-        if let Err(e) = vault::remove(&login.origin, &login.username, vault::Owner { persona: &login.persona, first: &first }) {
+        if let Err(e) = vault::remove(&login.origin, &login.username, &login.persona) {
             eprintln!("[vault] {e}");
         }
         crate::refresh_logins(&shared);
@@ -1309,7 +1309,10 @@ fn personas(ui: &Ui, t: &Theme) -> El {
                 .child(icon_button)
                 .child(
                     field(t, &name, &format!("persona{n}-name"), tr("settings.personas.name"), 170.0)
-                        .on_edit(move |ui: &mut Ui| ui.settings.persona_names.entry(id_edit.clone()).or_insert_with(|| TextEdit::new("")))
+                        .on_edit(move |ui: &mut Ui| {
+                            let label = ui.persona(&id_edit).label();
+                            ui.settings.persona_names.entry(id_edit.clone()).or_insert_with(|| TextEdit::new(label))
+                        })
                         .on_submit(move |ui: &mut Ui, tx| commit_persona_name(ui, &id_submit, tx))
                         .on_focus_change(move |ui: &mut Ui, focused, tx| {
                             if !focused {
@@ -1326,9 +1329,7 @@ fn personas(ui: &Ui, t: &Theme) -> El {
         .child(heading(t, tr("settings.personas.heading")))
         .child(group(t, "g-personas", rows))
         .child(row().key("persona-actions").w_full().pt(10.0).child(el().grow(1.0)).child(push_button(t, "persona-new", tr("settings.personas.new"), false, |ui, tx| {
-            let id = ui.add_persona(tx);
-            let label = ui.persona(&id).label();
-            ui.settings.persona_names.insert(id, TextEdit::new(label));
+            ui.add_persona(tx);
         })))
         .child(note(t, tr("settings.personas.note")))
 }
@@ -1352,7 +1353,12 @@ fn commit_persona_name(ui: &mut Ui, id: &str, tx: &mut Tx) {
         ui.settings.persona_names.remove(id);
         return;
     };
-    if typed.is_empty() || typed == p.label() {
+    if typed.is_empty() {
+        // The field shows the saved name again.
+        ui.settings.persona_names.remove(id);
+        return;
+    }
+    if typed == p.label() {
         return;
     }
     let pid = id.to_owned();
@@ -1490,7 +1496,6 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
     let [bookmarks, history, passwords, cookies] = s.import;
     // Everything comes into the active tab's persona (its cookie store is open in that tab).
     let persona = ui.active_persona();
-    let first = ui.prefs.first_persona().id.clone();
     let shared = ui.shared.clone();
     let library = shared.library.clone();
     std::thread::spawn(move || {
@@ -1527,7 +1532,7 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
                 Err(e) => failed.push(tr_with("import.fail_storage", &[("error", &e)])),
                 Ok(key) => {
                     if passwords {
-                        match chrome::passwords(&profile, &key).and_then(|l| vault::merge(l, vault::Owner { persona: &persona, first: &first })) {
+                        match chrome::passwords(&profile, &key).and_then(|l| vault::merge(l, &persona)) {
                             Ok((added, updated)) => done.push(tr_n("import.passwords_n.one", "import.passwords_n.other", added + updated)),
                             Err(e) => failed.push(tr_with("import.fail_passwords", &[("error", &e)])),
                         }
@@ -1645,6 +1650,31 @@ mod tests {
         r.click("persona-new");
         r.frame(0.5);
         assert_eq!(r.state.prefs.personas[3].label(), "Persona 4");
+    }
+
+    #[test]
+    fn an_untouched_personal_keeps_following_the_language() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Personas);
+        r.update(|ui, tx| {
+            ui.set_pref("language", json!("pt"), tx);
+            commit_pending(ui, tx);
+        });
+        assert_eq!(r.state.prefs.personas[0].name, "", "nothing was typed, so nothing is saved");
+        assert_eq!(r.state.prefs.personas[0].label(), "Pessoal");
+        crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn a_filter_on_a_deleted_persona_shows_every_login() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.settings.pane = Pane::Passwords;
+        ui.settings.logins = Some(vec![SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() }]);
+        ui.settings.login_persona = Some("0123456789abcdef4123456789abcdef".into());
+        let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        assert!(r.find("login0").is_some() && r.find("pw-empty").is_none(), "one persona left, no menu to change the filter: it doesn't apply");
     }
 
     #[test]
