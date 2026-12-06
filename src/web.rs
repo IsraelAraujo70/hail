@@ -75,14 +75,18 @@ pub fn run_stream(on: bool) {
 /// back to the UI through `shared.app`.
 pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
     let app = shared.app.get().cloned().ok_or("the app isn't running")?;
-    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+    let (a1, a2, a3, a_watch) = (app.clone(), app.clone(), app.clone(), app.clone());
     let (s1, s2) = (shared.clone(), shared.clone());
     let (window, rect, radius) = WEB.with(|w| {
         let w = w.borrow();
         (w.window.clone(), w.rect, w.radius)
     });
     let window = window.ok_or("the window isn't open yet")?;
-    let builder = WebViewBuilder::new()
+    let mut builder = WebViewBuilder::new();
+    if !passkeys_allowed() {
+        builder = builder.with_initialization_script_for_main_only(NO_PASSKEYS, false);
+    }
+    let builder = builder
         .with_bounds(bounds(rect))
         .with_url(url)
         .with_user_agent(crate::USER_AGENT)
@@ -95,7 +99,7 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
         .with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1))
         .with_on_page_load_handler(move |ev, url| {
             let finished = matches!(ev, PageLoadEvent::Finished);
-            a1.update(move |ui, _| ui.page_load(id, url, finished));
+            a1.update(move |ui, tx| ui.page_load(id, url, finished, tx));
         })
         .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
         // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
@@ -109,7 +113,16 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
                 }
                 false
             }
-            None => true,
+            None => {
+                // wry reports a load only once the server answers: look for it now, so the load
+                // line shows from the click, as in Safari. Nothing shows yet, so no redraw: the
+                // poll it asks for does the rest.
+                a_watch.update_if(move |ui, tx| {
+                    ui.watch_load(id, tx);
+                    false
+                });
+                true
+            }
         })
         // Links that ask for a new window open in a new tab (web pages only).
         .with_new_window_req_handler(move |url, _| {
@@ -135,6 +148,62 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
     let _ = app;
     WEB.with(|w| w.borrow_mut().views.push((id, view)));
     Ok(())
+}
+
+/// Turns passkeys off for pages in a build that can't use them (`no_passkeys.js`).
+const NO_PASSKEYS: &str = include_str!("no_passkeys.js");
+
+/// Whether WebKit may use passkeys and security keys on any site: only in a build signed with
+/// Apple's `com.apple.developer.web-browser.public-key-credential` entitlement, which needs a
+/// Developer ID (#19). Without it WebKit allows them only for the app's associated domains.
+pub fn passkeys_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| entitled("com.apple.developer.web-browser.public-key-credential"))
+}
+
+/// Whether this process is signed with the boolean entitlement `name`, set to true.
+fn entitled(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char, c_void};
+        use std::ptr::{null, null_mut};
+        type CFTypeRef = *const c_void;
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            fn SecTaskCreateFromSelf(allocator: CFTypeRef) -> CFTypeRef;
+            fn SecTaskCopyValueForEntitlement(task: CFTypeRef, entitlement: CFTypeRef, error: *mut CFTypeRef) -> CFTypeRef;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFBooleanTrue: CFTypeRef;
+            fn CFStringCreateWithCString(allocator: CFTypeRef, s: *const c_char, encoding: u32) -> CFTypeRef;
+            fn CFRelease(cf: CFTypeRef);
+        }
+        const UTF8: u32 = 0x0800_0100;
+        let Ok(name) = CString::new(name) else { return false };
+        // SAFETY: Core Foundation calls with valid arguments; each object created or copied here
+        // is released once, and kCFBooleanTrue is a constant singleton (compared, never released).
+        unsafe {
+            let task = SecTaskCreateFromSelf(null());
+            if task.is_null() {
+                return false;
+            }
+            let key = CFStringCreateWithCString(null(), name.as_ptr(), UTF8);
+            let value = if key.is_null() { null() } else { SecTaskCopyValueForEntitlement(task, key, null_mut()) };
+            let yes = !value.is_null() && value == kCFBooleanTrue;
+            for cf in [value, key, task] {
+                if !cf.is_null() {
+                    CFRelease(cf);
+                }
+            }
+            yes
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        false
+    }
 }
 
 pub fn remove(id: u64) {
@@ -200,6 +269,27 @@ pub fn layout(rect: [f32; 4], radius: f64) {
 /// The URL tab `id` shows now (None if the registry is busy or the tab is gone).
 pub fn current_url(id: u64) -> Option<String> {
     WEB.with(|w| w.try_borrow().ok()?.views.iter().find(|(v, _)| *v == id).and_then(|(_, view)| view.url().ok()))
+}
+
+/// Whether tab `id`'s page is loading, and WebKit's estimate of how far along it is (0 to 1).
+/// WebKit's own loading flag also drops when a load fails or is cancelled (no server, a 204, a
+/// download), which wry never reports.
+pub fn progress(id: u64) -> Option<(bool, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        with(id, |view| {
+            let wk = view.webview();
+            // SAFETY: WKWebView's `isLoading` (BOOL) and `estimatedProgress` (double) getters, on the
+            // UI thread that owns the view.
+            unsafe { (objc2::msg_send![&*wk, isLoading], objc2::msg_send![&*wk, estimatedProgress]) }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 pub fn with<R>(id: u64, f: impl FnOnce(&WebView) -> R) -> Option<R> {
@@ -360,5 +450,12 @@ mod tests {
         for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓"), ("a", "tab\there"), ("a", &"x".repeat(4095))] {
             assert!(webkit_can_store(&cookie(name, value)), "{name:?}={value:?}");
         }
+    }
+
+    #[test]
+    fn a_build_without_the_browser_entitlement_turns_passkeys_off() {
+        // The test binary is signed ad hoc, like Hail's own self-signed build, with no entitlements.
+        assert!(!super::passkeys_allowed());
+        assert!(!super::entitled("com.apple.security.app-sandbox"));
     }
 }

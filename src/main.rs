@@ -14,6 +14,7 @@ mod audio;
 mod chrome;
 mod config;
 mod library;
+mod load;
 mod mascot;
 mod media;
 mod providers;
