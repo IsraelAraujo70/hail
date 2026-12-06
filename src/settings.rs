@@ -4079,4 +4079,20 @@ mod tests {
         r.frame(0.4);
         assert_eq!(r.state.settings.login_persona, None);
     }
+
+    #[test]
+    fn switching_to_claude_code_uses_local_cli_without_api_key_and_is_chat_only() {
+        let mut r = rt(Pane::Assistant);
+        r.click("a-prov");
+        r.frame(0.1);
+        r.resolve_popup(Some("claude_code")).unwrap();
+        r.frame(0.2);
+        assert_eq!(r.state.prefs.agent_provider, "claude_code");
+        assert_eq!(r.state.prefs.model, "haiku");
+        assert!(r.find("a-cred-key").is_none(), "Claude Code uses local claude CLI login, not an API key");
+
+        // Claude Code is chat-only (`speech: None`), so trying to assign it as voice_provider is ignored.
+        r.state.prefs.set("voice_provider", &json!("claude_code"));
+        assert_ne!(r.state.prefs.voice_provider, "claude_code");
+    }
 }
