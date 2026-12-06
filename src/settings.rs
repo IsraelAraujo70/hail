@@ -24,18 +24,20 @@ pub enum Pane {
     Voice,
     Assistant,
     Memory,
+    Personas,
     Passwords,
     Websites,
     Import,
     Updates,
 }
 
-const PANES: [(Pane, &Icon); 9] = [
+const PANES: [(Pane, &Icon); 10] = [
     (Pane::General, &icons::GEAR),
     (Pane::Appearance, &icons::APPEARANCE),
     (Pane::Voice, &icons::MIC),
     (Pane::Assistant, &icons::SPARKLES),
     (Pane::Memory, &icons::BOOK),
+    (Pane::Personas, &icons::PERSON),
     (Pane::Passwords, &icons::KEY),
     (Pane::Websites, &icons::GLOBE),
     (Pane::Import, &icons::IMPORT),
@@ -51,6 +53,7 @@ impl Pane {
             Pane::Voice => "voice",
             Pane::Assistant => "assistant",
             Pane::Memory => "memory",
+            Pane::Personas => "personas",
             Pane::Passwords => "passwords",
             Pane::Websites => "websites",
             Pane::Import => "import",
@@ -66,6 +69,7 @@ impl Pane {
             Pane::Voice => tr("pane.voice"),
             Pane::Assistant => tr("pane.assistant"),
             Pane::Memory => tr("pane.memory"),
+            Pane::Personas => tr("pane.personas"),
             Pane::Passwords => tr("pane.passwords"),
             Pane::Websites => tr("pane.websites"),
             Pane::Import => tr("pane.import"),
@@ -124,6 +128,15 @@ fn import_titles() -> [&'static str; 4] {
     [tr("import.bookmarks"), tr("import.history"), tr("import.passwords"), tr("import.cookies")]
 }
 
+/// A saved login as Settings lists it: no password.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedLogin {
+    pub origin: String,
+    pub username: String,
+    /// The persona it belongs to.
+    pub persona: String,
+}
+
 /// The Settings window's own state, inside `Ui`.
 #[derive(Default)]
 pub struct SettingsUi {
@@ -132,9 +145,13 @@ pub struct SettingsUi {
     pub focused: bool,
     pub window: Option<rune::WindowHandle>,
     pub pane: Pane,
-    /// Saved logins (origin, username), once read from the Keychain.
-    pub logins: Option<Vec<(String, String)>>,
+    /// Saved logins, once read from the Keychain.
+    pub logins: Option<Vec<SavedLogin>>,
     pub search: TextEdit,
+    /// Passwords shows only this persona's logins (None: every persona's).
+    pub login_persona: Option<String>,
+    /// Personas pane: each persona's name as it's typed, by persona id.
+    pub persona_names: HashMap<String, TextEdit>,
     pub profiles: Vec<chrome::Profile>,
     pub profile: usize,
     pub import: [bool; 4],
@@ -190,6 +207,8 @@ impl SettingsUi {
         self.changing.clear();
         self.notes = TextEdit::new(prefs.instructions.clone());
         self.search = TextEdit::new("");
+        self.login_persona = None;
+        self.persona_names = prefs.personas.iter().map(|p| (p.id.clone(), TextEdit::new(p.label()))).collect();
         self.sites = crate::media::sites();
         self.memory_edit = None;
         self.skill_edit = None;
@@ -478,7 +497,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .role("tab")
                 .label(name)
                 .checked(on)
-                .w(72.0)
+                .w(66.0)
                 .h(50.0)
                 .radius(9.0)
                 .center()
@@ -499,6 +518,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Pane::Voice => voice(ui, &t),
         Pane::Assistant => assistant(ui, &t),
         Pane::Memory => memory_pane(ui, &t),
+        Pane::Personas => personas(ui, &t),
         Pane::Passwords => passwords(ui, &t),
         Pane::Websites => websites(ui, &t),
         Pane::Import => import(ui, &t),
@@ -1011,6 +1031,10 @@ fn commit_pending(ui: &mut Ui, tx: &mut Tx) {
             commit_model(ui, b, tx);
         }
     }
+    let named: Vec<String> = ui.settings.persona_names.keys().cloned().collect();
+    for id in named {
+        commit_persona_name(ui, &id, tx);
+    }
     let ids: Vec<String> = ui.settings.creds.keys().cloned().collect();
     for id in ids {
         commit_cred(ui, &id, tx);
@@ -1038,11 +1062,26 @@ fn commit_cred(ui: &mut Ui, id: &str, tx: &mut Tx) {
 
 fn passwords(ui: &Ui, t: &Theme) -> El {
     let s = &ui.settings;
-    let all = s.logins.clone().unwrap_or_default();
+    let several = ui.several_personas();
+    // With several personas a filter picks whose logins show; a login of a persona that's gone
+    // can't be listed under one, so it shows under All.
+    let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| s.login_persona.as_ref().is_none_or(|p| *p == l.persona)).collect();
     let count = if all.is_empty() { String::new() } else { format!("({})", all.len()) };
-    let mut out = col().child(
-        row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2)),
-    );
+    let mut head = row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).center_y().child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2));
+    if several {
+        let current = s.login_persona.as_ref().map_or(tr("settings.passwords.all_personas").to_owned(), |p| ui.persona(p).label());
+        head = head.child(el().grow(1.0)).child(popup(t, "pw-persona", &current, |ui, tx| {
+            let mut items = vec![(String::new(), tr("settings.passwords.all_personas").to_owned())];
+            items.extend(ui.prefs.personas.iter().map(|p| (p.id.clone(), p.label())));
+            let menu = PopupMenu::picker(items, ui.settings.login_persona.as_deref().unwrap_or(""));
+            tx.popup_menu(menu, "pw-persona", |ui: &mut Ui, picked, _| {
+                if let Some(id) = picked {
+                    ui.settings.login_persona = (!id.is_empty()).then(|| id.to_owned());
+                }
+            });
+        }));
+    }
+    let mut out = col().child(head);
     let bare = |o: &str| o.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").to_owned();
     let list: El = if s.logins.is_none() {
         col().key("pw-loading").w_full().padding(26.0).center().child(label(tr("settings.passwords.loading"), size::BODY, t.text2))
@@ -1061,20 +1100,27 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
     } else {
         out = out.child(field(t, &s.search, "loginsearch", tr("settings.passwords.search"), 600.0).w_full().mb(10.0).on_edit(|ui: &mut Ui| &mut ui.settings.search));
         let q = s.search.text.trim().to_lowercase();
-        let mut shown: Vec<(String, String)> = all.iter().filter(|(o, u)| q.is_empty() || o.to_lowercase().contains(&q) || u.to_lowercase().contains(&q)).cloned().collect();
-        shown.sort_by_key(|(o, _)| bare(o));
+        let mut shown: Vec<SavedLogin> = all.iter().filter(|l| q.is_empty() || l.origin.to_lowercase().contains(&q) || l.username.to_lowercase().contains(&q)).cloned().collect();
+        shown.sort_by_key(|l| bare(&l.origin));
         if shown.is_empty() {
             col().key("pw-nomatch").w_full().padding(26.0).center().child(label(tr("settings.passwords.no_match"), size::BODY, t.text2))
         } else {
             let rows: Vec<El> = shown
                 .into_iter()
                 .enumerate()
-                .map(|(i, (origin, user))| {
-                    let host = bare(&origin);
+                .map(|(i, login)| {
+                    let host = bare(&login.origin);
                     let letter = host.chars().next().unwrap_or('?').to_uppercase().to_string();
                     let hue = host.chars().fold(7u32, |a, c| (a * 31 + c as u32) % 360);
-                    let (o2, u2) = (origin.clone(), user.clone());
-                    row()
+                    let user = if login.username.is_empty() { tr("settings.passwords.no_username").to_owned() } else { login.username.clone() };
+                    let mut caption = row().gap(5.0).center_y();
+                    if several {
+                        let p = ui.persona(&login.persona);
+                        caption = caption.child(el().size(7.0, 7.0).radius(3.5).fill(crate::ui::persona_color(p))).child(label(format!("{user} · {}", p.label()), size::CAPTION, t.text2));
+                    } else {
+                        caption = caption.child(label(user, size::CAPTION, t.text2));
+                    }
+                    let mut r = row()
                         .key(format!("login{i}"))
                         .w_full()
                         .px(12.0)
@@ -1083,19 +1129,35 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
                         .center_y()
                         .hover_group()
                         .child(el().size(28.0, 28.0).radius(7.0).center().fill(letter_tile(hue)).child(text(letter).font(font(13.0, 600.0)).color(Color::WHITE)))
-                        .child(col().grow(1.0).min_w(0.0).child(text(host).font(font(size::BODY, 500.0)).color(t.text).truncate()).child(label(if user.is_empty() { tr("settings.passwords.no_username").to_owned() } else { user }, size::CAPTION, t.text2)))
-                        .child(
-                            el().key("del")
+                        .child(col().grow(1.0).min_w(0.0).child(text(host).font(font(size::BODY, 500.0)).color(t.text).truncate()).child(caption));
+                    if several {
+                        let moving = login.clone();
+                        r = r.child(
+                            el().key(format!("move{i}"))
                                 .role("button")
-                                .label(tr("settings.passwords.delete"))
-                                .help(tr("settings.passwords.delete"))
+                                .label(tr("settings.passwords.move"))
+                                .help(tr("settings.passwords.move"))
                                 .size(26.0, 26.0)
                                 .radius(6.0)
                                 .center()
                                 .hover(t.hover)
-                                .on_press(move |ui: &mut Ui| remove_login(ui, o2.clone(), u2.clone()))
-                                .child(glyph(&icons::TRASH, 15.0, t.text2)),
-                        )
+                                .on_press_tx(move |ui: &mut Ui, tx| move_menu(ui, moving.clone(), i, tx))
+                                .child(glyph(&icons::PERSON, 15.0, t.text2)),
+                        );
+                    }
+                    let gone = login.clone();
+                    r.child(
+                        el().key("del")
+                            .role("button")
+                            .label(tr("settings.passwords.delete"))
+                            .help(tr("settings.passwords.delete"))
+                            .size(26.0, 26.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press(move |ui: &mut Ui| remove_login(ui, gone.clone()))
+                            .child(glyph(&icons::TRASH, 15.0, t.text2)),
+                    )
                 })
                 .collect();
             let mut g = col().key("logins").w_full();
@@ -1111,6 +1173,28 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
     };
     out.child(col().key("g-logins").w_full().max_h(380.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
         .child(note(t, tr("settings.passwords.note")))
+}
+
+/// "Move to…": the other personas a login can go to.
+fn move_menu(ui: &mut Ui, login: SavedLogin, row: usize, tx: &mut Tx) {
+    let items: Vec<(String, String)> = ui.prefs.personas.iter().filter(|p| p.id != login.persona).map(|p| (p.id.clone(), tr_with("settings.passwords.move_to", &[("persona", &p.label())]))).collect();
+    let menu = PopupMenu::new().items(items.into_iter().map(|(id, title)| rune::PopupItem::new(id, title)));
+    tx.popup_menu(menu, format!("move{row}"), move |ui: &mut Ui, picked, _| {
+        if let Some(to) = picked {
+            move_login(ui, login, to.to_owned());
+        }
+    });
+}
+
+fn move_login(ui: &mut Ui, login: SavedLogin, to: String) {
+    let shared = ui.shared.clone();
+    let first = ui.prefs.first_persona().id.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = vault::move_login(&login.origin, &login.username, vault::Owner { persona: &login.persona, first: &first }, &to) {
+            eprintln!("[vault] {e}");
+        }
+        crate::refresh_logins(&shared);
+    });
 }
 
 fn letter_tile(hue: u32) -> Color {
@@ -1132,14 +1216,171 @@ fn letter_tile(hue: u32) -> Color {
     rgb(e(r), e(g), e(b))
 }
 
-fn remove_login(ui: &mut Ui, origin: String, username: String) {
+fn remove_login(ui: &mut Ui, login: SavedLogin) {
     let shared = ui.shared.clone();
+    let first = ui.prefs.first_persona().id.clone();
     std::thread::spawn(move || {
-        if let Err(e) = vault::remove(&origin, &username) {
+        if let Err(e) = vault::remove(&login.origin, &login.username, vault::Owner { persona: &login.persona, first: &first }) {
             eprintln!("[vault] {e}");
         }
         crate::refresh_logins(&shared);
     });
+}
+
+// ── Personas ─────────────────────────────────────────────────────────────────
+
+fn personas(ui: &Ui, t: &Theme) -> El {
+    let several = ui.several_personas();
+    let rows: Vec<El> = ui
+        .prefs
+        .personas
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            let color = crate::ui::persona_color(p);
+            let id = p.id.clone();
+            let (id_edit, id_submit, id_blur, id_icon, id_del) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+            let name = ui.settings.persona_names.get(&id).cloned().unwrap_or_else(|| TextEdit::new(p.label()));
+            let mut swatches = row().key(format!("persona-colors{n}")).gap(6.0).center_y();
+            for (c, rgba) in ACCENTS {
+                let (pid, cname) = (id.clone(), c.to_owned());
+                let on = p.color == c;
+                let mut sw = el()
+                    .key(format!("persona{n}-color-{c}"))
+                    .role("radio")
+                    .label(accent_name(c))
+                    .help(accent_name(c))
+                    .checked(on)
+                    .size(14.0, 14.0)
+                    .radius(7.0)
+                    .center()
+                    .fill(rgba.color())
+                    .border(0.5, Color::BLACK.alpha(0.15))
+                    .on_press_tx(move |ui: &mut Ui, tx| {
+                        let (pid, cname) = (pid.clone(), cname.clone());
+                        ui.edit_personas(move |list| list.iter_mut().filter(|p| p.id == pid).for_each(|p| p.color = cname.clone()), tx);
+                    });
+                if on {
+                    sw = sw.child(el().size(5.0, 5.0).radius(2.5).fill(Color::WHITE));
+                }
+                swatches = swatches.child(sw);
+            }
+            let icon_key = format!("persona{n}-icon");
+            let icon_button = el()
+                .key(icon_key.clone())
+                .role("button")
+                .label(tr("settings.personas.icon"))
+                .help(tr("settings.personas.icon"))
+                .size(28.0, 28.0)
+                .radius(7.0)
+                .center()
+                .fill(color.alpha(0.16))
+                .hover(color.alpha(0.26))
+                .on_press_tx(move |ui: &mut Ui, tx| {
+                    let current = ui.persona(&id_icon).icon.clone();
+                    let menu = PopupMenu::picker(crate::persona::ICONS.map(|i| (i, icon_name(i))), &current);
+                    let pid = id_icon.clone();
+                    tx.popup_menu(menu, icon_key.clone(), move |ui: &mut Ui, picked, tx| {
+                        if let Some(icon) = picked.map(str::to_owned) {
+                            ui.edit_personas(|list| list.iter_mut().filter(|p| p.id == pid).for_each(|p| p.icon = icon.clone()), tx);
+                        }
+                    });
+                })
+                .child(glyph(crate::ui::persona_icon(p), 16.0, color));
+            let delete = el()
+                .key(format!("persona{n}-delete"))
+                .role("button")
+                .label(tr("settings.personas.delete"))
+                .help(if several { tr("settings.personas.delete") } else { tr("settings.personas.last") })
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .dim(if several { 1.0 } else { 0.35 })
+                .on_press_tx(move |ui: &mut Ui, tx| confirm_delete_persona(ui, &id_del, tx))
+                .child(glyph(&icons::TRASH, 15.0, t.text2));
+            row()
+                .key(format!("persona{n}"))
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .center_y()
+                .child(icon_button)
+                .child(
+                    field(t, &name, &format!("persona{n}-name"), tr("settings.personas.name"), 170.0)
+                        .on_edit(move |ui: &mut Ui| ui.settings.persona_names.entry(id_edit.clone()).or_insert_with(|| TextEdit::new("")))
+                        .on_submit(move |ui: &mut Ui, tx| commit_persona_name(ui, &id_submit, tx))
+                        .on_focus_change(move |ui: &mut Ui, focused, tx| {
+                            if !focused {
+                                commit_persona_name(ui, &id_blur, tx);
+                            }
+                        }),
+                )
+                .child(el().grow(1.0))
+                .child(swatches)
+                .child(delete)
+        })
+        .collect();
+    col()
+        .child(heading(t, tr("settings.personas.heading")))
+        .child(group(t, "g-personas", rows))
+        .child(row().key("persona-actions").w_full().pt(10.0).child(el().grow(1.0)).child(push_button(t, "persona-new", tr("settings.personas.new"), false, |ui, tx| {
+            let id = ui.add_persona(tx);
+            let label = ui.persona(&id).label();
+            ui.settings.persona_names.insert(id, TextEdit::new(label));
+        })))
+        .child(note(t, tr("settings.personas.note")))
+}
+
+/// A persona icon's name, for its menu.
+fn icon_name(icon: &str) -> &'static str {
+    match icon {
+        "briefcase" => tr("settings.personas.icon_briefcase"),
+        "home" => tr("settings.personas.icon_home"),
+        "star" => tr("settings.personas.icon_star"),
+        "heart" => tr("settings.personas.icon_heart"),
+        "book" => tr("settings.personas.icon_book"),
+        _ => tr("settings.personas.icon_person"),
+    }
+}
+
+/// Saves a typed persona name; an empty one changes nothing.
+fn commit_persona_name(ui: &mut Ui, id: &str, tx: &mut Tx) {
+    let Some(typed) = ui.settings.persona_names.get(id).map(|e| e.text.trim().to_owned()) else { return };
+    let Some(p) = ui.prefs.persona(id) else {
+        ui.settings.persona_names.remove(id);
+        return;
+    };
+    if typed.is_empty() || typed == p.label() {
+        return;
+    }
+    let pid = id.to_owned();
+    ui.edit_personas(move |list| list.iter_mut().filter(|p| p.id == pid).for_each(|p| p.name = typed.clone()), tx);
+}
+
+/// What deleting a persona takes with it, for its alert: its open tabs, sign-ins and saved logins.
+pub fn delete_detail(ui: &Ui, id: &str) -> String {
+    let tabs = ui.tabs.iter().filter(|t| t.persona == id).count();
+    let logins = ui.settings.logins.as_ref().map_or(0, |l| l.iter().filter(|l| l.persona == id).count());
+    tr_with("settings.personas.delete_detail", &[("tabs", &tr_n("settings.personas.tabs.one", "settings.personas.tabs.other", tabs)), ("logins", &tr_n("settings.personas.logins.one", "settings.personas.logins.other", logins))])
+}
+
+/// Deleting is destructive: a native alert lists what goes, and Delete must be chosen.
+fn confirm_delete_persona(ui: &mut Ui, id: &str, tx: &mut Tx) {
+    if !ui.several_personas() {
+        return;
+    }
+    let name = ui.persona(id).label();
+    let answer = rune::MessageDialog::warning(tr_with("settings.personas.delete_title", &[("persona", &name)]))
+        .detail(delete_detail(ui, id))
+        .button(rune::MessageButton::destructive(tr("settings.personas.delete")))
+        .button(rune::MessageButton::cancel(tr("fill.cancel")))
+        .show();
+    if answer == Some(0) {
+        ui.delete_persona(id, tx);
+        ui.settings.persona_names.remove(id);
+    }
 }
 
 fn websites(ui: &Ui, t: &Theme) -> El {
@@ -1229,10 +1470,11 @@ fn import(ui: &Ui, t: &Theme) -> El {
             .child(col().grow(1.0).min_w(0.0).child(status))
             .child(push_button(t, "impbtn", tr("pane.import"), true, start_import).dim(if can { 1.0 } else { 0.4 })),
     );
-    col()
-        .child(heading(t, tr("settings.import.heading")))
-        .child(group(t, "g-import", rows))
-        .child(note(t, tr("settings.import.note")))
+    let mut out = col().child(heading(t, tr("settings.import.heading"))).child(group(t, "g-import", rows)).child(note(t, tr("settings.import.note")));
+    if ui.several_personas() {
+        out = out.child(note(t, &tr_with("settings.import.into", &[("persona", &ui.persona(&ui.active_persona()).label())])));
+    }
+    out
 }
 
 /// Imports in the background (reading Chrome's key waits on a Keychain prompt); cookies come back
@@ -1246,6 +1488,9 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
     s.importing = true;
     s.import_status = None;
     let [bookmarks, history, passwords, cookies] = s.import;
+    // Everything comes into the active tab's persona (its cookie store is open in that tab).
+    let persona = ui.active_persona();
+    let first = ui.prefs.first_persona().id.clone();
     let shared = ui.shared.clone();
     let library = shared.library.clone();
     std::thread::spawn(move || {
@@ -1254,7 +1499,7 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
         if bookmarks {
             match chrome::bookmarks(&profile) {
                 Ok(b) => {
-                    let n = library.lock().unwrap().import_favorites(b.into_iter().map(|b| library::Favorite { title: b.title, url: b.url }).collect());
+                    let n = library.lock().unwrap().get(&persona).import_favorites(b.into_iter().map(|b| library::Favorite { title: b.title, url: b.url }).collect());
                     done.push(tr_n("import.favorites.one", "import.favorites.other", n));
                 }
                 Err(e) => failed.push(tr_with("import.fail_bookmarks", &[("error", &e)])),
@@ -1264,12 +1509,12 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
             match chrome::history(&profile, 5000) {
                 Ok(h) => {
                     let visits = h.into_iter().map(|v| library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect();
-                    let n = library.lock().unwrap().import_history(visits);
+                    let n = library.lock().unwrap().get(&persona).import_history(visits);
                     done.push(tr_n("import.history_items.one", "import.history_items.other", n));
                     // Chrome's cached icons for the sites the start page will show.
-                    let hosts = library.lock().unwrap().frequent_hosts(40);
+                    let hosts = library.lock().unwrap().get(&persona).frequent_hosts(40);
                     if let Ok(icons) = chrome::favicons(&profile, &hosts) {
-                        library.lock().unwrap().import_icons(icons);
+                        library.lock().unwrap().get(&persona).import_icons(icons);
                     }
                 }
                 Err(e) => failed.push(tr_with("import.fail_history", &[("error", &e)])),
@@ -1282,7 +1527,7 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
                 Err(e) => failed.push(tr_with("import.fail_storage", &[("error", &e)])),
                 Ok(key) => {
                     if passwords {
-                        match chrome::passwords(&profile, &key).and_then(vault::merge) {
+                        match chrome::passwords(&profile, &key).and_then(|l| vault::merge(l, vault::Owner { persona: &persona, first: &first })) {
                             Ok((added, updated)) => done.push(tr_n("import.passwords_n.one", "import.passwords_n.other", added + updated)),
                             Err(e) => failed.push(tr_with("import.fail_passwords", &[("error", &e)])),
                         }
@@ -1300,7 +1545,7 @@ fn start_import(ui: &mut Ui, _tx: &mut Tx) {
         let inner = Arc::clone(&shared);
         shared.ui(move |ui, _| {
             if let Some(c) = pending_cookies {
-                let set = crate::web::set_cookies(&c);
+                let set = crate::web::set_cookies(&c, &persona);
                 done.push(tr_n("import.signins_n.one", "import.signins_n.other", set));
             }
             ui.settings.importing = false;
@@ -1368,6 +1613,78 @@ mod tests {
 
     fn label_of(r: &rune::Runtime<Ui>, key: &str) -> String {
         r.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no {key}")).label.unwrap_or_default()
+    }
+
+    #[test]
+    fn personas_are_made_named_colored_and_the_last_cant_go() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Personas);
+        assert_eq!(r.state.prefs.personas.len(), 1);
+        assert!(r.find("persona0").is_some() && r.find("persona1").is_none());
+        r.click("persona0-delete");
+        r.frame(0.1);
+        assert_eq!(r.state.prefs.personas.len(), 1, "the last persona stays");
+        r.click("persona-new");
+        r.frame(0.2);
+        let work = r.state.prefs.personas[1].clone();
+        assert_eq!((work.label().as_str(), work.color.as_str()), ("Work", "purple"));
+        assert!(work.store().is_some(), "with its own data store");
+        assert_eq!(r.state.shared.config().personas.len(), 2, "saved to config.json");
+        r.click("persona1-color-green");
+        r.frame(0.3);
+        assert_eq!(r.state.prefs.personas[1].color, "green");
+        r.state.settings.persona_names.insert(work.id.clone(), TextEdit::new("Acme"));
+        r.update(|ui, tx| commit_pending(ui, tx));
+        assert_eq!(r.state.prefs.personas[1].name, "Acme");
+        r.state.settings.persona_names.insert(work.id.clone(), TextEdit::new("  "));
+        r.update(|ui, tx| commit_pending(ui, tx));
+        assert_eq!(r.state.prefs.personas[1].name, "Acme", "an empty name changes nothing");
+        r.click("persona-new");
+        r.frame(0.4);
+        assert_eq!(r.state.prefs.personas[2].label(), "Work", "Work was renamed, so the name is free again");
+        r.click("persona-new");
+        r.frame(0.5);
+        assert_eq!(r.state.prefs.personas[3].label(), "Persona 4");
+    }
+
+    #[test]
+    fn deleting_a_persona_says_what_goes() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        crate::ui::demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        ui.settings.logins = Some(vec![
+            SavedLogin { origin: "https://mail.google.com".into(), username: "ana@acme.com".into(), persona: work.clone() },
+            SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },
+        ]);
+        assert_eq!(delete_detail(&ui, &work), "Its 2 open tabs, its sign-ins and website data, its history and favorites, and 1 saved password go with it. This can't be undone.");
+    }
+
+    #[test]
+    fn passwords_show_each_logins_persona_and_filter_by_one() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        crate::ui::demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        ui.settings.pane = Pane::Passwords;
+        ui.settings.prepare(&ui.prefs.clone());
+        ui.settings.logins = Some(vec![
+            SavedLogin { origin: "https://mail.google.com".into(), username: "ana@acme.com".into(), persona: work.clone() },
+            SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },
+        ]);
+        let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        let texts = |r: &rune::Runtime<Ui>| r.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert!(texts(&r).iter().any(|t| t == "ana@acme.com · Work") && texts(&r).iter().any(|t| t == "you@gmail.com · Personal"), "{:?}", texts(&r));
+        assert!(r.find("move0").is_some() && r.find("pw-persona").is_some());
+        r.update(|ui, _| ui.settings.login_persona = Some(work));
+        // The row that goes fades out first.
+        r.frame(0.1);
+        r.frame(2.0);
+        assert!(texts(&r).iter().any(|t| t == "ana@acme.com · Work") && !texts(&r).iter().any(|t| t.starts_with("you@gmail.com")), "{:?} {:?}", texts(&r), r.state.settings.login_persona);
+
+        let r = rt(Pane::Passwords);
+        assert!(r.find("pw-persona").is_none(), "with one persona the pane is as it was");
     }
 
     #[test]

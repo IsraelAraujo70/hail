@@ -278,6 +278,13 @@ pub mod icons {
     line_icon!(ASK, r#"<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.3 2.4c-.6.2-.9.7-.9 1.3v.6M12 16.7v.2"/>"#);
     line_icon!(TRASH, r#"<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>"#);
     line_icon!(KEY, r#"<circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3M21 12v2"/>"#);
+    // A login saved only in another persona: the same key, dashed.
+    line_icon!(KEY_HOLLOW, r#"<circle cx="8" cy="12" r="4" stroke-dasharray="2.2 2"/><path d="M12 12h9M18 12v3M21 12v2" stroke-dasharray="2.2 2"/>"#);
+    // Persona icons (Settings → Personas).
+    line_icon!(PERSON, r#"<circle cx="12" cy="8.5" r="3.8"/><path d="M4.8 20c.8-3.9 3.6-6 7.2-6s6.4 2.1 7.2 6"/>"#);
+    line_icon!(BRIEFCASE, r#"<rect x="3.5" y="7.5" width="17" height="12" rx="2.5"/><path d="M9 7.5V5.8c0-.7.6-1.3 1.3-1.3h3.4c.7 0 1.3.6 1.3 1.3v1.7M3.5 12.5h17"/>"#);
+    line_icon!(HOME, r#"<path d="M4.5 10.5 12 4l7.5 6.5V19a1 1 0 0 1-1 1h-4v-5.5h-5V20h-4a1 1 0 0 1-1-1z"/>"#);
+    line_icon!(HEART, r#"<path d="M12 19.5s-7.5-4.6-7.5-10A4.2 4.2 0 0 1 12 7a4.2 4.2 0 0 1 7.5 2.5c0 5.4-7.5 10-7.5 10z"/>"#);
     line_icon!(COMPOSE, r#"<path d="M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5"/><path d="M17.6 3.9a1.9 1.9 0 0 1 2.7 2.7L12.6 14.3 9 15l.7-3.6z"/>"#);
     line_icon!(EXPAND, r#"<path d="M9 6l6 6-6 6"/>"#);
     line_icon!(CHEVRONS, r#"<path d="M8.5 9.5 12 6l3.5 3.5M8.5 14.5 12 18l3.5-3.5"/>"#);

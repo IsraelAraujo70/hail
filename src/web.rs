@@ -4,6 +4,9 @@
 //!
 //! The webviews are subviews of the Rune window's content view, so they draw above everything
 //! Rune paints; the view leaves a hole for the page (`Ui::page`) and the active tab fills it.
+//!
+//! Each page runs in its tab's persona: on that persona's WebKit data store (`Persona::store`), so
+//! its cookies and site data are that persona's alone.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -15,10 +18,17 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 use crate::{Shared, agent};
 
+/// A tab's page and the persona it runs in.
+struct Page {
+    id: u64,
+    persona: String,
+    view: WebView,
+}
+
 #[derive(Default)]
 struct Web {
     window: Option<rune::WindowHandle>,
-    views: Vec<(u64, WebView)>,
+    views: Vec<Page>,
     active: u64,
     /// The page's frame in the window, and its corner radius (12 between floating panels).
     rect: [f32; 4],
@@ -71,18 +81,24 @@ pub fn run_stream(on: bool) {
     });
 }
 
-/// Opens tab `id`'s page. Its events (loads, titles, start-page chips, new-window links) come
-/// back to the UI through `shared.app`.
-pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
+/// Opens tab `id`'s page in `persona`. Its events (loads, titles, start-page chips, new-window
+/// links) come back to the UI through `shared.app`.
+pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Arc<Shared>) -> Result<(), String> {
     let app = shared.app.get().cloned().ok_or("the app isn't running")?;
     let (a1, a2, a3, a_watch) = (app.clone(), app.clone(), app.clone(), app.clone());
     let (s1, s2) = (shared.clone(), shared.clone());
+    let (p_start, p_open) = (persona.id.clone(), persona.id.clone());
     let (window, rect, radius) = WEB.with(|w| {
         let w = w.borrow();
         (w.window.clone(), w.rect, w.radius)
     });
     let window = window.ok_or("the window isn't open yet")?;
     let mut builder = WebViewBuilder::new();
+    #[cfg(target_os = "macos")]
+    if let Some(store) = persona.store() {
+        use wry::WebViewBuilderExtDarwin;
+        builder = builder.with_data_store_identifier(store);
+    }
     if !passkeys_allowed() {
         builder = builder.with_initialization_script_for_main_only(NO_PASSKEYS, false);
     }
@@ -96,7 +112,7 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
         // media.rs answers camera and microphone requests in front of wry's delegate; should that
         // ever be skipped, wry refuses them instead of granting (its default with no handler).
         .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1))
+        .with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1, &p_start))
         .with_on_page_load_handler(move |ev, url| {
             let finished = matches!(ev, PageLoadEvent::Finished);
             a1.update(move |ui, tx| ui.page_load(id, url, finished, tx));
@@ -124,10 +140,13 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
                 true
             }
         })
-        // Links that ask for a new window open in a new tab (web pages only).
+        // Links that ask for a new window open in a new tab (web pages only), in the opener's persona.
         .with_new_window_req_handler(move |url, _| {
             if let Some(url) = agent::web_url(&url) {
-                a3.update(move |ui, tx| ui.open_tab(Some(url), false, tx));
+                let persona = p_open.clone();
+                a3.update(move |ui, tx| {
+                    ui.open_tab_in(Some(url), &persona, false, tx);
+                });
             }
             NewWindowResponse::Deny
         });
@@ -146,8 +165,49 @@ pub fn create(id: u64, url: &str, shared: &Arc<Shared>) -> Result<(), String> {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
-    WEB.with(|w| w.borrow_mut().views.push((id, view)));
+    WEB.with(|w| w.borrow_mut().views.push(Page { id, persona: persona.id.clone(), view }));
     Ok(())
+}
+
+/// Deletes a persona's cookies and site data once its pages are gone: its own data store, or what
+/// WebKit's default store holds when it was the first persona of an install from before personas.
+/// `done` gets whether WebKit took it.
+pub fn remove_store(persona: &crate::persona::Persona, done: impl FnOnce(bool) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    match persona.store() {
+        Some(store) => {
+            use wry::WebViewExtDarwin;
+            <WebView as WebViewExtDarwin>::remove_data_store(&store, move |r| done(r.is_ok()));
+        }
+        None => clear_default_store(done),
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = persona;
+        done(false);
+    }
+}
+
+/// Empties WebKit's default data store (cookies, storage, caches) for this app.
+#[cfg(target_os = "macos")]
+fn clear_default_store(done: impl FnOnce(bool) + Send + 'static) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    let Some(class) = AnyClass::get(c"WKWebsiteDataStore") else { return done(false) };
+    let done = std::cell::RefCell::new(Some(done));
+    let block = block2::RcBlock::new(move || {
+        if let Some(done) = done.borrow_mut().take() {
+            done(true);
+        }
+    });
+    // SAFETY: WKWebsiteDataStore's class methods `defaultDataStore` and `allWebsiteDataTypes`, and
+    // `removeDataOfTypes:modifiedSince:completionHandler:` (macOS 10.11+), on the main thread; the
+    // block lives until WebKit calls it (WebKit copies it).
+    unsafe {
+        let store: *mut AnyObject = objc2::msg_send![class, defaultDataStore];
+        let types: *mut AnyObject = objc2::msg_send![class, allWebsiteDataTypes];
+        let since = objc2_foundation::NSDate::distantPast();
+        let _: () = objc2::msg_send![store, removeDataOfTypes: types, modifiedSince: &*since, completionHandler: &*block];
+    }
 }
 
 /// Turns passkeys off for pages in a build that can't use them (`no_passkeys.js`).
@@ -212,7 +272,7 @@ pub fn remove(id: u64) {
         let mut w = w.borrow_mut();
         #[cfg(target_os = "macos")]
         w.media.retain(|(v, _)| *v != id);
-        let i = w.views.iter().position(|(v, _)| *v == id)?;
+        let i = w.views.iter().position(|p| p.id == id)?;
         Some(w.views.remove(i))
     });
     drop(view);
@@ -224,7 +284,7 @@ pub fn stop_capture(page: &str) {
     #[cfg(target_os = "macos")]
     WEB.with(|w| {
         let Ok(w) = w.try_borrow() else { return };
-        for (_, view) in &w.views {
+        for Page { view, .. } in &w.views {
             let origin = view.url().ok().and_then(|u| url::Url::parse(&u).ok()).map(|u| u.origin().ascii_serialization());
             if origin.as_deref() == Some(page) {
                 use wry::WebViewExtMacOS;
@@ -241,11 +301,11 @@ pub fn show(id: u64) {
     WEB.with(|w| {
         let mut w = w.borrow_mut();
         w.active = id;
-        for (v, view) in &w.views {
-            if *v == id {
-                let _ = view.set_bounds(bounds(w.rect));
+        for p in &w.views {
+            if p.id == id {
+                let _ = p.view.set_bounds(bounds(w.rect));
             }
-            let _ = view.set_visible(*v == id);
+            let _ = p.view.set_visible(p.id == id);
         }
     });
 }
@@ -259,16 +319,16 @@ pub fn layout(rect: [f32; 4], radius: f64) {
         }
         w.rect = rect;
         w.radius = radius;
-        for (_, view) in &w.views {
-            let _ = view.set_bounds(bounds(rect));
-            round_corners(view, radius);
+        for p in &w.views {
+            let _ = p.view.set_bounds(bounds(rect));
+            round_corners(&p.view, radius);
         }
     });
 }
 
 /// The URL tab `id` shows now (None if the registry is busy or the tab is gone).
 pub fn current_url(id: u64) -> Option<String> {
-    WEB.with(|w| w.try_borrow().ok()?.views.iter().find(|(v, _)| *v == id).and_then(|(_, view)| view.url().ok()))
+    WEB.with(|w| w.try_borrow().ok()?.views.iter().find(|p| p.id == id).and_then(|p| p.view.url().ok()))
 }
 
 /// Whether tab `id`'s page is loading, and WebKit's estimate of how far along it is (0 to 1).
@@ -293,7 +353,7 @@ pub fn progress(id: u64) -> Option<(bool, f64)> {
 }
 
 pub fn with<R>(id: u64, f: impl FnOnce(&WebView) -> R) -> Option<R> {
-    WEB.with(|w| w.borrow().views.iter().find(|(v, _)| *v == id).map(|(_, view)| f(view)))
+    WEB.with(|w| w.borrow().views.iter().find(|p| p.id == id).map(|p| f(&p.view)))
 }
 
 /// Runs `js` in tab `id`'s page and sends back its result. If the page is gone the sender is
@@ -308,8 +368,8 @@ pub fn release_all() {
     let js = "window.__vbRelease && window.__vbRelease()";
     WEB.with(|w| {
         let Ok(w) = w.try_borrow() else { return };
-        for (_, view) in &w.views {
-            let _ = view.evaluate_script(js);
+        for p in &w.views {
+            let _ = p.view.evaluate_script(js);
         }
     });
 }
@@ -346,8 +406,8 @@ pub fn page_has_focus() -> bool {
         use wry::WebViewExtMacOS;
         WEB.with(|w| {
             let w = w.borrow();
-            let Some((_, view)) = w.views.iter().find(|(v, _)| *v == w.active) else { return false };
-            let wk = view.webview();
+            let Some(page) = w.views.iter().find(|p| p.id == w.active) else { return false };
+            let wk = page.view.webview();
             let Some(win) = wk.window() else { return false };
             let Some(responder) = win.firstResponder() else { return false };
             match responder.downcast_ref::<objc2_app_kit::NSView>() {
@@ -360,13 +420,13 @@ pub fn page_has_focus() -> bool {
     false
 }
 
-/// Puts imported cookies into WebKit's store (shared by every tab); returns how many it took.
-/// Cookies WebKit can't hold are skipped.
-pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
+/// Puts imported cookies into `persona`'s WebKit store (shared by that persona's tabs), through one
+/// of its open pages; returns how many it took. Cookies WebKit can't hold are skipped.
+pub fn set_cookies(cookies: &[cookie::Cookie<'static>], persona: &str) -> usize {
     WEB.with(|w| {
         let w = w.borrow();
-        let Some((_, view)) = w.views.first() else { return 0 };
-        cookies.iter().filter(|c| webkit_can_store(c) && set_cookie(view, c)).count()
+        let Some(page) = w.views.iter().find(|p| p.persona == persona) else { return 0 };
+        cookies.iter().filter(|c| webkit_can_store(c) && set_cookie(&page.view, c)).count()
     })
 }
 

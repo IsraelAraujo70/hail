@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::persona::{self, Persona};
 use crate::providers;
 
 /// The tab sidebar's width in points: its default, and the range a drag keeps it in.
@@ -63,6 +64,9 @@ pub struct Config {
     pub auto_update: bool,
     /// The language of Hail's own interface: "auto" (the macOS language), "en" or "pt".
     pub language: String,
+    /// The identities a tab can belong to, in the order the sidebar and menus list them. Never
+    /// empty: a config from before personas reads as one, "Personal" on WebKit's default store.
+    pub personas: Vec<Persona>,
 }
 
 impl Default for Config {
@@ -88,6 +92,7 @@ impl Default for Config {
             show_cursor: true,
             auto_update: true,
             language: "auto".into(),
+            personas: vec![Persona::personal()],
         }
     }
 }
@@ -138,6 +143,17 @@ impl Config {
             self.voice_model = providers::default_speech_model(&self.voice_provider).into();
         }
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        persona::normalize(&mut self.personas);
+    }
+
+    /// The persona with this id, if it still exists.
+    pub fn persona(&self, id: &str) -> Option<&Persona> {
+        self.personas.iter().find(|p| p.id == id)
+    }
+
+    /// The first persona: what a login without one belongs to, and where tabs open by default.
+    pub fn first_persona(&self) -> &Persona {
+        &self.personas[0]
     }
 
     /// One provider setting ("" while unset).
@@ -248,6 +264,19 @@ mod tests {
         let saved = serde_json::to_value(&c).unwrap();
         assert_eq!(saved["providers"]["openrouter"]["key"], "sk-or-x");
         assert!(saved.get("key").is_none());
+    }
+
+    #[test]
+    fn a_config_from_before_personas_reads_as_personal_on_the_default_store() {
+        let c = parse(r#"{"model":"x/y","layout":"side"}"#);
+        assert_eq!(c.personas, [Persona::personal()]);
+        assert_eq!(c.first_persona().id, crate::persona::DEFAULT_ID);
+        let mut two = c.clone();
+        two.personas.push(crate::persona::next(&two.personas, "Work".into()));
+        let saved = serde_json::to_string(&two).unwrap();
+        let back = parse(&saved);
+        assert_eq!(back.personas, two.personas, "both personas survive a relaunch");
+        assert_eq!(back.persona(&two.personas[1].id).map(|p| p.name.as_str()), Some("Work"));
     }
 
     #[test]

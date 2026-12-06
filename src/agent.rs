@@ -26,7 +26,7 @@ Rules:
 - Questions about the page (\"what does it say\", \"summarize this\", \"read the first headline\"): answer with say, in one or two short spoken sentences, no markdown.
 - If you cannot do it, say so briefly with say.
 - If the speech is clearly not meant for the browser (background conversation, a cough, filler like \"um\"), call ignore.
-- Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it.
+- Never type passwords or payment details yourself. To sign in with a saved password call fill_login (it fills the login form without showing you the password), then click the sign-in button. With no saved password, ask the user to type it. A login saved only in another persona is never filled from here: say where it is saved and that the key button in the address bar offers to use it.
 - Tabs: \"open X in a new tab\" → new_tab; \"go to tab two\" / \"switch to the YouTube tab\" → switch_tab with the tab's number; \"close this tab\" → close_tab. A plain \"open X\" stays in the current tab.
 
 Forms (data entry by voice):
@@ -69,7 +69,8 @@ pub fn tools() -> Value {
         action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
         action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
         action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
-        action("fill_login", "Fill the page's login form with the password saved for this site. You never see the password.", json!({}), &[]),
+        action("fill_login", "Fill the page's login form with a password saved for this site, from this tab's persona. You never see the password. With several saved accounts the result lists their usernames; call again with the one the user wants.",
+          json!({"username": {"type": "string", "description": "which saved account, when the site has several"}}), &[]),
         end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
         end("ask", "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
           json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}), &["question"]),
@@ -108,8 +109,9 @@ pub trait Browser {
     /// Switches to the tab at this 0-based position.
     fn switch_tab(&self, index: usize);
     fn close_tab(&self, index: Option<usize>);
-    /// Fills the current page's login form from the saved passwords; the result never holds the password.
-    fn fill_login(&self) -> String;
+    /// Fills the current page's login form from the saved passwords of the tab's persona (`username`
+    /// picks one of several); the result never holds the password.
+    fn fill_login(&self, username: Option<&str>) -> String;
     /// The assistant is acting on the page (true) or thinking about its next step (false).
     fn acting(&self, on: bool);
     /// The request is over: the pages drop the assistant's cursor and glow.
@@ -415,7 +417,7 @@ impl Agent {
                 browser.close_tab(n);
                 "closed the tab".into()
             }
-            "fill_login" => browser.fill_login(),
+            "fill_login" => browser.fill_login(args["username"].as_str().map(str::trim).filter(|u| !u.is_empty())),
             "say" => {
                 let t = text("text");
                 browser.status(&t, "said");
@@ -615,7 +617,7 @@ mod tests {
         fn new_tab(&self, _: Option<&str>) {}
         fn switch_tab(&self, _: usize) {}
         fn close_tab(&self, _: Option<usize>) {}
-        fn fill_login(&self) -> String {
+        fn fill_login(&self, _: Option<&str>) -> String {
             String::new()
         }
         fn acting(&self, on: bool) {

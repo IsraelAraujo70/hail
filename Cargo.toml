@@ -39,7 +39,7 @@ objc2 = "0.6"
 # Media permissions (media.rs) answer WebKit's UI delegate and watch capture state; the versions wry
 # already links. tests/page_js.rs drives page.js in a real WKWebView with them too.
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDictionary", "NSKeyValueObserving", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSDictionary", "NSKeyValueObserving", "NSString"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKFrameInfo", "WKSecurityOrigin", "WKUIDelegate", "WKWebView"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
@@ -56,6 +56,10 @@ harness = false
 
 [[test]]
 name = "media_webkit"
+harness = false
+
+[[test]]
+name = "persona_webkit"
 harness = false
 
 # Rune patches these crates; Cargo doesn't inherit a dependency's patches, so they're repeated here
