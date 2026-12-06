@@ -418,7 +418,6 @@ pub const TABLE: super::Table = &[
     ("persona.a11y", "{persona} persona"),
     ("persona.tab_a11y", "{title}, {persona} persona"),
     ("persona.create", "Create"),
-    ("address.persona", "Persona: {persona}"),
     ("address.fill_elsewhere", "No {persona} login. Saved in {others}."),
     ("pane.personas", "Personas"),
     ("settings.personas.heading", "Personas in this window"),

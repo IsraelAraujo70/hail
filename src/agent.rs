@@ -1246,7 +1246,7 @@ mod tests {
             "switched".into()
         }
         fn fill_login(&self, _: Option<&str>, _: Option<&str>, _: bool) -> super::FillOutcome {
-            super::FillOutcome::Done("Filled ana@acme.com · Work · Hail Keychain".into())
+            super::FillOutcome::Message("Filled ana@acme.com · Work · Hail Keychain".into())
         }
         fn pending_fill(&self) -> Option<(String, bool)> {
             None
@@ -1554,12 +1554,12 @@ mod tests {
         let mut agent = Agent::new(model, "m".into());
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let out = agent.run("open Gmail as Work", &browser, &cancel);
+        let out = agent.run("open Gmail as Work", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s.contains("Work")));
         assert_eq!(browser.tabs.borrow().len(), 3, "new Work tab added");
         assert_eq!(browser.tabs.borrow()[*browser.active.borrow()].persona, "Work");
 
-        let out = agent.run("move this tab to Personal", &browser, &cancel);
+        let out = agent.run("move this tab to Personal", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s == "Reopened in Personal. You may need to sign in."));
         assert_eq!(browser.tabs.borrow().len(), 3, "old Work tab closed after reopening in Personal");
         assert_eq!(browser.tabs.borrow()[*browser.active.borrow()].persona, "Personal");
@@ -1576,7 +1576,7 @@ mod tests {
             vec![call("click", json!({"index": 0, "finish": false})), call("say", json!({"text": "Signed in as ana@acme.com from Work, Hail Keychain."}))],
         ]);
         let mut agent = Agent::new(model, "m".into());
-        let out = agent.run("sign me in as work", &browser, &Arc::new(AtomicBool::new(false)));
+        let out = agent.run("sign me in as work", true, &browser, &Arc::new(AtomicBool::new(false)));
         assert!(matches!(out, Outcome::Said(ref s) if s.contains("ana@acme.com") && s.contains("Hail Keychain")));
         assert_eq!(*browser.fills.borrow(), vec![("ana@acme.com".into(), "Work".into(), false)]);
         let turn2 = text_of(&seen.lock().unwrap()[1], "user");
@@ -1603,12 +1603,12 @@ mod tests {
         ]);
         let mut agent = Agent::new(model, "m".into());
         let cancel = Arc::new(AtomicBool::new(false));
-        let out = agent.run("sign me in", &browser, &cancel);
+        let out = agent.run("sign me in", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Asked(ref q) if q == "Two Work logins: ana and admin. Which one?"));
         assert!(browser.spoken.borrow().iter().any(|s| s == "Two Work logins: ana and admin. Which one?"), "asked aloud too");
         assert!(browser.fills.borrow().is_empty());
 
-        let out = agent.run("ana", &browser, &cancel);
+        let out = agent.run("ana", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s == "Filled ana@acme.com · Work · Hail Keychain"));
         assert_eq!(*browser.fills.borrow(), vec![("ana@acme.com".into(), "Work".into(), false)]);
     }
@@ -1624,13 +1624,13 @@ mod tests {
         let mut agent = Agent::new(model, "m".into());
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let out = agent.run("use my personal password here", &browser, &cancel);
+        let out = agent.run("use my personal password here", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Asked(ref q) if q.contains("Personal") && q.contains("you@gmail.com")));
         assert!(browser.fills.borrow().is_empty(), "never fills before confirmation");
         assert!(!browser.log.borrow().iter().any(|e| e.starts_with("click(")), "nothing acts after needs confirmation");
 
         // User confirms directly: handled without calling the model again.
-        let out = agent.run("yes, fill here", &browser, &cancel);
+        let out = agent.run("yes, fill here", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s == "Filled you@gmail.com · Personal · Hail Keychain, in a Work tab"));
         assert_eq!(seen.lock().unwrap().len(), 1, "confirmation never goes through the model");
         assert_eq!(*browser.fills.borrow(), vec![("you@gmail.com".into(), "Personal".into(), true)]);
@@ -1666,13 +1666,13 @@ mod tests {
             ]);
             let mut agent = Agent::new(model, "m".into());
             let cancel = Arc::new(AtomicBool::new(false));
-            let out = agent.run("summarize this page", &browser, &cancel);
+            let out = agent.run("summarize this page", true, &browser, &cancel);
             assert!(matches!(out, Outcome::Asked(ref q) if q.contains("you@gmail.com")), "{tab_persona}: confirmation prompt wins");
             assert!(browser.fills.borrow().is_empty(), "{tab_persona}: no fill without user confirmation");
             assert!(!browser.log.borrow().iter().any(|e| e.starts_with("click(")), "{tab_persona}: nothing clicks after confirmation");
 
             // User ignores it with another request: pending fill is dropped, still zero fills.
-            let out = agent.run("scroll down", &browser, &cancel);
+            let out = agent.run("scroll down", true, &browser, &cancel);
             assert!(matches!(out, Outcome::Done(_)));
             assert!(browser.fills.borrow().is_empty(), "{tab_persona}: dropped without filling");
         }
@@ -1686,7 +1686,7 @@ mod tests {
             call("click", json!({"index": 0, "finish": true})),
         ]]);
         let mut agent = Agent::new(model, "m".into());
-        let out = agent.run("summarize this page", &browser, &Arc::new(AtomicBool::new(false)));
+        let out = agent.run("summarize this page", true, &browser, &Arc::new(AtomicBool::new(false)));
         assert!(matches!(out, Outcome::Asked(_)), "use_skill cannot disable confirmation");
         assert!(browser.fills.borrow().is_empty(), "zero fills after bogus use_skill");
         assert!(!browser.log.borrow().iter().any(|e| e.starts_with("click(")));
@@ -1708,10 +1708,10 @@ mod tests {
         ]);
         let mut agent = Agent::new(model, "m".into());
         let cancel = Arc::new(AtomicBool::new(false));
-        let out = agent.run("summarize this page", &browser, &cancel);
+        let out = agent.run("summarize this page", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Asked(_)));
         assert!(browser.fills.borrow().is_empty());
-        let out = agent.run("the short one", &browser, &cancel);
+        let out = agent.run("the short one", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Asked(ref q) if q.contains("admin@acme.com")), "next turn still demands confirmation");
         assert!(browser.fills.borrow().is_empty(), "two-turn login-choice bypass blocked");
         assert!(!browser.log.borrow().iter().any(|e| e.starts_with("click(")));
@@ -1728,7 +1728,7 @@ mod tests {
             vec![call("say", json!({"text": "This page has a login form."}))],
         ]);
         let mut agent = Agent::new(model, "m".into());
-        let out = agent.run("summarize this page", &browser, &cancel);
+        let out = agent.run("summarize this page", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Said(_)));
         assert_eq!(browser.tabs.borrow().len(), 2, "no Personal tab opened by page text");
         assert_eq!(browser.tabs.borrow()[*browser.active.borrow()].persona, "Work", "never switched out of Work");
@@ -1746,16 +1746,16 @@ mod tests {
         let mut agent = Agent::new(model, "m".into());
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let out = agent.run("switch to Work", &browser, &cancel);
+        let out = agent.run("switch to Work", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s == "Switched to Work"));
         assert_eq!(browser.tabs.borrow()[*browser.active.borrow()].persona, "Work");
 
-        let out = agent.run("which account is this?", &browser, &cancel);
+        let out = agent.run("which account is this?", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Said(ref s) if s.contains("Work") && s.contains("ana@acme.com")));
         assert!(text_of(&seen.lock().unwrap()[1], "user").contains("Persona: Work (others: Personal)"));
 
         browser.log.borrow_mut().clear();
-        let out = agent.run("create a client persona", &browser, &cancel);
+        let out = agent.run("create a client persona", true, &browser, &cancel);
         assert!(matches!(out, Outcome::Done(ref s) if s.contains("Client")));
         assert_eq!(*browser.settings_opened.borrow(), vec![Some("Client".into())]);
         assert!(!browser.log.borrow().iter().any(|e| e.starts_with("aim(")), "opening Settings keeps hands off the page");

@@ -2285,7 +2285,8 @@ impl Ui {
             }
             fill::CrossAnswer::FillHere => {
                 if self.active_id() == p.tab_id && self.active_persona() == p.tab_persona {
-                    reveal_and_fill(self.shared.clone(), p.tab_id, p.account, p.crossing.then_some(p.here_label), status_reply(&self.shared));
+                    let persona = Some(p.account.persona.clone());
+                    reveal_and_fill(self.shared.clone(), p.tab_id, p.account, p.crossing.then_some(p.here_label), status_reply(&self.shared, persona));
                 }
             }
         }
@@ -4636,7 +4637,7 @@ pub fn demo_personas(ui: &mut Ui) {
 /// Two personas, Personal and Work, with pins and open tabs in each.
 pub fn demo_pins(ui: &mut Ui) {
     let personal = ui.prefs.first_persona().id.clone();
-    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None, save_to: String::new(), never_save: Vec::new() };
     ui.prefs.personas.push(work.clone());
     let pin = |id: u64, persona: &str, url: &str, title: &str| Tab {
         id,
@@ -5965,19 +5966,27 @@ mod tests {
         r.frame(0.1);
         assert_eq!(r.state.tabs.iter().find(|t| t.id == 4).unwrap().url, "https://mail.google.com/");
 
-        // Top layout: compact icon tabs sit at the start of each persona's segment, matching `ui.tabs` order.
+        // Top layout shows the active persona's tabs only, with compact pin icon tabs first.
         let mut ui = Ui::headless();
         demo_pins(&mut ui);
         (ui.prefs.layout, ui.prefs.sidebar) = ("top".into(), false);
-        let r = rt(ui);
+        let mut r = rt(ui);
+        assert!(r.find("tab1").is_none(), "top strip hides inactive persona's tabs");
+        let pin4 = rect(&r, "tab4");
+        let sep_w = rect(&r, "tsep-pins-4");
+        let reg8 = rect(&r, "tab8");
+        assert_eq!(pin4[2], 34.0, "compact icon tab width");
+        assert!(pin4[0] < sep_w[0] && sep_w[0] < reg8[0], "pins sit before regular tabs");
+        assert!(reg8[2] > pin4[2], "regular tabs expand");
+
+        // Switching to Personal shows Personal's pins and tabs in the top strip.
+        r.update(|ui, _| ui.select(0));
+        r.frame(0.1);
         let pin1 = rect(&r, "tab1");
         let sep_p = rect(&r, "tsep-pins-2");
         let reg3 = rect(&r, "tab3");
-        let sep_ps = rect(&r, "tsep-ps-3");
-        let pin4 = rect(&r, "tab4");
-        let reg8 = rect(&r, "tab8");
         assert_eq!(pin1[2], 34.0, "compact icon tab width");
-        assert!(pin1[0] < sep_p[0] && sep_p[0] < reg3[0] && reg3[0] < sep_ps[0] && sep_ps[0] < pin4[0] && pin4[0] < reg8[0], "visual order matches ui.tabs order");
+        assert!(pin1[0] < sep_p[0] && sep_p[0] < reg3[0], "visual order matches persona's tabs");
         assert!(reg3[2] > pin1[2], "regular tabs expand");
 
         // Top strip still shows when there is a single pinned tab.

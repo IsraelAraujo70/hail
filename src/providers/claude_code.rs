@@ -616,7 +616,7 @@ print(json.dumps({
             json!({"role": "system", "content": "You are a browser assistant."}),
             json!({"role": "user", "content": "Click button 2"}),
         ];
-        let msg = client.chat("sonnet", &messages, &agent::tools()).unwrap();
+        let msg = client.chat("sonnet", &messages, &agent::tools(&[])).unwrap();
         assert_eq!(msg["role"], "assistant");
         assert_eq!(msg["tool_calls"][0]["function"]["name"], "click");
         let args: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
@@ -651,7 +651,7 @@ sys.exit(1)
 
         crate::i18n::apply("en");
         let client = ClaudeCodeChat { binary: script, cwd: dir.join("cwd") };
-        let err = client.chat("haiku", &[json!({"role": "user", "content": "scroll down"})], &agent::tools()).unwrap_err();
+        let err = client.chat("haiku", &[json!({"role": "user", "content": "scroll down"})], &agent::tools(&[])).unwrap_err();
         assert!(err.contains("claude auth login"), "unexpected error: {err}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -672,7 +672,7 @@ sys.exit(1)
             }),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "Loaded Hacker News"}),
         ];
-        let (system_prompt, prompt) = format_prompt(&messages, &agent::tools());
+        let (system_prompt, prompt) = format_prompt(&messages, &agent::tools(&[]));
         assert!(system_prompt.contains("System instructions."));
         assert!(system_prompt.contains("stateless browser-action planner"));
         assert!(prompt.contains("USER:\nOpen news"));
@@ -704,7 +704,7 @@ sys.exit(1)
             json!({"role": "system", "content": "You are the hands of a hands-free web browser. Finish in ONE response with finish=true."}),
             json!({"role": "user", "content": "Current page:\nURL: about:blank\nTitle: New Tab\nElements:\n(none)\n\nUser said: \"open Hacker News\""}),
         ];
-        let msg = client.chat("haiku", &messages, &agent::tools()).expect("live claude chat");
+        let msg = client.chat("haiku", &messages, &agent::tools(&[])).expect("live claude chat");
         assert_eq!(msg["role"], "assistant");
         let name = msg["tool_calls"][0]["function"]["name"].as_str().unwrap_or("");
         assert_eq!(name, "navigate", "unexpected tool call: {msg}");

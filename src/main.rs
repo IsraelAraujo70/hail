@@ -1145,7 +1145,7 @@ mod tests {
         let single = String::from_utf8(super::start_page(&ui.shared, crate::persona::DEFAULT_ID).into_body().into_owned()).unwrap();
         assert!(single.contains(r#""persona":""#) && single.contains(r#""color":""#), "one persona stays untinted");
 
-        let work = crate::persona::Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "green".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
+        let work = crate::persona::Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "green".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None, save_to: String::new(), never_save: Vec::new() };
         ui.shared.config.lock().unwrap().personas.push(work.clone());
         let multi = String::from_utf8(super::start_page(&ui.shared, &work.id).into_body().into_owned()).unwrap();
         assert!(
