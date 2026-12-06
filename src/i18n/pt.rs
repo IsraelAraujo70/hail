@@ -617,4 +617,14 @@ pub const TABLE: super::Table = &[
     ("settings.passwords.save_to", "Salvar novos logins em"),
     ("settings.passwords.save_to_caption", "Cofre padrão sugerido quando você faz login em um site."),
     ("settings.passwords.never_heading", "Nunca salvar"),
+    // ── Tab groups (src/ui.rs)
+    ("group.collapse", "Recolher Grupo"),
+    ("group.expand", "Expandir Grupo"),
+    ("group.open", "Abrir Grupo"),
+    ("group.close", "Fechar Grupo"),
+    ("group.delete", "Excluir Grupo"),
+    ("group.add_to", "Adicionar ao Grupo"),
+    ("group.remove_tab", "Remover do Grupo"),
+    ("group.closed_help", "{name} ({n}) — reabrir grupo"),
+    ("group.open_help", "{name} ({n})"),
 ];
