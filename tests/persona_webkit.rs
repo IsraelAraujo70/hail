@@ -45,7 +45,7 @@ mod webkit {
     use std::time::{Duration, Instant};
 
     use objc2::MainThreadMarker;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
@@ -110,23 +110,28 @@ mod webkit {
         let work = Persona { id: persona::new_id(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into() };
         check("Personal is on WebKit's default store, Work on its own", personal.store().is_none() && work.store().is_some());
 
-        let (personal_tab, work_tab) = (page(&parent, &personal), page(&parent, &work));
         // A cookie name of this run only, so a default store left from another run can't answer.
         let name = format!("hail_sid_{}", std::process::id());
-        work_tab.set_cookie(&cookie(&name, "work")).expect("Work takes the cookie");
-        check("a sign-in cookie set in Work is in Work", seen(&work_tab, &name).as_deref() == Some("work"));
-        check("Personal doesn't see Work's cookie", seen(&personal_tab, &name).is_none());
-
         let other = format!("{name}_personal");
-        personal_tab.set_cookie(&cookie(&other, "you")).expect("Personal takes the cookie");
-        check("Work doesn't see Personal's cookie", seen(&work_tab, &other).is_none() && seen(&personal_tab, &other).as_deref() == Some("you"));
+        let personal_tab = page(&parent, &personal);
+        // The Work pages live in an autorelease pool that drains when they're dropped, as AppKit's
+        // event loop drains one after every event in the app: until then WebKit counts the
+        // objects they left behind as the store still being in use, and won't delete it.
+        autoreleasepool(|_| {
+            let work_tab = page(&parent, &work);
+            work_tab.set_cookie(&cookie(&name, "work")).expect("Work takes the cookie");
+            check("a sign-in cookie set in Work is in Work", seen(&work_tab, &name).as_deref() == Some("work"));
+            check("Personal doesn't see Work's cookie", seen(&personal_tab, &name).is_none());
 
-        let second_work_tab = page(&parent, &work);
-        check("another Work tab shares Work's sign-ins", seen(&second_work_tab, &name).as_deref() == Some("work") && seen(&second_work_tab, &other).is_none());
+            personal_tab.set_cookie(&cookie(&other, "you")).expect("Personal takes the cookie");
+            check("Work doesn't see Personal's cookie", seen(&work_tab, &other).is_none() && seen(&personal_tab, &other).as_deref() == Some("you"));
 
-        // Deleting the persona: its pages go first, then its store (web.rs, remove_store).
-        drop(work_tab);
-        drop(second_work_tab);
+            let second_work_tab = page(&parent, &work);
+            check("another Work tab shares Work's sign-ins", seen(&second_work_tab, &name).as_deref() == Some("work") && seen(&second_work_tab, &other).is_none());
+            // Deleting the persona: its pages go first, then its store (web.rs, remove_store).
+            drop(work_tab);
+            drop(second_work_tab);
+        });
         let store = work.store().unwrap();
         // WebKit refuses while a dropped page is still letting go of the store: ask again.
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -143,20 +148,20 @@ mod webkit {
                 if Instant::now() >= deadline {
                     break None;
                 }
-                spin(0.05);
+                autoreleasepool(|_| spin(0.05));
             };
             removed = answer == Some(true);
             if answer == Some(false) {
-                spin(0.5);
+                autoreleasepool(|_| spin(0.5));
             }
         }
         check("WebKit deletes a deleted persona's store", removed);
-        let fresh_work_tab = page(&parent, &work);
-        check("and its sign-ins went with it", seen(&fresh_work_tab, &name).is_none());
-        check("Personal's sign-ins stay", seen(&personal_tab, &other).as_deref() == Some("you"));
-
-        let _ = personal_tab.delete_cookie(&cookie(&other, "you"));
-        drop(fresh_work_tab);
+        autoreleasepool(|_| {
+            let fresh_work_tab = page(&parent, &work);
+            check("and its sign-ins went with it", seen(&fresh_work_tab, &name).is_none());
+            check("Personal's sign-ins stay", seen(&personal_tab, &other).as_deref() == Some("you"));
+            let _ = personal_tab.delete_cookie(&cookie(&other, "you"));
+        });
         <WebView as WebViewExtDarwin>::remove_data_store(&store, |_| {});
         spin(0.5);
         println!("persona_webkit: all checks passed");
