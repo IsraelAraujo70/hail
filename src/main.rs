@@ -456,6 +456,23 @@ pub fn command_link(url: &str) -> Option<String> {
     (u.scheme() == "vb" && u.host_str() == Some("command")).then(|| u.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.into_owned()))?
 }
 
+/// A link another app opened with Hail, if it's a web page (the only schemes the bundle claims).
+fn web_link(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    matches!(u.scheme(), "http" | "https").then(|| u.into())
+}
+
+/// `App::on_open_url`: links the system hands Hail as the default browser open in a new tab. The
+/// one that launched the app arrives before the first tabs open, so it joins them instead.
+fn open_link(ui: &mut Ui, url: &str, tx: &mut Tx) {
+    let Some(url) = web_link(url) else { return };
+    if ui.tabs.is_empty() {
+        ui.launch_urls.push(url);
+    } else {
+        ui.open_tab(Some(url), false, tx);
+    }
+}
+
 pub fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -563,9 +580,6 @@ fn main() {
         // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
         unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
     }
-    if urls.is_empty() {
-        urls.push(START.into());
-    }
     rune::prewarm_gpu();
 
     let config = Config::load();
@@ -616,6 +630,7 @@ fn main() {
         .window_options(WindowOptions { transparent: true, ..Default::default() })
         .macos_window(MacWindowOptions::default())
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
+        .on_open_url(open_link)
         .on_quit(|ui, _| ui.shared.library.lock().unwrap().save());
     // A simulated run (tests, CI) or VOICE_BROWSER_BACKGROUND=1 opens without taking focus from
     // the app you're working in.
@@ -657,6 +672,11 @@ fn main() {
                     ui.set_status(format!("Microphone unavailable: {e}"), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
+                let mut urls = urls;
+                urls.append(&mut ui.launch_urls);
+                if urls.is_empty() {
+                    urls.push(START.into());
+                }
                 for u in urls {
                     ui.open_tab(Some(u), false, tx);
                 }
@@ -704,6 +724,15 @@ mod tests {
         assert_eq!(super::command_link("vb://command/?q=Open%20YouTube").as_deref(), Some("Open YouTube"));
         assert_eq!(super::command_link("vb://start/"), None);
         assert_eq!(super::command_link("https://command/?q=x"), None);
+    }
+
+    #[test]
+    fn only_web_links_from_other_apps_open() {
+        assert_eq!(super::web_link("https://example.com/a?b=1").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(super::web_link("http://localhost:3000").as_deref(), Some("http://localhost:3000/"));
+        for other in ["file:///etc/passwd", "javascript:alert(1)", "vb://command/?q=x", "not a url"] {
+            assert_eq!(super::web_link(other), None, "{other}");
+        }
     }
 
     #[test]

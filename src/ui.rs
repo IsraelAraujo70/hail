@@ -159,6 +159,8 @@ pub struct Ui {
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: u64,
+    /// Links the system opened Hail with before its first tabs opened.
+    pub launch_urls: Vec<String>,
     pub favorites: Vec<library::Favorite>,
     // Address field.
     pub addr: TextEdit,
@@ -214,6 +216,7 @@ impl Ui {
             tabs: vec![Tab { id: 1, url: START.into(), zoom: 1.0, ..Tab::default() }],
             active: 0,
             next_id: 2,
+            launch_urls: Vec::new(),
             favorites,
             addr: TextEdit::new(""),
             addr_focus: false,

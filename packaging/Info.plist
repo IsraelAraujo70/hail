@@ -14,6 +14,15 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Hail listens to your voice so you can browse hands-free, and websites you allow can use the microphone for calls.</string>
   <key>NSCameraUsageDescription</key><string>Websites you allow, like video meetings, can use the camera.</string>
+  <!-- Lets Hail be picked as the default web browser (System Settings > Desktop & Dock). -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>Web site URL</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict>
+  </array>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
 </dict>
