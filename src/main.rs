@@ -716,7 +716,11 @@ fn main() {
                         other => eprintln!("[probe] unknown case {other}"),
                     }
                     // Straight to wry, past `set_cookies`'s filter: what WebKit itself takes.
-                    let n = web::with(ui.active_id(), |v| v.set_cookie(&c.to_cookie()).is_ok());
+                    let n = if std::env::var_os("VB_PROBE_BACKSTOP").is_some() {
+                        web::with(ui.active_id(), |v| web::set_cookie(v, &c.to_cookie()))
+                    } else {
+                        web::with(ui.active_id(), |v| v.set_cookie(&c.to_cookie()).is_ok())
+                    };
                     eprintln!("[probe] {case} set {n:?}");
                     ui.quit(tx);
                 });

@@ -276,16 +276,22 @@ pub fn set_cookies(cookies: &[cookie::Cookie<'static>]) -> usize {
     WEB.with(|w| {
         let w = w.borrow();
         let Some((_, view)) = w.views.first() else { return 0 };
-        cookies.iter().filter(|c| webkit_can_store(c) && view.set_cookie(c).is_ok()).count()
+        cookies.iter().filter(|c| webkit_can_store(c) && set_cookie(view, c)).count()
     })
 }
 
-/// Whether WebKit can make an `NSHTTPCookie` of `c`. When it can't, wry panics instead of
-/// returning an error (issue #27). On macOS 15 it refuses a nameless cookie, a line break in the
-/// name or value, and a name and value over 4096 bytes together, Chrome's own limit. A control
-/// character has no place in a cookie anyway (RFC 6265).
+/// When WebKit can't make an `NSHTTPCookie` of a cookie, wry panics instead of returning an error
+/// (issue #27). It does so before touching the page, so a shape `webkit_can_store` doesn't know
+/// yet is skipped here rather than ending the app.
+pub fn set_cookie(view: &WebView, c: &cookie::Cookie<'static>) -> bool {
+    matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view.set_cookie(c))), Ok(Ok(())))
+}
+
+/// The cookies WebKit refuses (macOS 15): nameless ones, a line break in the name or value, and a
+/// name and value over 4096 bytes together, Chrome's own limit. Chrome keeps the first two. Other
+/// control characters have no place in a cookie either (RFC 6265); a tab does.
 fn webkit_can_store(c: &cookie::Cookie<'_>) -> bool {
-    let clean = |s: &str| !s.chars().any(char::is_control);
+    let clean = |s: &str| !s.chars().any(|ch| ch.is_control() && ch != '\t');
     !c.name().is_empty()
         && c.name().len() + c.value().len() <= 4096
         && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
@@ -334,13 +340,16 @@ mod tests {
         cookie::Cookie::build((name.to_owned(), value.to_owned())).domain("..example.com").path("/").build()
     }
 
-    // The shapes a macOS runner's WebKit refused (wry panicked on them), from issue #27's CI probe.
+    // What a macOS 15 runner's WebKit refused (wry panicked on each, issue #27's CI probe), and
+    // control characters anywhere.
     #[test]
     fn cookies_webkit_refuses_are_skipped() {
         assert!(!webkit_can_store(&cookie("", "1")), "nameless");
         assert!(!webkit_can_store(&cookie("a", "line\nbreak")), "a line break in the value");
         assert!(!webkit_can_store(&cookie("a", "carriage\rreturn")));
         assert!(!webkit_can_store(&cookie("a\n", "1")));
+        let path = cookie::Cookie::build(("a", "1")).path("/a\nb").build();
+        assert!(!webkit_can_store(&path), "a control character in the path");
         assert!(!webkit_can_store(&cookie("a", &"x".repeat(8000))), "a long value");
         assert!(!webkit_can_store(&cookie("a", &"x".repeat(4096))), "over Chrome's 4096 bytes");
     }
@@ -348,7 +357,7 @@ mod tests {
     // Shapes the same WebKit stored, which must still go through.
     #[test]
     fn ordinary_cookies_still_go_through() {
-        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓"), ("a", &"x".repeat(4095))] {
+        for (name, value) in [("sid", "tok"), ("a", ""), ("a b", "1"), ("a=b", "1"), ("a", "a;b"), ("a", "\"q\""), ("a", "çãõ✓"), ("a", "tab\there"), ("a", &"x".repeat(4095))] {
             assert!(webkit_can_store(&cookie(name, value)), "{name:?}={value:?}");
         }
     }
