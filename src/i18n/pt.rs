@@ -134,6 +134,10 @@ pub const TABLE: super::Table = &[
     ("hud.listening", "Ouvindo…"),
     ("hud.show_conversation", "Mostrar a conversa"),
     ("tab.close", "Fechar aba"),
+    ("tab.pin", "Fixar Aba"),
+    ("tab.unpin", "Desafixar Aba"),
+    ("tab.return_home", "Voltar ao Endereço Fixado"),
+    ("tab.unload", "Descarregar Aba"),
     // ── Sidebar and assistant panel (src/ui.rs)
     ("sidebar.collapse", "Recolher barra lateral (⌘B)"),
     ("sidebar.hide", "Ocultar barra lateral (⌘B)"),
