@@ -71,7 +71,7 @@ When a partial code matches several titles, it asks instead of guessing and leav
 
 ## The browser
 
-- **Tabs** on top like Safari, or in a sidebar that folds into a strip of site icons, like Chrome (Settings → General). ⌘T, ⌘W, ⌘1–9, ⌃Tab, ⌘L, and ⇧⌘L for the sidebar.
+- **Tabs** on top like Safari, or in a sidebar that folds into a strip of site icons, like Chrome (Settings → General). Drag tabs to reorder them, and reopen the last session's tabs on launch (configurable in Settings → General). ⌘T, ⌘W, ⌘1–9, ⌃Tab, ⌘L, and ⌘B for the sidebar.
 - **Start Page** with your Favorites and the sites you visit most. The address bar suggests from history and favorites.
 - **Import from Chrome** (Settings → Import): bookmarks, history, saved passwords (into the Keychain) and sign-ins (cookies), from any Chrome profile. macOS asks once before the app can read "Chrome Safe Storage".
 - **Appearance**: follow the system, or always light or dark, with the macOS accent colors.
