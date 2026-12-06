@@ -220,7 +220,14 @@ pub enum BwError {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     TouchIdCancelled,
     SessionExpired,
-    TwoStepRequired(String),
+    /// Bitwarden sent a new-device verification OTP to the login email and `bw` is waiting for it.
+    DeviceVerificationRequired,
+    /// Two-step login code is required. `needs_method` is true when the user must choose among
+    /// multiple 2FA providers (or when `bw` exited non-interactively without a selected provider).
+    TwoStepRequired {
+        message: String,
+        needs_method: bool,
+    },
     WrongCredentials(String),
     TrustedDevice,
     Timeout,
@@ -234,8 +241,9 @@ impl BwError {
             BwError::Locked => tr("bw.err.locked").into(),
             BwError::TouchIdCancelled => tr("bw.err.touch_id_cancelled").into(),
             BwError::SessionExpired => tr("bw.err.session_expired").into(),
-            BwError::TwoStepRequired(msg) => {
-                if msg.is_empty() { tr("bw.err.two_step").into() } else { msg.clone() }
+            BwError::DeviceVerificationRequired => tr("bw.err.device_verification").into(),
+            BwError::TwoStepRequired { message, .. } => {
+                if message.is_empty() { tr("bw.err.two_step").into() } else { message.clone() }
             }
             BwError::WrongCredentials(msg) => {
                 if msg.is_empty() { tr("bw.err.wrong_credentials").into() } else { msg.clone() }
@@ -684,7 +692,7 @@ fn clean_cli_message(stderr: &str, stdout: &str, secrets: &[&str]) -> String {
     let mut lines: Vec<&str> = cleaned
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("? "))
+        .filter(|l| !l.is_empty() && !l.starts_with("? ") && !l.starts_with("Could not find data file,"))
         .collect();
     // Drop generic trailing help hints from bw CLI.
     lines.retain(|l| !l.starts_with("Run `bw ") && !l.starts_with("For more information"));
@@ -734,6 +742,7 @@ fn run_bw_with_stdin(
         .arg("--nointeraction")
         .env("BITWARDENCLI_APPDATA_DIR", appdata)
         .env("NO_COLOR", "1")
+        .env_remove("BW_NOINTERACTION")
         .env_remove("BW_SESSION")
         .env_remove("BW_PASSWORD")
         .env_remove("BW_CLIENTID")
@@ -804,6 +813,224 @@ fn run_bw_with_stdin(
     Ok(CmdOutput { success: status.success(), stdout, stderr })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptKind {
+    DeviceVerification,
+    TwoStepCode,
+    TwoStepMethod,
+}
+
+/// Detects interactive `inquirer` prompts printed to stderr by `bw login`.
+/// Matches the trailing colon so non-interactive error messages (e.g.
+/// "Two-step login code required (authenticator).") are not mistaken for open prompts.
+fn detect_prompt(raw_stderr: &str) -> Option<PromptKind> {
+    let cleaned = strip_ansi(raw_stderr).to_ascii_lowercase();
+    if cleaned.contains("enter otp sent to login email:")
+        || (cleaned.contains("new device verification") && cleaned.contains(':'))
+    {
+        Some(PromptKind::DeviceVerification)
+    } else if cleaned.contains("two-step login code:") {
+        Some(PromptKind::TwoStepCode)
+    } else if cleaned.contains("two-step login method:") {
+        Some(PromptKind::TwoStepMethod)
+    } else {
+        None
+    }
+}
+
+/// A live interactive `bw login` subprocess waiting on stdin for a verification code
+/// (new-device email OTP or single-provider 2FA code). Holding the process open avoids
+/// re-running `bw login` — which for new-device verification both ignores `--code` and
+/// would trigger a second verification email.
+struct PendingLogin {
+    account_id: String,
+    email: String,
+    server: Option<String>,
+    kind: PromptKind,
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stderr_buf: Arc<Mutex<String>>,
+    stdout_thread: Option<std::thread::JoinHandle<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PendingLogin {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for PendingLogin {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            kill_child_tree(&mut self.child);
+        }
+        // Don't block Drop waiting on pipe reader threads in case a detached grandchild held an fd.
+        self.stdout_thread.take();
+        self.stderr_thread.take();
+    }
+}
+
+enum InteractiveStep {
+    Exited(CmdOutput),
+    Prompted(PendingLogin),
+}
+
+/// Spawns `bw login` without `--nointeraction` so `bw` can prompt for Bitwarden's new-device
+/// email OTP (which `bw` CLI does not accept via `--code`) or a two-step login code.
+fn spawn_interactive_login(
+    bw_bin: &Path,
+    appdata: &Path,
+    args: &[&str],
+    master_password: &str,
+    account_id: &str,
+    email: &str,
+    server: Option<String>,
+    timeout: Duration,
+) -> Result<InteractiveStep, BwError> {
+    let mut cmd = Command::new(bw_bin);
+    cmd.args(args)
+        .env("BITWARDENCLI_APPDATA_DIR", appdata)
+        .env("NO_COLOR", "1")
+        .env_remove("BW_NOINTERACTION")
+        .env_remove("BW_SESSION")
+        .env_remove("BW_PASSWORD")
+        .env_remove("BW_CLIENTID")
+        .env_remove("BW_CLIENTSECRET")
+        .env("BW_PASSWORD", master_password)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            BwError::NotInstalled
+        } else {
+            BwError::CliError(format!("couldn't start bw: {e}"))
+        }
+    })?;
+
+    let stdin = child.stdin.take();
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let err_buf_clone = stderr_buf.clone();
+    let err_thread = std::thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        if let Some(ref mut r) = err_pipe {
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                err_buf_clone.lock().unwrap().push_str(&text);
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drop(stdin);
+                let stdout = out_thread.join().unwrap_or_default();
+                let _ = err_thread.join();
+                let stderr = stderr_buf.lock().unwrap().clone();
+                return Ok(InteractiveStep::Exited(CmdOutput { success: status.success(), stdout, stderr }));
+            }
+            Ok(None) => {
+                let prompted = detect_prompt(&stderr_buf.lock().unwrap());
+                if let Some(kind) = prompted {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        drop(stdin);
+                        let stdout = out_thread.join().unwrap_or_default();
+                        let _ = err_thread.join();
+                        let stderr = stderr_buf.lock().unwrap().clone();
+                        return Ok(InteractiveStep::Exited(CmdOutput { success: status.success(), stdout, stderr }));
+                    }
+                    return Ok(InteractiveStep::Prompted(PendingLogin {
+                        account_id: account_id.to_owned(),
+                        email: email.to_owned(),
+                        server,
+                        kind,
+                        child,
+                        stdin,
+                        stderr_buf,
+                        stdout_thread: Some(out_thread),
+                        stderr_thread: Some(err_thread),
+                    }));
+                }
+                if Instant::now() >= deadline {
+                    drop(stdin);
+                    kill_child_tree(&mut child);
+                    return Err(BwError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                drop(stdin);
+                kill_child_tree(&mut child);
+                return Err(BwError::CliError(format!("bw wait failed: {e}")));
+            }
+        }
+    }
+}
+
+/// Writes `code` to a waiting interactive `bw login` process and waits for it to finish.
+fn submit_pending_login(mut pending: PendingLogin, code: &str, timeout: Duration) -> Result<CmdOutput, BwError> {
+    // Discard the pre-submission prompt text so post-submission error classification only inspects
+    // what `bw` prints after receiving the code.
+    pending.stderr_buf.lock().unwrap().clear();
+
+    let mut line = format!("{code}\n").into_bytes();
+    let write_res = if let Some(ref mut stdin) = pending.stdin {
+        stdin.write_all(&line).and_then(|()| stdin.flush())
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "login prompt closed"))
+    };
+    line.fill(0);
+    if let Err(e) = write_res {
+        return Err(BwError::CliError(format!("couldn't send verification code to bw: {e}")));
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match pending.child.try_wait() {
+            Ok(Some(status)) => {
+                pending.stdin.take();
+                let stdout = pending.stdout_thread.take().and_then(|t| t.join().ok()).unwrap_or_default();
+                if let Some(t) = pending.stderr_thread.take() {
+                    let _ = t.join();
+                }
+                let stderr = pending.stderr_buf.lock().unwrap().clone();
+                return Ok(CmdOutput { success: status.success(), stdout, stderr });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err(BwError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(BwError::CliError(format!("bw wait failed: {e}")));
+            }
+        }
+    }
+}
+
 /// Classifies a failed `bw` command output into the specific states from issue #49.
 fn classify_error(stderr: &str, stdout: &str, secrets: &[&str]) -> BwError {
     let msg = clean_cli_message(stderr, stdout, secrets);
@@ -820,28 +1047,45 @@ fn classify_error(stderr: &str, stdout: &str, secrets: &[&str]) -> BwError {
         return BwError::TrustedDevice;
     }
 
-    if (lower.contains("two-step") || lower.contains("2fa") || lower.contains("two step"))
-        && (lower.contains("code") || lower.contains("required") || lower.contains("method") || lower.contains("authenticator"))
-        && !lower.contains("invalid")
-        && !lower.contains("incorrect")
-        && !lower.contains("failed")
-    {
-        return BwError::TwoStepRequired(msg);
-    }
-
     if lower.contains("invalid master password")
         || lower.contains("username or password is incorrect")
         || lower.contains("two-step token is invalid")
+        || lower.contains("invalid new device otp")
+        || lower.contains("invalid token")
         || lower.contains("invalid_grant")
         || lower.contains("incorrect password")
         || lower.contains("wrong password")
         || lower.contains("invalid credentials")
         || lower.contains("invalid client")
         || lower.contains("client_secret")
+        || lower == "login failed."
+        || lower == "login failed"
         || ((lower.contains("two-step") || lower.contains("2fa") || lower.contains("two step"))
             && (lower.contains("invalid") || lower.contains("incorrect") || lower.contains("failed")))
+        || ((lower.contains("otp") || lower.contains("verification code") || lower.contains("code"))
+            && (lower.contains("invalid") || lower.contains("incorrect") || lower.contains("expired")))
     {
         return BwError::WrongCredentials(msg);
+    }
+
+    if lower.contains("new device verification")
+        || lower.contains("new_device_verification")
+        || lower.contains("enter otp sent to login email")
+    {
+        return BwError::DeviceVerificationRequired;
+    }
+
+    if lower.contains("no provider selected") || lower.contains("code is required") {
+        return BwError::TwoStepRequired { message: tr("bw.err.two_step").into(), needs_method: true };
+    }
+
+    if (lower.contains("two-step") || lower.contains("2fa") || lower.contains("two step"))
+        && (lower.contains("code") || lower.contains("required") || lower.contains("method") || lower.contains("authenticator"))
+        && !lower.contains("invalid")
+        && !lower.contains("incorrect")
+        && !lower.contains("failed")
+    {
+        return BwError::TwoStepRequired { message: msg, needs_method: true };
     }
 
     if lower.contains("vault is locked")
@@ -1010,6 +1254,7 @@ struct State {
 
 pub struct BitwardenManager {
     state: Mutex<State>,
+    pending_login: Mutex<Option<PendingLogin>>,
     base_dir: PathBuf,
     timeout: Duration,
     sessions: Arc<dyn SessionStore>,
@@ -1025,6 +1270,7 @@ impl BitwardenManager {
                 personas: Vec::new(),
                 runtime: HashMap::new(),
             }),
+            pending_login: Mutex::new(None),
             base_dir,
             timeout,
             sessions,
@@ -1083,24 +1329,24 @@ impl BitwardenManager {
             return Err(BwError::WrongCredentials(tr("bw.err.apikey_required").into()));
         }
 
-        // Configure custom server URL if provided (self-hosted or EU).
-        if let Some(ref url) = server {
-            let out = run_bw(&bw_bin, &appdata, &["config", "server", url], &[], self.timeout)?;
-            if !out.success {
-                return Err(classify_error(&out.stderr, &out.stdout, &[]));
-            }
-        }
-
         let secrets_slice: Vec<&str> = vec![req.master_password.as_str(), req.client_secret.as_str(), req.two_step_code.as_str()];
+        let login_timeout = self.timeout.saturating_mul(3);
 
         let session_key = if req.use_api_key {
+            self.pending_login.lock().unwrap().take();
+            if let Some(ref url) = server {
+                let out = run_bw(&bw_bin, &appdata, &["config", "server", url], &[], self.timeout)?;
+                if !out.success {
+                    return Err(classify_error(&out.stderr, &out.stdout, &[]));
+                }
+            }
             // Step 1: API key login (for SSO / passkey / Duo accounts).
             let login_out = run_bw(
                 &bw_bin,
                 &appdata,
                 &["login", "--apikey"],
                 &[("BW_CLIENTID", req.client_id.trim()), ("BW_CLIENTSECRET", req.client_secret.trim())],
-                self.timeout,
+                login_timeout,
             )?;
             if !login_out.success {
                 let err = classify_error(&login_out.stderr, &login_out.stdout, &secrets_slice);
@@ -1117,25 +1363,106 @@ impl BitwardenManager {
                 &appdata,
                 &["unlock", "--passwordenv", "BW_PASSWORD", "--raw"],
                 &[("BW_PASSWORD", &req.master_password)],
-                self.timeout,
+                login_timeout,
             )?;
             if !unlock_out.success {
                 return Err(classify_error(&unlock_out.stderr, &unlock_out.stdout, &secrets_slice));
             }
             unlock_out.stdout.trim().to_owned()
         } else {
-            // Email + master password (with optional 2FA method + code).
-            let mut args: Vec<&str> = vec!["login", email_trimmed, "--passwordenv", "BW_PASSWORD", "--raw"];
+            // Email + master password (with optional 2FA method/code or live new-device OTP prompt).
             let code_trimmed = req.two_step_code.trim();
-            if let Some(method) = req.two_step_method {
-                if !code_trimmed.is_empty() {
+            let existing_pending = {
+                let mut guard = self.pending_login.lock().unwrap();
+                let matches = guard.as_ref().is_some_and(|p| {
+                    p.account_id == account_id && p.email == email_trimmed && p.server == server
+                });
+                if matches {
+                    if code_trimmed.is_empty() && req.two_step_method.is_none() {
+                        if guard.as_mut().is_some_and(|p| p.is_alive()) {
+                            return Err(BwError::WrongCredentials(tr("bw.err.code_required").into()));
+                        }
+                        guard.take();
+                        None
+                    } else {
+                        let mut p = guard.take().unwrap();
+                        if p.is_alive() { Some(p) } else { None }
+                    }
+                } else {
+                    guard.take();
+                    None
+                }
+            };
+
+            let out = if let Some(pending) = existing_pending {
+                submit_pending_login(pending, code_trimmed, login_timeout)?
+            } else {
+                if let Some(method) = req.two_step_method
+                    && method != TwoStepMethod::Email
+                    && code_trimmed.is_empty()
+                {
+                    return Err(BwError::WrongCredentials(tr("bw.err.code_required").into()));
+                }
+                // Configure custom server URL if provided (self-hosted or EU).
+                if let Some(ref url) = server {
+                    let out = run_bw(&bw_bin, &appdata, &["config", "server", url], &[], self.timeout)?;
+                    if !out.success {
+                        return Err(classify_error(&out.stderr, &out.stdout, &[]));
+                    }
+                }
+                let mut args: Vec<&str> = vec!["login", email_trimmed, "--passwordenv", "BW_PASSWORD", "--raw"];
+                if let Some(method) = req.two_step_method {
                     args.push("--method");
                     args.push(method.code());
-                    args.push("--code");
-                    args.push(code_trimmed);
+                    if !code_trimmed.is_empty() {
+                        args.push("--code");
+                        args.push(code_trimmed);
+                    }
                 }
-            }
-            let out = run_bw(&bw_bin, &appdata, &args, &[("BW_PASSWORD", &req.master_password)], self.timeout)?;
+                match spawn_interactive_login(
+                    &bw_bin,
+                    &appdata,
+                    &args,
+                    &req.master_password,
+                    &account_id,
+                    email_trimmed,
+                    server.clone(),
+                    login_timeout,
+                )? {
+                    InteractiveStep::Exited(out) => out,
+                    InteractiveStep::Prompted(pending) => match pending.kind {
+                        PromptKind::TwoStepMethod => {
+                            drop(pending);
+                            return Err(BwError::TwoStepRequired {
+                                message: tr("bw.err.two_step").into(),
+                                needs_method: true,
+                            });
+                        }
+                        PromptKind::DeviceVerification => {
+                            if !code_trimmed.is_empty() {
+                                submit_pending_login(pending, code_trimmed, login_timeout)?
+                            } else {
+                                *self.pending_login.lock().unwrap() = Some(pending);
+                                return Err(BwError::DeviceVerificationRequired);
+                            }
+                        }
+                        PromptKind::TwoStepCode => {
+                            if !code_trimmed.is_empty() {
+                                submit_pending_login(pending, code_trimmed, login_timeout)?
+                            } else {
+                                let msg = if req.two_step_method == Some(TwoStepMethod::Email) {
+                                    tr("bw.field.email_code_help").into()
+                                } else {
+                                    tr("bw.err.two_step").into()
+                                };
+                                *self.pending_login.lock().unwrap() = Some(pending);
+                                return Err(BwError::TwoStepRequired { message: msg, needs_method: false });
+                            }
+                        }
+                    },
+                }
+            };
+
             if !out.success {
                 // If already logged in (e.g. retrying), fall through to `bw unlock`.
                 let already = out.stderr.to_ascii_lowercase().contains("already logged in")
@@ -1148,7 +1475,7 @@ impl BitwardenManager {
                     &appdata,
                     &["unlock", "--passwordenv", "BW_PASSWORD", "--raw"],
                     &[("BW_PASSWORD", &req.master_password)],
-                    self.timeout,
+                    login_timeout,
                 )?;
                 if !unlock_out.success {
                     return Err(classify_error(&unlock_out.stderr, &unlock_out.stdout, &secrets_slice));
@@ -1352,9 +1679,18 @@ impl BitwardenManager {
         locked_any
     }
 
+    /// Cancels any live interactive `bw login` prompt for `account_id` (kills and reaps the child).
+    pub fn cancel_pending_login(&self, account_id: &str) {
+        let mut guard = self.pending_login.lock().unwrap();
+        if guard.as_ref().is_some_and(|p| p.account_id == account_id) {
+            guard.take();
+        }
+    }
+
     /// Removes a temporary appdata directory from an abandoned connect attempt (never touches a
     /// connected account).
     pub fn cleanup_pending(&self, account_id: &str) {
+        self.cancel_pending_login(account_id);
         if !valid_account_id(account_id) {
             return;
         }
@@ -1369,6 +1705,7 @@ impl BitwardenManager {
     /// Disconnects an account: best-effort `bw logout`, removes its Keychain session, wipes cache
     /// and isolated appdata directory.
     pub fn disconnect(&self, account_id: &str) {
+        self.cancel_pending_login(account_id);
         let configured = self.state.lock().unwrap().bw_path.clone();
         if let Ok(appdata) = appdata_dir(&self.base_dir, account_id) {
             if let Some(bw_bin) = find_bw(&configured) {
@@ -2477,7 +2814,7 @@ esac
                 existing_id: None,
             })
             .unwrap_err();
-        assert!(matches!(err, BwError::TwoStepRequired(_)), "{err:?}");
+        assert!(matches!(err, BwError::TwoStepRequired { .. }), "{err:?}");
 
         let err = mgr
             .connect(ConnectRequest {
@@ -2726,7 +3063,7 @@ esac
 
     #[test]
     fn lookup_for_fill_reports_timeout_when_bw_hangs() {
-        let (tmp, mgr, _sessions, _touch, bw_bin) = test_env("fill-timeout", FAKE_BW_FULL, Duration::from_millis(200), true);
+        let (tmp, mut mgr, _sessions, _touch, bw_bin) = test_env("fill-timeout", FAKE_BW_FULL, Duration::from_secs(5), true);
         let acct = mgr
             .connect(ConnectRequest {
                 email: "ana@acme.com".into(),
@@ -2740,6 +3077,7 @@ esac
                 existing_id: None,
             })
             .unwrap();
+        mgr.timeout = Duration::from_millis(200);
 
         let mut work = Persona::personal();
         work.bitwarden = Some(PersonaBitwarden { account_id: acct.id.clone(), scope: Scope::All });
@@ -2934,5 +3272,324 @@ esac
         *touch.allow.lock().unwrap() = false;
         let err = mgr.save_login(&new_login, &work_id).unwrap_err();
         assert_eq!(err, BwError::TouchIdCancelled.to_string());
+    }
+
+    const FAKE_BW_INTERACTIVE: &str = r#"
+LOG="$BITWARDENCLI_APPDATA_DIR/invocations.log"
+echo "ARGS:$*" >> "$LOG"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  login)
+    email="$1"
+    shift || true
+    method=""
+    code=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --method) method="${2:-}"; shift 2 || break ;;
+        --code) code="${2:-}"; shift 2 || break ;;
+        *) shift ;;
+      esac
+    done
+    case "$email" in
+      newdevice@acme.com)
+        printf 'Could not find data file, "%s/data.json"; creating it instead.\n' "$BITWARDENCLI_APPDATA_DIR" >&2
+        printf '? New device verification required. Enter OTP sent to login email: ' >&2
+        if ! IFS= read -r otp; then
+          echo "Code is required." >&2
+          exit 1
+        fi
+        printf '\033[17D\033[2K? New device verification required. Enter OTP sent to login email: %s\n' "$otp" >&2
+        if [ "$otp" != "84729103" ]; then
+          echo "Invalid New Device OTP" >&2
+          exit 1
+        fi
+        echo "SESSION_NEW_DEVICE_OK" > "$BITWARDENCLI_APPDATA_DIR/session"
+        echo "$email" > "$BITWARDENCLI_APPDATA_DIR/email"
+        echo "SESSION_NEW_DEVICE_OK"
+        ;;
+      email2fa@acme.com)
+        printf '? Two-step login code: ' >&2
+        if ! IFS= read -r otp; then
+          echo "Code is required." >&2
+          exit 1
+        fi
+        if [ "$otp" != "654321" ]; then
+          echo "Two-step token is invalid. Try again." >&2
+          exit 1
+        fi
+        echo "SESSION_EMAIL_2FA_OK" > "$BITWARDENCLI_APPDATA_DIR/session"
+        echo "$email" > "$BITWARDENCLI_APPDATA_DIR/email"
+        echo "SESSION_EMAIL_2FA_OK"
+        ;;
+      multi2fa@acme.com)
+        if [ -z "$method" ]; then
+          printf '? Two-step login method: (Use arrow keys)\n> Authenticator\n  Email\n' >&2
+          IFS= read -r _ || true
+          exit 1
+        fi
+        if [ "$method" = "1" ] && [ -z "$code" ]; then
+          printf '? Two-step login code: ' >&2
+          IFS= read -r code || true
+        fi
+        if [ "$code" != "998877" ]; then
+          echo "Two-step token is invalid. Try again." >&2
+          exit 1
+        fi
+        echo "SESSION_MULTI_2FA_OK" > "$BITWARDENCLI_APPDATA_DIR/session"
+        echo "$email" > "$BITWARDENCLI_APPDATA_DIR/email"
+        echo "SESSION_MULTI_2FA_OK"
+        ;;
+    esac
+    ;;
+  status)
+    email="newdevice@acme.com"
+    [ -f "$BITWARDENCLI_APPDATA_DIR/email" ] && email=$(cat "$BITWARDENCLI_APPDATA_DIR/email")
+    printf '{"status":"unlocked","userEmail":"%s"}\n' "$email"
+    ;;
+  sync)
+    echo "Syncing complete."
+    ;;
+  list)
+    echo '[]'
+    ;;
+esac
+"#;
+
+    #[test]
+    fn new_device_email_otp_reuses_live_bw_prompt_without_sending_second_email() {
+        let (tmp, mgr, sessions, _touch, _) = test_env("new-device", FAKE_BW_INTERACTIVE, Duration::from_secs(5), true);
+        let pending_id = crate::persona::new_id();
+
+        // 1. Initial login pauses on Bitwarden's new-device OTP prompt and returns DeviceVerificationRequired.
+        let err = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: String::new(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .unwrap_err();
+        assert_eq!(err, BwError::DeviceVerificationRequired);
+
+        // 2. Submitting an empty code keeps the SAME bw process alive (does not re-run bw login).
+        let empty_err = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "   ".into(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .unwrap_err();
+        assert!(empty_err.shakes_field(), "{empty_err:?}");
+
+        // 3. Submitting the OTP writes to the SAME live bw process and connects cleanly.
+        let acct = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "84729103".into(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .expect("new-device OTP succeeds");
+        assert_eq!(acct.email, "newdevice@acme.com");
+        assert_eq!(sessions.get(&acct.id).unwrap().as_deref(), Some("SESSION_NEW_DEVICE_OK"));
+
+        // Verify `bw login` was invoked ONLY ONCE (never triggered a second email) and OTP never appeared in argv.
+        let inv = std::fs::read_to_string(tmp.0.join("bitwarden").join(&acct.id).join("invocations.log")).unwrap();
+        let login_count = inv.lines().filter(|l| l.starts_with("ARGS:login ")).count();
+        assert_eq!(login_count, 1, "must reuse live bw login prompt: {inv}");
+        assert!(!inv.contains("84729103"), "OTP must never appear in argv: {inv}");
+    }
+
+    #[test]
+    fn new_device_wrong_otp_shakes_and_allows_retry_and_cleanup_kills_prompt() {
+        let (tmp, mgr, _sessions, _touch, _) = test_env("new-device-err", FAKE_BW_INTERACTIVE, Duration::from_secs(5), true);
+        let pending_id = crate::persona::new_id();
+
+        let err = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: String::new(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .unwrap_err();
+        assert_eq!(err, BwError::DeviceVerificationRequired);
+
+        // Wrong OTP -> WrongCredentials (shakes field), cleanly excludes "Could not find data file" and "? " echo.
+        let bad = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "00000000".into(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .unwrap_err();
+        assert!(bad.shakes_field(), "{bad:?}");
+        assert_eq!(bad.user_message(), "Invalid New Device OTP");
+
+        // Retrying with the corrected code re-spawns bw, detects the prompt, submits the code, and connects.
+        let ok = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "84729103".into(),
+                existing_id: Some(pending_id.clone()),
+            })
+            .expect("retry with valid OTP succeeds");
+        assert_eq!(ok.email, "newdevice@acme.com");
+
+        // Abandoning an open prompt via cleanup_pending kills the child and removes its directory.
+        let abandoned_id = crate::persona::new_id();
+        let err = mgr
+            .connect(ConnectRequest {
+                email: "newdevice@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: String::new(),
+                existing_id: Some(abandoned_id.clone()),
+            })
+            .unwrap_err();
+        assert_eq!(err, BwError::DeviceVerificationRequired);
+        assert!(mgr.pending_login.lock().unwrap().is_some());
+        mgr.cleanup_pending(&abandoned_id);
+        assert!(mgr.pending_login.lock().unwrap().is_none());
+        assert!(!tmp.0.join("bitwarden").join(&abandoned_id).exists());
+    }
+
+    #[test]
+    fn single_and_multi_provider_interactive_2fa_flows() {
+        let (_tmp, mgr, _sessions, _touch, _) = test_env("interactive-2fa", FAKE_BW_INTERACTIVE, Duration::from_secs(5), true);
+
+        // Single-provider 2FA -> needs_method == false, reuses live prompt.
+        let id1 = crate::persona::new_id();
+        let err = mgr
+            .connect(ConnectRequest {
+                email: "email2fa@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: String::new(),
+                existing_id: Some(id1.clone()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, BwError::TwoStepRequired { needs_method: false, .. }), "{err:?}");
+
+        let ok = mgr
+            .connect(ConnectRequest {
+                email: "email2fa@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "654321".into(),
+                existing_id: Some(id1),
+            })
+            .expect("single-provider 2FA succeeds");
+        assert_eq!(ok.email, "email2fa@acme.com");
+
+        // Multi-provider 2FA -> needs_method == true; choosing Email with blank code triggers email & pauses.
+        let id2 = crate::persona::new_id();
+        let err = mgr
+            .connect(ConnectRequest {
+                email: "multi2fa@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: String::new(),
+                existing_id: Some(id2.clone()),
+            })
+            .unwrap_err();
+        assert!(matches!(err, BwError::TwoStepRequired { needs_method: true, .. }), "{err:?}");
+
+        let sent = mgr
+            .connect(ConnectRequest {
+                email: "multi2fa@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: Some(TwoStepMethod::Email),
+                two_step_code: String::new(),
+                existing_id: Some(id2.clone()),
+            })
+            .unwrap_err();
+        assert!(matches!(sent, BwError::TwoStepRequired { needs_method: false, .. }), "{sent:?}");
+
+        let ok2 = mgr
+            .connect(ConnectRequest {
+                email: "multi2fa@acme.com".into(),
+                master_password: "CorrectMaster!99".into(),
+                use_api_key: false,
+                client_id: String::new(),
+                client_secret: String::new(),
+                server: String::new(),
+                two_step_method: None,
+                two_step_code: "998877".into(),
+                existing_id: Some(id2),
+            })
+            .expect("email 2FA code completes login");
+        assert_eq!(ok2.email, "multi2fa@acme.com");
+    }
+
+    #[test]
+    fn classify_error_handles_real_bw_code_required_and_new_device_errors() {
+        crate::i18n::apply("en");
+        assert!(matches!(classify_error("Code is required.", "", &[]), BwError::TwoStepRequired { needs_method: true, .. }));
+        assert!(matches!(classify_error("Login failed. No provider selected.", "", &[]), BwError::TwoStepRequired { needs_method: true, .. }));
+        assert_eq!(classify_error("Invalid New Device OTP", "", &[]), BwError::WrongCredentials("Invalid New Device OTP".into()));
+        assert_eq!(
+            clean_cli_message(
+                "Could not find data file, \"/tmp/data.json\"; creating it instead.\n? New device verification required. Enter OTP sent to login email: 123\nInvalid New Device OTP\n",
+                "",
+                &["123"]
+            ),
+            "Invalid New Device OTP"
+        );
     }
 }

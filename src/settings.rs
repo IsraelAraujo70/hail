@@ -209,7 +209,7 @@ pub struct SettingsUi {
     pub bw_client_secret: TextEdit,
     pub bw_self_hosted: bool,
     pub bw_server: TextEdit,
-    pub bw_need_2fa: bool,
+    pub bw_verification: Option<BwVerification>,
     pub bw_2fa_method: TwoStepMethod,
     pub bw_2fa_code: TextEdit,
     pub bw_pending_id: Option<String>,
@@ -228,6 +228,17 @@ pub struct SettingsUi {
     pub local_downloading: HashMap<String, u8>,
     pub local_testing: Option<String>,
     pub local_status: Option<(bool, String)>,
+}
+
+/// Active verification challenge while connecting a Bitwarden account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BwVerification {
+    /// Bitwarden sent a verification code to the user's email (new-device OTP or Email 2FA).
+    EmailCode,
+    /// Single-provider two-step code (`bw` already selected the provider and is waiting for the code).
+    TwoStepCode,
+    /// Multi-provider two-step login (show method picker + code field).
+    TwoStepWithMethod,
 }
 
 /// A skill's fields while you edit it in Settings (`SettingsUi::skill_edit` names the skill).
@@ -316,6 +327,7 @@ pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
                 bitwarden::manager().cleanup_pending(&pending);
             }
             ui.settings.bw_connecting = false;
+            ui.settings.bw_verification = None;
             ui.settings.clear_bw_secrets();
             ui.settings.focused = false;
             ui.settings.focused_search = None;
@@ -1895,8 +1907,10 @@ fn bitwarden_section(ui: &Ui, t: &Theme) -> El {
             push_button(t, "bw-connect", tr("bw.connect.button"), false, |ui, tx| {
                 ui.settings.bw_connecting = true;
                 ui.settings.bw_error = None;
-                ui.settings.bw_need_2fa = false;
-                ui.settings.bw_pending_id = None;
+                ui.settings.bw_verification = None;
+                if let Some(pending) = ui.settings.bw_pending_id.take() {
+                    bitwarden::manager().cleanup_pending(&pending);
+                }
                 if ui.settings.bw_for_persona.is_none() {
                     ui.settings.bw_for_persona = ui.settings.login_persona.clone().or_else(|| Some(ui.active_persona()));
                 }
@@ -2088,8 +2102,10 @@ fn bitwarden_section(ui: &Ui, t: &Theme) -> El {
         push_button(t, "bw-connect-another", tr("bw.connect.button"), false, |ui, tx| {
             ui.settings.bw_connecting = true;
             ui.settings.bw_error = None;
-            ui.settings.bw_need_2fa = false;
-            ui.settings.bw_pending_id = None;
+            ui.settings.bw_verification = None;
+            if let Some(pending) = ui.settings.bw_pending_id.take() {
+                bitwarden::manager().cleanup_pending(&pending);
+            }
             ui.settings.bw_email = TextEdit::new("");
             ui.settings.bw_client_id = TextEdit::new("");
             ui.settings.bw_server = TextEdit::new("");
@@ -2150,25 +2166,36 @@ fn bitwarden_connect_form(ui: &Ui, t: &Theme) -> El {
             .on_submit(|ui: &mut Ui, _| submit_bw_connect(ui)),
     ));
 
-    if s.bw_need_2fa && !s.bw_use_api_key {
-        let method_picker = popup(t, "bw-2fa-method", s.bw_2fa_method.label(), |ui, tx| {
-            let items: Vec<(String, String)> = TwoStepMethod::ALL.iter().map(|m| (m.code().to_owned(), m.label().to_owned())).collect();
-            let selected = ui.settings.bw_2fa_method.code().to_owned();
-            tx.popup_menu(PopupMenu::picker(items, &selected), "bw-2fa-method", |ui: &mut Ui, picked, _| {
-                if let Some(m) = picked.and_then(TwoStepMethod::from_code) {
-                    ui.settings.bw_2fa_method = m;
-                }
+    if let Some(kind) = s.bw_verification
+        && !s.bw_use_api_key
+    {
+        if kind == BwVerification::TwoStepWithMethod {
+            let method_picker = popup(t, "bw-2fa-method", s.bw_2fa_method.label(), |ui, tx| {
+                let items: Vec<(String, String)> = TwoStepMethod::ALL.iter().map(|m| (m.code().to_owned(), m.label().to_owned())).collect();
+                let selected = ui.settings.bw_2fa_method.code().to_owned();
+                tx.popup_menu(PopupMenu::picker(items, &selected), "bw-2fa-method", |ui: &mut Ui, picked, _| {
+                    if let Some(m) = picked.and_then(TwoStepMethod::from_code) {
+                        ui.settings.bw_2fa_method = m;
+                    }
+                });
             });
-        });
-        rows.push(setting(t, "bw-2fa-method-row", tr("bw.field.2fa_method"), None, method_picker));
+            rows.push(setting(t, "bw-2fa-method-row", tr("bw.field.2fa_method"), None, method_picker));
+        }
+        let code_help = match kind {
+            BwVerification::EmailCode => Some(tr("bw.field.email_code_help")),
+            BwVerification::TwoStepCode => Some(tr("bw.err.two_step")),
+            BwVerification::TwoStepWithMethod if s.bw_2fa_method == TwoStepMethod::Email => Some(tr("bw.field.email_2fa_help")),
+            BwVerification::TwoStepWithMethod => None,
+        };
         rows.push(setting(
             t,
             "bw-2fa-code-row",
             tr("bw.field.2fa_code"),
-            None,
+            code_help,
             field(t, &s.bw_2fa_code, "bw-code", "123456", 200.0)
                 .offset(shake, 0.0)
                 .on_edit(|ui: &mut Ui| &mut ui.settings.bw_2fa_code)
+                .on_focus_change(|ui: &mut Ui, focused, _| ui.set_secret_typing(focused))
                 .on_submit(|ui: &mut Ui, _| submit_bw_connect(ui)),
         ));
     }
@@ -2187,7 +2214,10 @@ fn bitwarden_connect_form(ui: &Ui, t: &Theme) -> El {
             .center_y()
             .on_press(|ui: &mut Ui| {
                 ui.settings.bw_use_api_key = !ui.settings.bw_use_api_key;
-                ui.settings.bw_need_2fa = false;
+                if let Some(ref pending) = ui.settings.bw_pending_id {
+                    bitwarden::manager().cancel_pending_login(pending);
+                }
+                ui.settings.bw_verification = None;
                 ui.settings.bw_error = None;
             })
             .child(checkbox(t, s.bw_use_api_key))
@@ -2277,7 +2307,7 @@ fn cancel_bw_connect(ui: &mut Ui, _tx: &mut Tx) {
     ui.settings.bw_connecting = false;
     ui.settings.bw_busy = false;
     ui.settings.bw_error = None;
-    ui.settings.bw_need_2fa = false;
+    ui.settings.bw_verification = None;
     ui.settings.clear_bw_secrets();
 }
 
@@ -2314,10 +2344,11 @@ fn submit_bw_connect(ui: &mut Ui) {
         client_id: s.bw_client_id.text.clone(),
         client_secret: s.bw_client_secret.text.clone(),
         server: if s.bw_self_hosted { s.bw_server.text.clone() } else { String::new() },
-        two_step_method: s.bw_need_2fa.then_some(s.bw_2fa_method),
+        two_step_method: (s.bw_verification == Some(BwVerification::TwoStepWithMethod)).then_some(s.bw_2fa_method),
         two_step_code: s.bw_2fa_code.text.clone(),
         existing_id: Some(pending_id),
     };
+    let requested_email_2fa = s.bw_verification == Some(BwVerification::TwoStepWithMethod) && s.bw_2fa_method == TwoStepMethod::Email;
     s.bw_busy = true;
     s.bw_error = None;
     let shared = ui.shared.clone();
@@ -2330,7 +2361,7 @@ fn submit_bw_connect(ui: &mut Ui) {
                     ui.set_secret_typing(false);
                     ui.settings.clear_bw_secrets();
                     ui.settings.bw_connecting = false;
-                    ui.settings.bw_need_2fa = false;
+                    ui.settings.bw_verification = None;
                     ui.settings.bw_pending_id = None;
                     ui.settings.bw_error = None;
                     let aid = acct.id.clone();
@@ -2350,9 +2381,20 @@ fn submit_bw_connect(ui: &mut Ui) {
                         tx,
                     );
                 }
-                Err(BwError::TwoStepRequired(msg)) => {
-                    ui.settings.bw_need_2fa = true;
-                    ui.settings.bw_error = Some(if msg.is_empty() { tr("bw.err.two_step").into() } else { msg });
+                Err(BwError::DeviceVerificationRequired) => {
+                    ui.settings.bw_verification = Some(BwVerification::EmailCode);
+                    ui.settings.bw_error = None;
+                    tx.focus_when_shown("bw-code", true);
+                }
+                Err(BwError::TwoStepRequired { needs_method, .. }) => {
+                    ui.settings.bw_verification = Some(if needs_method {
+                        BwVerification::TwoStepWithMethod
+                    } else if requested_email_2fa {
+                        BwVerification::EmailCode
+                    } else {
+                        BwVerification::TwoStepCode
+                    });
+                    ui.settings.bw_error = None;
                     tx.focus_when_shown("bw-code", true);
                 }
                 Err(err) => {
