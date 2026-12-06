@@ -446,13 +446,39 @@ function scrollPage(direction) {
   return 'scrolled ' + direction;
 }
 
-// Whether the visible page has a password field (a login form worth offering to fill).
+// Whether the visible page has a password field (a login form worth offering to fill), and
+// whether all visible password fields are currently empty and free of error/invalid indicators
+// (used to tell a cleared password-change form apart from a failed submission).
 function loginForm() {
-  return { hasPassword: !!visiblePassword() };
+  const pws = visiblePasswords();
+  const fieldInvalid = pws.some((el) => el.getAttribute('aria-invalid') === 'true');
+  const formAlert = pws.length > 0 && hasVisibleFormError(document);
+  return {
+    hasPassword: pws.length > 0,
+    allEmpty: pws.every((el) => !el.value),
+    invalid: fieldInvalid || formAlert,
+  };
+}
+
+function hasVisibleFormError(scope) {
+  const sel = '[role="alert"], [aria-live="assertive"], .flash-error, .alert-danger, .form-error, .error';
+  const ok = /\b(updated|changed|saved|success|atualizad[oa]s?|alterad[oa]s?|salv[oa]s?|sucesso)\b/i;
+  const neg = /\b(not|couldn['’]?t|failed|unable|error|invalid|wrong|n[aã]o|erro|inv[aá]lid[oa]|incorret[oa])\b/i;
+  for (const el of scope.querySelectorAll(sel)) {
+    if (!visible(el)) continue;
+    const txt = (el.innerText || '').trim();
+    if (!txt) continue;
+    if (el.matches('.flash-error, .alert-danger, .form-error, .error') || neg.test(txt) || !ok.test(txt)) return true;
+  }
+  return false;
+}
+
+function visiblePasswords() {
+  return [...document.querySelectorAll('input')].filter((el) => (el.type === 'password' || el.__vbSecret) && !el.disabled && visible(el));
 }
 
 function visiblePassword() {
-  return [...document.querySelectorAll('input[type=password]')].find((el) => !el.disabled && visible(el));
+  return visiblePasswords()[0];
 }
 
 // Fills the visible password field and the username/email field before it in the same form, only

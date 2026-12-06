@@ -29,6 +29,7 @@ mod webkit {
 
     const PAGE_JS: &str = include_str!("../src/page.js");
     const NO_PASSKEYS: &str = include_str!("../src/no_passkeys.js");
+    const LOGIN_CAPTURE: &str = include_str!("../src/login_capture.js");
 
     /// A page that fights back: its stylesheet tries to make everything clickable and on top.
     const FIXTURE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Fixture</title>
@@ -231,6 +232,93 @@ mod webkit {
         println!("page.js: all checks passed");
 
         passkeys(mtm);
+        login_capture(mtm);
+    }
+
+    /// `login_capture.js` in a real WKWebView: captures login, sign-up (`autocomplete="new-password"`),
+    /// password-change and SPA submissions over IPC without ever exposing the password in `snapshot()`.
+    fn login_capture(mtm: MainThreadMarker) {
+        const TOKEN: &str = "test-ipc-token-50";
+        let harness = format!(
+            "window.__vbPosted = []; Object.defineProperty(window, 'ipc', {{ value: Object.freeze({{ postMessage: (s) => window.__vbPosted.push(JSON.parse(s)) }}) }});\n{}",
+            LOGIN_CAPTURE.replace("__VB_IPC_TOKEN__", TOKEN)
+        );
+        const LOGIN_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head><body>
+<form id="f-login" onsubmit="event.preventDefault()">
+  <input id="u" type="email" autocomplete="username">
+  <input id="p" type="password" autocomplete="current-password">
+  <button id="show-pw" onclick="event.preventDefault(); document.getElementById('p').type = 'text'">Show</button>
+  <button id="cancel" type="button">Cancel</button>
+  <button id="go" type="submit">Sign in</button>
+</form>
+<form id="f-signup" onsubmit="event.preventDefault()">
+  <input id="su0" type="email" autocomplete="username">
+  <input id="sp0" type="password" autocomplete="new-password">
+  <input id="sp0-conf" type="password">
+  <button id="signup-go" type="submit">Sign up</button>
+</form>
+<form id="f-change" onsubmit="event.preventDefault()">
+  <input id="u2" type="email" autocomplete="username">
+  <input id="old" type="password" autocomplete="current-password">
+  <input id="newp" type="password" autocomplete="new-password">
+  <input id="conf" type="password" autocomplete="new-password">
+  <button id="save-new" type="submit">Change password</button>
+  <div id="err" role="alert" style="display:none">Wrong current password</div>
+</form>
+<div id="spa">
+  <button id="spa-close" type="button">Close</button>
+  <input id="su" type="text">
+  <input id="sp" type="password">
+  <button id="spa-cancel" type="button">Cancel</button>
+  <button id="spa-go" type="button">Continue</button>
+  <button id="spa-alt" type="button">Create account</button>
+</div>
+<a id="leave" href="#home">Home</a>
+</body></html>"##;
+        let page = Page::load_with(mtm, LOGIN_HTML, Some(&harness));
+
+        // 1. Secondary buttons (Show password, Cancel) inside a form do not post login_submit.
+        page.eval("(document.getElementById('u').value = 'ana@acme.com', document.getElementById('p').value = 's3cr3t-login', document.getElementById('p').dispatchEvent(new Event('input', {bubbles: true})), document.getElementById('cancel').click(), document.getElementById('show-pw').click(), 0)");
+        check("Cancel and Show Password clicks never post login_submit", page.eval("window.__vbPosted.length") == 0);
+        // Even after Show Password turned the input into type="text", snapshot() still masks it and loginForm() still sees it.
+        let snap = page.eval("snapshot()").to_string();
+        check("revealed password never reaches snapshot", !snap.contains("s3cr3t-login"));
+        check("revealed password field still counts as a login form", page.eval("loginForm().hasPassword") == true);
+
+        // Classic login submit posts username, password, change=false and token.
+        page.eval("(document.getElementById('go').click(), 0)");
+        let last = page.eval("window.__vbPosted[window.__vbPosted.length - 1]");
+        check("login submit posts username, password and token", last["token"] == TOKEN && last["kind"] == "login_submit" && last["username"] == "ana@acme.com" && last["password"] == "s3cr3t-login" && last["change"] == false);
+
+        // 1b. Sign-up form with unlabeled confirm password (same value as new-password) has change=false.
+        page.eval("(document.getElementById('su0').value = 'new@acme.com', document.getElementById('sp0').value = 'fresh-pw', document.getElementById('sp0-conf').value = 'fresh-pw', document.getElementById('signup-go').click(), 0)");
+        let last = page.eval("window.__vbPosted[window.__vbPosted.length - 1]");
+        check("sign-up with unlabeled confirm password is not flagged as password change", last["kind"] == "login_submit" && last["username"] == "new@acme.com" && last["password"] == "fresh-pw" && last["change"] == false);
+
+        // 2. Change-password form prefers autocomplete="new-password" and flags change=true.
+        page.eval("(document.getElementById('u2').value = 'ana@acme.com', document.getElementById('old').value = 'old-pw', document.getElementById('newp').value = 'brand-new-pw', document.getElementById('conf').value = 'brand-new-pw', document.getElementById('save-new').click(), 0)");
+        let last = page.eval("window.__vbPosted[window.__vbPosted.length - 1]");
+        check("new-password wins over current-password and flags change", last["kind"] == "login_submit" && last["username"] == "ana@acme.com" && last["password"] == "brand-new-pw" && last["change"] == true);
+
+        // A visible error alert in the form marks loginForm().invalid = true.
+        page.eval("(document.getElementById('err').style.display = 'block', 0)");
+        check("visible form alert marks loginForm invalid", page.eval("loginForm().invalid") == true);
+        page.eval("(document.getElementById('err').style.display = 'none', 0)");
+
+        // 3. SPA modal without <form>: Close/Cancel/Create account don't capture; primary [Continue] does.
+        page.eval("(document.getElementById('p').value = '', document.getElementById('sp0').value = '', document.getElementById('sp0-conf').value = '', document.getElementById('old').value = '', document.getElementById('newp').value = '', document.getElementById('conf').value = '', document.getElementById('su').value = 'bia@acme.com', document.getElementById('sp').value = 'spa-pw', 0)");
+        let before = page.eval("window.__vbPosted.length").as_u64().unwrap();
+        page.eval("(document.getElementById('spa-close').click(), document.getElementById('spa-cancel').click(), document.getElementById('spa-alt').click(), 0)");
+        check("SPA Close, Cancel and Create account clicks do not capture", page.eval("window.__vbPosted.length").as_u64().unwrap() == before);
+        page.eval("(document.getElementById('spa-go').click(), 0)");
+        let last = page.eval("window.__vbPosted[window.__vbPosted.length - 1]");
+        check("SPA primary button click captures login without a form", last["kind"] == "login_submit" && last["username"] == "bia@acme.com" && last["password"] == "spa-pw");
+
+        // 4. Following a link while a password field is still filled marks abandonment.
+        page.eval("(document.getElementById('leave').click(), 0)");
+        let last = page.eval("window.__vbPosted[window.__vbPosted.length - 1]");
+        check("clicking a link while a login form is open abandons pending login", last["kind"] == "login_abandoned");
+        println!("login_capture.js: all checks passed");
     }
 
     /// What a sign-in page learns about passkeys, in this unentitled process as in Hail's own build.

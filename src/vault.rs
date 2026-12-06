@@ -178,22 +178,77 @@ pub enum SourceState {
     Unavailable(String),
 }
 
+/// Stable [`LoginSource::id`] of Hail's own Keychain store.
+pub const KEYCHAIN_ID: &str = "keychain";
+
+/// Outcome of asking a [`LoginSource`] to save or update one login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// Stored as a new login.
+    Added,
+    /// Replaced an existing login's password.
+    Updated,
+    /// Already stored with the same password.
+    Unchanged,
+    /// The source refused for lack of permission (for example a read-only Bitwarden organization
+    /// collection). [`save_to`] falls back to the Hail Keychain and reports this reason.
+    PermissionDenied(String),
+}
+
+/// What [`save_to`] actually did, including any fallback to the Hail Keychain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedOutcome {
+    /// Prepositional phrase for spoken/status confirmations, e.g. `"in the Hail Keychain"` or `"in Bitwarden"`.
+    pub source_in: String,
+    /// True when an existing password was replaced; false when a new login was added.
+    pub updated: bool,
+    /// Set when the requested store refused for lack of permission and Hail fell back to the
+    /// Hail Keychain: `(requested_source_name, reason)`.
+    pub fallback: Option<(&'static str, String)>,
+}
+
 /// Somewhere logins are saved. `find` never returns a password; `reveal` hands over one, for a
-/// fill that goes ahead.
+/// fill that goes ahead; `save` stores or updates a login when the source is writable.
 pub trait LoginSource: Sync {
+    /// Stable identifier persisted in `config.json` (e.g. `"keychain"`, `"bitwarden"`).
+    fn id(&self) -> &'static str {
+        self.name()
+    }
     fn name(&self) -> &'static str;
+    /// Custom prepositional phrase for confirmations (e.g. `"in the Hail Keychain"` /
+    /// `"nas Chaves do Hail"`). `None` uses the default `"in {source}"` / `"no {source}"`.
+    fn in_phrase(&self) -> Option<&'static str> {
+        None
+    }
     fn state(&self) -> SourceState;
     /// Every account saved for exactly `origin`, in every persona.
     fn find(&self, origin: &str) -> Result<Vec<Account>, String>;
     fn reveal(&self, account: &Account) -> Result<String, String>;
+    /// Whether this source can save logins for `persona` (including a connected Bitwarden vault
+    /// that is currently locked and will ask for Touch ID on save).
+    fn can_save(&self, _persona: &str) -> bool {
+        false
+    }
+    /// Saves or updates `login` in `persona`. Off the UI thread.
+    fn save(&self, _login: &Login, _persona: &str) -> Result<SaveStatus, String> {
+        Err("this password source is read-only".into())
+    }
 }
 
 /// The Keychain item above.
 pub struct Keychain;
 
 impl LoginSource for Keychain {
+    fn id(&self) -> &'static str {
+        KEYCHAIN_ID
+    }
+
     fn name(&self) -> &'static str {
         tr("source.keychain")
+    }
+
+    fn in_phrase(&self) -> Option<&'static str> {
+        Some(tr("source.keychain_in"))
     }
 
     fn state(&self) -> SourceState {
@@ -206,6 +261,21 @@ impl LoginSource for Keychain {
 
     fn reveal(&self, account: &Account) -> Result<String, String> {
         load()?.into_iter().find(|l| same(l, &account.origin, &account.username, &account.persona)).map(|l| l.password).ok_or_else(|| "the saved login is gone".to_owned())
+    }
+
+    fn can_save(&self, _persona: &str) -> bool {
+        self.state() == SourceState::Ready
+    }
+
+    fn save(&self, login: &Login, persona: &str) -> Result<SaveStatus, String> {
+        let (added, updated) = merge(vec![login.clone()], persona)?;
+        Ok(if updated > 0 {
+            SaveStatus::Updated
+        } else if added > 0 {
+            SaveStatus::Added
+        } else {
+            SaveStatus::Unchanged
+        })
     }
 }
 
@@ -254,6 +324,78 @@ pub fn find(url: &str) -> Vec<Account> {
 pub fn reveal(account: &Account) -> Result<String, String> {
     let source = SOURCES.iter().find(|s| s.name() == account.source).ok_or("that login source is gone")?;
     source.reveal(account)
+}
+
+/// The sources `persona` can save a new login to, as `(id, display_name)`, in source order.
+pub fn save_destinations(persona: &str) -> Vec<(&'static str, &'static str)> {
+    SOURCES.iter().filter(|s| s.can_save(persona)).map(|s| (s.id(), s.name())).collect()
+}
+
+/// Picks the default save destination from `writable` using one rule for both the banner and
+/// Settings: the persona's `save_to` if writable, else Hail Keychain if writable, else the first
+/// writable source.
+pub fn pick_default_destination<'a>(save_to: &str, writable: &[&'a str]) -> Option<&'a str> {
+    if let Some(&id) = writable.iter().find(|&&id| id == save_to) {
+        return Some(id);
+    }
+    if let Some(&id) = writable.iter().find(|&&id| id == KEYCHAIN_ID) {
+        return Some(id);
+    }
+    writable.first().copied()
+}
+
+/// The default save destination id for `persona`, or `None` when no source can save for it.
+pub fn default_save_destination(persona: &crate::persona::Persona) -> Option<&'static str> {
+    let ids: Vec<&'static str> = save_destinations(&persona.id).into_iter().map(|(id, _)| id).collect();
+    pick_default_destination(&persona.save_to, &ids)
+}
+
+/// Display name of a save destination by its [`LoginSource::id`].
+pub fn source_name(id: &str) -> &'static str {
+    SOURCES.iter().find(|s| s.id() == id).map_or_else(|| tr("source.keychain"), |s| s.name())
+}
+
+/// Stable [`LoginSource::id`] of the source matching an `Account::source` display name.
+pub fn source_id_by_name(name: &str) -> &'static str {
+    SOURCES.iter().find(|s| s.name() == name).map_or(KEYCHAIN_ID, |s| s.id())
+}
+
+/// Saves or updates `login` in `persona` using the source with id `source_id`. If a non-Keychain
+/// source refuses for lack of permission (e.g. a read-only Bitwarden organization collection),
+/// falls back to the Hail Keychain and reports the fallback in [`SavedOutcome::fallback`].
+pub fn save_to(source_id: &str, login: &Login, persona: &str) -> Result<SavedOutcome, String> {
+    save_to_in(SOURCES, source_id, login, persona)
+}
+
+fn source_in_phrase(source: &dyn LoginSource) -> String {
+    match source.in_phrase() {
+        Some(p) => p.to_owned(),
+        None => crate::i18n::tr_with("save.in_source", &[("source", &source.name())]),
+    }
+}
+
+fn save_to_in(sources: &[&dyn LoginSource], source_id: &str, login: &Login, persona: &str) -> Result<SavedOutcome, String> {
+    let chosen = sources
+        .iter()
+        .copied()
+        .find(|s| s.id() == source_id && s.can_save(persona))
+        .or_else(|| sources.iter().copied().find(|s| s.id() == KEYCHAIN_ID))
+        .ok_or_else(|| "no password store is available".to_owned())?;
+    match chosen.save(login, persona)? {
+        SaveStatus::Added => Ok(SavedOutcome { source_in: source_in_phrase(chosen), updated: false, fallback: None }),
+        SaveStatus::Updated => Ok(SavedOutcome { source_in: source_in_phrase(chosen), updated: true, fallback: None }),
+        SaveStatus::Unchanged => Ok(SavedOutcome { source_in: source_in_phrase(chosen), updated: false, fallback: None }),
+        SaveStatus::PermissionDenied(reason) if chosen.id() != KEYCHAIN_ID => {
+            let fallback = sources.iter().copied().find(|s| s.id() == KEYCHAIN_ID).ok_or_else(|| format!("{} refused ({reason}) and Hail Keychain is unavailable", chosen.name()))?;
+            let status = fallback.save(login, persona)?;
+            Ok(SavedOutcome {
+                source_in: source_in_phrase(fallback),
+                updated: status == SaveStatus::Updated,
+                fallback: Some((chosen.name(), reason)),
+            })
+        }
+        SaveStatus::PermissionDenied(reason) => Err(reason),
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +490,79 @@ mod tests {
         let found = accounts(&all, "https://a.test", "Hail Keychain");
         assert!(!format!("{found:?}").contains("hunter2"));
         assert!(!format!("{:?}", all[0]).contains("hunter2"), "the Debug impl hides it");
+    }
+
+    struct MemSource {
+        id: &'static str,
+        name: &'static str,
+        in_phrase: Option<&'static str>,
+        logins: std::sync::Mutex<Vec<Login>>,
+        deny: Option<&'static str>,
+        fail: Option<&'static str>,
+    }
+
+    impl LoginSource for MemSource {
+        fn id(&self) -> &'static str { self.id }
+        fn name(&self) -> &'static str { self.name }
+        fn in_phrase(&self) -> Option<&'static str> { self.in_phrase }
+        fn state(&self) -> SourceState { SourceState::Ready }
+        fn find(&self, origin: &str) -> Result<Vec<Account>, String> {
+            Ok(accounts(&self.logins.lock().unwrap(), origin, self.name))
+        }
+        fn reveal(&self, account: &Account) -> Result<String, String> {
+            self.logins.lock().unwrap().iter().find(|l| same(l, &account.origin, &account.username, &account.persona)).map(|l| l.password.clone()).ok_or_else(|| "missing".into())
+        }
+        fn can_save(&self, _persona: &str) -> bool { true }
+        fn save(&self, l: &Login, persona: &str) -> Result<SaveStatus, String> {
+            if let Some(e) = self.fail {
+                return Err(e.into());
+            }
+            if let Some(r) = self.deny {
+                return Ok(SaveStatus::PermissionDenied(r.into()));
+            }
+            let mut all = self.logins.lock().unwrap();
+            let (added, updated) = merge_into(&mut all, vec![l.clone()], persona);
+            Ok(if updated > 0 { SaveStatus::Updated } else if added > 0 { SaveStatus::Added } else { SaveStatus::Unchanged })
+        }
+    }
+
+    #[test]
+    fn save_to_in_writes_updates_and_falls_back_on_org_permission_denial() {
+        crate::i18n::apply("en");
+        let kc = MemSource { id: KEYCHAIN_ID, name: "Hail Keychain", in_phrase: Some("in the Hail Keychain"), logins: Default::default(), deny: None, fail: None };
+        let bw = MemSource { id: "bitwarden", name: "Bitwarden", in_phrase: None, logins: Default::default(), deny: None, fail: None };
+        let sources: [&dyn LoginSource; 2] = [&kc, &bw];
+
+        // New login to Keychain.
+        let r = save_to_in(&sources, KEYCHAIN_ID, &login("https://github.com", "ana@acme.com", "pw1"), WORK).unwrap();
+        assert_eq!(r, SavedOutcome { source_in: "in the Hail Keychain".into(), updated: false, fallback: None });
+
+        // Changed password updates in place and old one is gone.
+        let r = save_to_in(&sources, KEYCHAIN_ID, &login("https://github.com", "ana@acme.com", "pw2"), WORK).unwrap();
+        assert!(r.updated && r.fallback.is_none());
+        let saved = kc.logins.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].password, "pw2");
+        assert_eq!(saved[0].persona(), WORK);
+        drop(saved);
+
+        // Saving to Bitwarden works through the same trait seam.
+        let r = save_to_in(&sources, "bitwarden", &login("https://acme.test", "ana@acme.com", "bw-pw"), WORK).unwrap();
+        assert_eq!(r, SavedOutcome { source_in: "in Bitwarden".into(), updated: false, fallback: None });
+        assert_eq!(bw.logins.lock().unwrap().len(), 1);
+
+        // Organization vault permission refusal falls back to Hail Keychain and says why.
+        let bw_ro = MemSource { id: "bitwarden", name: "Bitwarden", in_phrase: None, logins: Default::default(), deny: Some("read-only collection"), fail: None };
+        let sources_ro: [&dyn LoginSource; 2] = [&kc, &bw_ro];
+        let r = save_to_in(&sources_ro, "bitwarden", &login("https://org.test", "ana@acme.com", "org-pw"), WORK).unwrap();
+        assert_eq!(r.source_in, "in the Hail Keychain");
+        assert_eq!(r.fallback, Some(("Bitwarden", "read-only collection".into())));
+        assert!(kc.logins.lock().unwrap().iter().any(|l| l.origin == "https://org.test" && l.persona() == WORK));
+
+        // Hard errors (e.g. Touch ID cancelled) propagate without silently falling back.
+        let bw_locked = MemSource { id: "bitwarden", name: "Bitwarden", in_phrase: None, logins: Default::default(), deny: None, fail: Some("Touch ID cancelled") };
+        let sources_err: [&dyn LoginSource; 2] = [&kc, &bw_locked];
+        assert_eq!(save_to_in(&sources_err, "bitwarden", &login("https://locked.test", "ana", "p"), WORK).unwrap_err(), "Touch ID cancelled");
     }
 
     /// Real Keychain round trip on a throwaway item. Run with:

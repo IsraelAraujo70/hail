@@ -1723,9 +1723,129 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
             g
         }
     };
-    out.child(col().key("g-logins").w_full().max_h(320.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
+    let mut out = out
+        .child(col().key("g-logins").w_full().max_h(320.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
         .child(note(t, tr("settings.passwords.note")))
-        .child(bitwarden_section(ui, t))
+        .child(bitwarden_section(ui, t));
+
+    // "Save new logins to": per-persona default store offered by the save-password banner.
+    // Shown only for personas that have at least one ready writable store (e.g. macOS Keychain
+    // or a connected Bitwarden account).
+    let target_personas: Vec<&crate::persona::Persona> = match filter {
+        Some(id) => ui.prefs.personas.iter().filter(|p| p.id == *id).collect(),
+        None => ui.prefs.personas.iter().collect(),
+    };
+    let save_rows: Vec<El> = target_personas
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let current_id = vault::default_save_destination(p)?;
+            let pid = p.id.clone();
+            let current_name = vault::source_name(current_id);
+            let key = format!("pw-saveto{i}");
+            let key_menu = key.clone();
+            let title = if several && filter.is_none() { p.label() } else { tr("settings.passwords.save_to").to_owned() };
+            let cap = if several && filter.is_none() { None } else { Some(tr("settings.passwords.save_to_caption")) };
+            let picker = popup(t, &key, current_name, move |ui, tx| {
+                let items: Vec<(String, String)> = vault::save_destinations(&pid).into_iter().map(|(id, name)| (id.to_owned(), name.to_owned())).collect();
+                let Some(current) = ui.prefs.persona(&pid).and_then(vault::default_save_destination) else { return };
+                let menu = PopupMenu::picker(items, current);
+                let pid2 = pid.clone();
+                tx.popup_menu(menu, key_menu.clone(), move |ui: &mut Ui, picked, tx| {
+                    if let Some(chosen) = picked.map(str::to_owned) {
+                        ui.edit_personas(
+                            move |list| {
+                                if let Some(p) = list.iter_mut().find(|p| p.id == pid2) {
+                                    p.save_to = if chosen == vault::KEYCHAIN_ID { String::new() } else { chosen.clone() };
+                                }
+                            },
+                            tx,
+                        );
+                    }
+                });
+            });
+            Some(if several && filter.is_none() {
+                row()
+                    .key(format!("saveto-row{i}"))
+                    .w_full()
+                    .min_h(40.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(crate::ui::persona_color(p)))
+                    .child(label(title, size::BODY, t.text).grow(1.0))
+                    .child(picker)
+            } else {
+                setting(t, &format!("saveto-row{i}"), &title, cap, picker)
+            })
+        })
+        .collect();
+    if !save_rows.is_empty() {
+        if several && filter.is_none() {
+            out = out.child(heading(t, tr("settings.passwords.save_to"))).child(group(t, "g-saveto", save_rows)).child(note(t, tr("settings.passwords.save_to_caption")));
+        } else {
+            out = out.child(col().pt(14.0).child(group(t, "g-saveto", save_rows)));
+        }
+    }
+
+    // Sites where "Never for this site" was chosen, so the user can undo it.
+    let never_entries: Vec<(String, String)> = target_personas
+        .iter()
+        .flat_map(|p| p.never_save.iter().map(move |o| (p.id.clone(), o.clone())))
+        .collect();
+    if !never_entries.is_empty() {
+        let never_rows: Vec<El> = never_entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, (pid, origin))| {
+                let host = bare(&origin);
+                let mut left = col().grow(1.0).min_w(0.0).child(text(host).font(font(size::BODY, 500.0)).color(t.text).truncate());
+                if several {
+                    let p = ui.persona(&pid);
+                    left = left.child(
+                        row()
+                            .gap(5.0)
+                            .center_y()
+                            .child(el().size(7.0, 7.0).radius(3.5).fill(crate::ui::persona_color(p)))
+                            .child(label(p.label(), size::CAPTION, t.text2)),
+                    );
+                }
+                row()
+                    .key(format!("never{i}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(left)
+                    .child(
+                        el().key(format!("never-del{i}"))
+                            .role("button")
+                            .label(tr("settings.websites.remove"))
+                            .help(tr("settings.websites.remove"))
+                            .size(26.0, 26.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .on_press_tx(move |ui: &mut Ui, tx| {
+                                let (pid, origin) = (pid.clone(), origin.clone());
+                                ui.edit_personas(
+                                    move |list| {
+                                        if let Some(p) = list.iter_mut().find(|p| p.id == pid) {
+                                            p.never_save.retain(|o| o != &origin);
+                                        }
+                                    },
+                                    tx,
+                                );
+                            })
+                            .child(glyph(&icons::TRASH, 15.0, t.text2)),
+                    )
+            })
+            .collect();
+        out = out.child(heading(t, tr("settings.passwords.never_heading"))).child(group(t, "g-never", never_rows));
+    }
+    out
 }
 
 // ── Bitwarden (Settings → Passwords) ─────────────────────────────────────────
@@ -3100,6 +3220,24 @@ mod tests {
         let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
         r.frame(0.0);
         assert!(r.find("login0").is_none() && r.find("pw-empty").is_some());
+    }
+
+    #[test]
+    fn passwords_pane_shows_save_to_and_removes_never_saved_sites() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.settings.pane = Pane::Passwords;
+        ui.settings.logins = Some(Vec::new());
+        ui.prefs.personas[0].never_save.push("https://github.com".into());
+        *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+        let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        assert_eq!(r.find("pw-saveto0").is_some(), !vault::save_destinations(&r.state.prefs.personas[0].id).is_empty(), "Save new logins to picker shows iff a writable store is ready");
+        assert!(r.find("never0").is_some(), "Never saved site shows");
+        r.click("never-del0");
+        r.frame(0.1);
+        assert!(r.find("never0").is_none(), "removing it clears the Never saved section");
+        assert!(r.state.prefs.personas[0].never_save.is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Bitwarden as a password source, through the `bw` CLI (read-only).
+//! Bitwarden as a password source and save destination, through the `bw` CLI.
 //!
 //! Each connected Bitwarden account gets its own `BITWARDENCLI_APPDATA_DIR` under Hail's config
 //! folder, while its session key lives in one macOS Keychain item shared across all external
@@ -11,18 +11,23 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
+use crate::chrome::Login;
 use crate::config::Config;
 use crate::i18n::{tr, tr_with};
 use crate::persona::Persona;
-use crate::vault::{Account, LoginSource, SourceState};
+use crate::vault::{Account, LoginSource, SaveStatus, SourceState};
+
+/// Stable [`LoginSource::id`] persisted in `Persona::save_to`.
+pub const SOURCE_ID: &str = "bitwarden";
 
 /// Default timeout for any `bw` CLI subprocess before Hail kills it and reports "Bitwarden didn't answer".
 pub const BW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -705,12 +710,23 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// Runs one `bw` command with isolated appdata, zero ambient Bitwarden env vars, secrets ONLY in
-/// child env, pipe draining on helper threads, and a hard kill timeout.
+/// child env (or optional stdin pipe), pipe draining on helper threads, and a hard kill timeout.
 fn run_bw(
     bw_bin: &Path,
     appdata: &Path,
     args: &[&str],
     env_secrets: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CmdOutput, BwError> {
+    run_bw_with_stdin(bw_bin, appdata, args, env_secrets, None, timeout)
+}
+
+fn run_bw_with_stdin(
+    bw_bin: &Path,
+    appdata: &Path,
+    args: &[&str],
+    env_secrets: &[(&str, &str)],
+    stdin_data: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<CmdOutput, BwError> {
     let mut cmd = Command::new(bw_bin);
@@ -722,7 +738,7 @@ fn run_bw(
         .env_remove("BW_PASSWORD")
         .env_remove("BW_CLIENTID")
         .env_remove("BW_CLIENTSECRET")
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in env_secrets {
@@ -736,6 +752,15 @@ fn run_bw(
             BwError::CliError(format!("couldn't start bw: {e}"))
         }
     })?;
+
+    if let Some(mut payload) = stdin_data
+        && let Some(mut in_pipe) = child.stdin.take()
+    {
+        std::thread::spawn(move || {
+            let _ = in_pipe.write_all(&payload);
+            payload.fill(0);
+        });
+    }
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
@@ -1657,6 +1682,181 @@ impl BitwardenManager {
         login.password.filter(|p| !p.is_empty()).ok_or_else(|| BwError::CliError("the Bitwarden login has no password".into()))
     }
 
+    /// Whether `persona_id` has a connected Bitwarden account and an executable `bw` binary so
+    /// Bitwarden can be offered as a save destination (even when currently locked: Save asks for
+    /// Touch ID first).
+    pub fn can_save_for(&self, persona_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        let Some(binding) = st.personas.iter().find(|p| p.id == persona_id).and_then(|p| p.bitwarden.as_ref()) else {
+            return false;
+        };
+        st.accounts.iter().any(|a| a.id == binding.account_id) && find_bw(&st.bw_path).is_some()
+    }
+
+    /// Saves or updates `login` in the Bitwarden account & scope bound to `persona_id`.
+    /// If the account is locked, prompts Touch ID to unlock first. Organization/collection
+    /// permission refusals return [`SaveStatus::PermissionDenied`] so [`crate::vault::save_to`]
+    /// falls back to the Hail Keychain and explains why.
+    pub fn save_login(&self, login: &Login, persona_id: &str) -> Result<SaveStatus, String> {
+        let binding = {
+            let st = self.state.lock().unwrap();
+            st.personas
+                .iter()
+                .find(|p| p.id == persona_id)
+                .and_then(|p| p.bitwarden.clone())
+                .ok_or_else(|| "no Bitwarden vault is connected for this persona".to_owned())?
+        };
+        let account_id = binding.account_id.clone();
+
+        // With Bitwarden locked, ask for Touch ID before writing.
+        if self.lock_state(&account_id) == LockState::Locked {
+            self.unlock_with_touch_id(&account_id).map_err(|e| e.to_string())?;
+        }
+
+        let (bw_bin, acct) = self.account_and_bin(&account_id).map_err(|e| e.to_string())?;
+        let appdata = appdata_dir(&self.base_dir, &account_id).map_err(|e| e.to_string())?;
+        let session = self.active_session(&account_id).map_err(|e| e.to_string())?;
+        let secrets = [session.expose(), login.password.as_str()];
+
+        // Check whether this persona's scope already holds an item for (origin, username).
+        let existing_id = self
+            .query_account_origin(&bw_bin, &account_id, &login.origin)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|it| it.username == login.username && binding.scope.matches(it.organization_id.as_deref(), &it.collection_ids))
+                    .map(|it| it.id)
+            });
+
+        if let Some(item_id) = existing_id
+            && !item_id.is_empty()
+            && !item_id.starts_with('-')
+        {
+            let get_out = run_bw(&bw_bin, &appdata, &["get", "item", &item_id], &[("BW_SESSION", session.expose())], self.timeout)
+                .map_err(|e| e.to_string())?;
+            if !get_out.success {
+                let err = classify_error(&get_out.stderr, &get_out.stdout, &secrets);
+                if err == BwError::SessionExpired {
+                    let _ = self.sessions.remove(&account_id);
+                    self.mark_needs_master_password(&account_id);
+                }
+                return Err(err.to_string());
+            }
+            let mut item: serde_json::Value =
+                serde_json::from_str(&get_out.stdout).map_err(|e| format!("unreadable Bitwarden item: {e}"))?;
+            if item["login"]["password"].as_str() == Some(login.password.as_str()) {
+                self.touch_active(&account_id);
+                return Ok(SaveStatus::Unchanged);
+            }
+            if !item["login"].is_object() {
+                item["login"] = serde_json::json!({});
+            }
+            item["login"]["password"] = serde_json::Value::String(login.password.clone());
+            if !login.username.is_empty() {
+                item["login"]["username"] = serde_json::Value::String(login.username.clone());
+            }
+            let mut json = serde_json::to_vec(&item).map_err(|e| e.to_string())?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&json).into_bytes();
+            json.fill(0);
+            let edit_out = run_bw_with_stdin(
+                &bw_bin,
+                &appdata,
+                &["edit", "item", &item_id],
+                &[("BW_SESSION", session.expose())],
+                Some(encoded),
+                self.timeout,
+            )
+            .map_err(|e| e.to_string())?;
+            if !edit_out.success {
+                return self.classify_write_failure(&account_id, &edit_out, &secrets);
+            }
+            self.invalidate_origin(&account_id, &login.origin);
+            return Ok(SaveStatus::Updated);
+        }
+
+        // Creating a new Bitwarden login item in the persona's scope.
+        let (org_id, col_ids): (Option<String>, Option<Vec<String>>) = match &binding.scope {
+            Scope::All | Scope::Personal => (None, None),
+            Scope::Collection { id, organization_id, .. } => {
+                let org = if !organization_id.is_empty() {
+                    organization_id.clone()
+                } else {
+                    acct.collections
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .map(|c| c.organization_id.clone())
+                        .unwrap_or_default()
+                };
+                if org.is_empty() {
+                    return Ok(SaveStatus::PermissionDenied("collection has no organization".into()));
+                }
+                (Some(org), Some(vec![id.clone()]))
+            }
+            Scope::Organization { id, .. } => {
+                let cols: Vec<String> = acct.collections.iter().filter(|c| c.organization_id == *id).map(|c| c.id.clone()).collect();
+                if cols.is_empty() {
+                    return Ok(SaveStatus::PermissionDenied("no writable collection in this organization".into()));
+                }
+                (Some(id.clone()), Some(vec![cols[0].clone()]))
+            }
+        };
+
+        let payload = serde_json::json!({
+            "type": 1,
+            "name": crate::save_login::display_host(&login.origin),
+            "organizationId": org_id,
+            "collectionIds": col_ids,
+            "login": {
+                "username": login.username,
+                "password": login.password,
+                "uris": [{ "match": null, "uri": login.origin }],
+            },
+        });
+        let mut json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&json).into_bytes();
+        json.fill(0);
+        let create_out = run_bw_with_stdin(
+            &bw_bin,
+            &appdata,
+            &["create", "item"],
+            &[("BW_SESSION", session.expose())],
+            Some(encoded),
+            self.timeout,
+        )
+        .map_err(|e| e.to_string())?;
+        if !create_out.success {
+            return self.classify_write_failure(&account_id, &create_out, &secrets);
+        }
+        self.invalidate_origin(&account_id, &login.origin);
+        Ok(SaveStatus::Added)
+    }
+
+    fn classify_write_failure(&self, account_id: &str, out: &CmdOutput, secrets: &[&str]) -> Result<SaveStatus, String> {
+        let err = classify_error(&out.stderr, &out.stdout, secrets);
+        if err == BwError::SessionExpired {
+            let _ = self.sessions.remove(account_id);
+            self.mark_needs_master_password(account_id);
+            return Err(err.to_string());
+        }
+        if is_permission_denied(&out.stderr, &out.stdout) {
+            let msg = clean_cli_message(&out.stderr, &out.stdout, secrets);
+            let reason = if msg.is_empty() { "no write permission".into() } else { msg };
+            return Ok(SaveStatus::PermissionDenied(reason));
+        }
+        Err(err.to_string())
+    }
+
+    fn invalidate_origin(&self, account_id: &str, origin: &str) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(rt) = st.runtime.get_mut(account_id) {
+            rt.cache.remove(origin);
+            if rt.lock_state == LockState::Unlocked {
+                rt.last_active = Some(Instant::now());
+            }
+        }
+    }
+
     fn query_account_origin(&self, bw_bin: &Path, account_id: &str, origin: &str) -> Result<Vec<CachedItem>, BwError> {
         // Periodic sync every 30 minutes while unlocked.
         let needs_sync = {
@@ -1810,10 +2010,34 @@ pub fn observe_system_lock(on_lock: impl Fn() + Send + Sync + 'static) {
     platform::observe_system_lock(on_lock);
 }
 
+fn is_permission_denied(stderr: &str, stdout: &str) -> bool {
+    let lower = format!("{stderr}\n{stdout}").to_lowercase();
+    [
+        "do not have permission",
+        "don't have permission",
+        "no permission",
+        "access denied",
+        "read-only",
+        "read only",
+        "cannot create",
+        "cannot edit",
+        "cannot add",
+        "cannot assign",
+        "forbidden",
+        "not allowed",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
 /// Second [`LoginSource`], registered in [`crate::vault::SOURCES`].
 pub struct Bitwarden;
 
 impl LoginSource for Bitwarden {
+    fn id(&self) -> &'static str {
+        SOURCE_ID
+    }
+
     fn name(&self) -> &'static str {
         tr("source.bitwarden")
     }
@@ -1840,6 +2064,14 @@ impl LoginSource for Bitwarden {
 
     fn reveal(&self, account: &Account) -> Result<String, String> {
         manager().reveal(account).map_err(|e| e.to_string())
+    }
+
+    fn can_save(&self, persona: &str) -> bool {
+        manager().can_save_for(persona)
+    }
+
+    fn save(&self, login: &Login, persona: &str) -> Result<SaveStatus, String> {
+        manager().save_login(login, persona)
     }
 }
 
@@ -2573,5 +2805,134 @@ esac
         assert!(!dbg.contains("UltraSecretMaster!99"));
         assert!(!dbg.contains("UltraSecretClientKey!"));
         assert!(!dbg.contains("987654"));
+    }
+
+    const FAKE_BW_WRITE: &str = r#"
+LOG="$BITWARDENCLI_APPDATA_DIR/invocations.log"
+echo "ARGS:$*" >> "$LOG"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  status)
+    echo '{"status":"unlocked","userEmail":"ana@acme.com"}'
+    ;;
+  sync)
+    echo "Syncing complete."
+    ;;
+  list)
+    sub="${1:-}"
+    case "$sub" in
+      organizations)
+        echo '[{"id":"org-1","name":"Acme"}]'
+        ;;
+      collections)
+        echo '[{"id":"col-eng","name":"Engineering","organizationId":"org-1"}]'
+        ;;
+      items)
+        if [ -f "$BITWARDENCLI_APPDATA_DIR/existing_item.json" ]; then
+          cat "$BITWARDENCLI_APPDATA_DIR/existing_item.json"
+        else
+          echo '[]'
+        fi
+        ;;
+    esac
+    ;;
+  get)
+    cat "$BITWARDENCLI_APPDATA_DIR/get_item.json"
+    ;;
+  create)
+    if [ -f "$BITWARDENCLI_APPDATA_DIR/deny_write" ]; then
+      echo "You do not have permission to edit this collection." >&2
+      exit 1
+    fi
+    cat > "$BITWARDENCLI_APPDATA_DIR/created.b64"
+    echo '{"id":"new-item-1"}'
+    ;;
+  edit)
+    cat > "$BITWARDENCLI_APPDATA_DIR/edited.b64"
+    echo '{"id":"item-existing-1"}'
+    ;;
+esac
+"#;
+
+    #[test]
+    fn save_login_creates_in_collection_unlocks_with_touch_id_updates_and_handles_permission_denial() {
+        let (tmp, mgr, sessions, touch, bw_bin) = test_env("save", FAKE_BW_WRITE, Duration::from_secs(5), true);
+        let acct_id = crate::persona::new_id();
+        sessions.set(&acct_id, "sess-secret-token-50").unwrap();
+        let appdata = appdata_dir(&tmp.0, &acct_id).unwrap();
+
+        let acct = BitwardenAccount {
+            id: acct_id.clone(),
+            email: "ana@acme.com".into(),
+            server: String::new(),
+            organizations: vec![OrgInfo { id: "org-1".into(), name: "Acme".into() }],
+            collections: vec![CollectionInfo { id: "col-eng".into(), name: "Engineering".into(), organization_id: "org-1".into() }],
+        };
+        let work_id = crate::persona::new_id();
+        let mut work = Persona { id: work_id.clone(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), ..Persona::personal() };
+        work.bitwarden = Some(PersonaBitwarden {
+            account_id: acct_id.clone(),
+            scope: Scope::Collection { id: "col-eng".into(), name: "Engineering".into(), organization_id: "org-1".into() },
+        });
+        let mut cfg = Config::default();
+        cfg.bw_path = bw_bin.to_string_lossy().into_owned();
+        cfg.bitwarden_accounts = vec![acct];
+        cfg.personas = vec![Persona::personal(), work];
+        mgr.sync_config(&cfg);
+        assert!(mgr.can_save_for(&work_id), "connected persona can save to Bitwarden even while locked");
+        assert!(!mgr.can_save_for(crate::persona::DEFAULT_ID), "unconnected persona cannot save to Bitwarden");
+
+        // 1. Account starts locked -> save asks for Touch ID first, then pipes base64 JSON to `bw create item`.
+        let new_login = Login {
+            origin: "https://github.com".into(),
+            username: "ana@acme.com".into(),
+            password: "SuperSecretCreate!50".into(),
+            persona: Some(work_id.clone()),
+        };
+        assert_eq!(mgr.save_login(&new_login, &work_id).unwrap(), SaveStatus::Added);
+        assert_eq!(touch.calls.load(Ordering::Relaxed), 1, "Touch ID prompted on locked Bitwarden");
+        let b64 = std::fs::read_to_string(appdata.join("created.b64")).unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap()).unwrap();
+        assert_eq!(created["type"], 1);
+        assert_eq!(created["name"], "github.com");
+        assert_eq!(created["organizationId"], "org-1");
+        assert_eq!(created["collectionIds"], serde_json::json!(["col-eng"]));
+        assert_eq!(created["login"]["username"], "ana@acme.com");
+        assert_eq!(created["login"]["password"], "SuperSecretCreate!50");
+        assert_eq!(created["login"]["uris"][0]["uri"], "https://github.com");
+        let log = std::fs::read_to_string(appdata.join("invocations.log")).unwrap();
+        assert!(!log.contains("SuperSecretCreate!50"), "password never appears in bw args");
+        assert!(!log.contains("sess-secret-token-50"), "session key never appears in bw args");
+
+        // 2. Updating an existing login preserves its notes/custom fields and pipes to `bw edit item <id>`.
+        std::fs::write(
+            appdata.join("existing_item.json"),
+            r#"[{"id":"item-existing-1","type":1,"organizationId":"org-1","collectionIds":["col-eng"],"login":{"username":"ana@acme.com","uris":[{"uri":"https://github.com"}]}}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            appdata.join("get_item.json"),
+            r#"{"id":"item-existing-1","type":1,"name":"GitHub","notes":"keep-me","organizationId":"org-1","collectionIds":["col-eng"],"login":{"username":"ana@acme.com","password":"OldPassword!1","uris":[{"uri":"https://github.com"}]}}"#,
+        )
+        .unwrap();
+        let updated_login = Login { password: "UpdatedPassword!2".into(), ..new_login.clone() };
+        assert_eq!(mgr.save_login(&updated_login, &work_id).unwrap(), SaveStatus::Updated);
+        let b64 = std::fs::read_to_string(appdata.join("edited.b64")).unwrap();
+        let edited: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(b64.trim()).unwrap()).unwrap();
+        assert_eq!(edited["notes"], "keep-me", "existing item metadata is preserved on update");
+        assert_eq!(edited["login"]["password"], "UpdatedPassword!2");
+
+        // 3. Organization permission refusal returns PermissionDenied so vault::save_to falls back to Keychain.
+        std::fs::remove_file(appdata.join("existing_item.json")).unwrap();
+        std::fs::write(appdata.join("deny_write"), "1").unwrap();
+        let denied = mgr.save_login(&new_login, &work_id).unwrap();
+        assert!(matches!(denied, SaveStatus::PermissionDenied(ref m) if m.contains("permission")), "got {denied:?}");
+
+        // 4. Cancelling Touch ID while locked propagates an error without creating an item.
+        mgr.lock_all();
+        *touch.allow.lock().unwrap() = false;
+        let err = mgr.save_login(&new_login, &work_id).unwrap_err();
+        assert_eq!(err, BwError::TouchIdCancelled.to_string());
     }
 }
