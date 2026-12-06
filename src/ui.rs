@@ -394,6 +394,10 @@ impl Ui {
         if self.settings.login_persona.as_deref() == Some(id) {
             self.settings.login_persona = None;
         }
+        if self.settings.import_into == settings::ImportInto::Existing(id.to_owned()) {
+            let empty = settings::is_empty_hail(&self.prefs, &self.shared.library);
+            self.settings.import_into = settings::default_import_into(&self.settings.profiles, self.settings.profile, &self.prefs.personas, empty);
+        }
         self.shared.library.lock().unwrap().remove(id);
         self.refresh_favorites();
         let shared = self.shared.clone();
@@ -1602,7 +1606,8 @@ impl Ui {
             (Some(w), true) => w.focus(),
             _ => {
                 self.settings.open = true;
-                self.settings.prepare(&self.prefs);
+                let empty = settings::is_empty_hail(&self.prefs, &self.shared.library);
+                self.settings.prepare(&self.prefs, empty);
                 crate::refresh_logins(&self.shared);
                 self.settings.window = Some(tx.open_shared_window(settings::window(self)));
             }
@@ -3031,7 +3036,7 @@ pub fn demo_tabs(ui: &mut Ui) {
 /// Two personas, Personal and Work, with tabs in each and a Work tab in front.
 pub fn demo_personas(ui: &mut Ui) {
     demo_tabs(ui);
-    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into() };
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None };
     ui.prefs.personas.push(work.clone());
     ui.tabs.push(Tab { id: 4, persona: work.id.clone(), url: "https://mail.google.com/mail/u/0/".into(), title: "Inbox – Gmail".into(), zoom: 1.0, ..Tab::default() });
     ui.tabs.push(Tab { id: 5, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() });

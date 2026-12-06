@@ -105,6 +105,11 @@ impl Config {
         dir().join("config.json")
     }
 
+    /// Whether a saved `config.json` already exists on disk (false on a brand-new install).
+    pub fn exists() -> bool {
+        Self::path().exists()
+    }
+
     pub fn load() -> Self {
         let mut c: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let migrating = !c.legacy_key.is_empty();

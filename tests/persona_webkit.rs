@@ -112,7 +112,7 @@ mod webkit {
         let parent = Parent(NonNull::from(&*view).cast());
 
         let personal = Persona::personal();
-        let work = Persona { id: persona::new_id(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into() };
+        let work = Persona { id: persona::new_id(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None };
         check("Personal is on WebKit's default store, Work on its own", personal.store().is_none() && work.store().is_some());
 
         // A cookie name of this run only, so a default store left from another run can't answer.
@@ -183,6 +183,84 @@ mod webkit {
             let _ = personal_tab.delete_cookie(&cookie(&other, "you"));
         });
         <WebView as WebViewExtDarwin>::remove_data_store(&store, |_| {});
+        spin(0.5);
+
+        // Importing cookies for two Chrome profiles in a row (issues #27 and #46): into Personal
+        // and into a brand-new persona with NO open tabs yet, through temporary hidden webviews
+        // that are dropped before any tab opens. Includes malformed cookies WebKit refuses.
+        let acme = Persona { id: persona::new_id(), name: "Acme".into(), color: "purple".into(), icon: "briefcase".into(), chrome_profile: Some("Profile 1".into()) };
+        let gmail_sid = format!("hail_import_sid_{}", std::process::id());
+        let make_cookie = |domain: &str, cname: &str, val: &str| {
+            let d = if domain.starts_with('.') { format!(".{domain}") } else { domain.to_owned() };
+            cookie::Cookie::build((cname.to_owned(), val.to_owned())).domain(d).path("/").secure(true).http_only(true).build()
+        };
+        let can_store = |c: &cookie::Cookie<'_>| {
+            let clean = |s: &str| !s.chars().any(|ch| ch.is_control() && ch != '\t');
+            !c.name().is_empty()
+                && c.name().len() + c.value().len() <= 4096
+                && [c.name(), c.value(), c.path().unwrap_or(""), c.domain().unwrap_or("")].into_iter().all(clean)
+        };
+        // Mirrors `web::write_cookies` + `web::webkit_can_store` (web.rs can't be `#[path]`-included
+        // standalone in this integration test binary) to verify the real WKWebsiteDataStore path.
+        let import_cookies = |target: &Persona, list: &[cookie::Cookie<'static>]| -> usize {
+            autoreleasepool(|_| {
+                let mut builder = WebViewBuilder::new().with_url("about:blank").with_visible(false);
+                if let Some(store) = target.store() {
+                    builder = builder.with_data_store_identifier(store);
+                }
+                let writer = builder.build_as_child(&parent).expect("a hidden cookie writer builds");
+                list.iter()
+                    .filter(|c| can_store(c) && matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.set_cookie(c))), Ok(Ok(()))))
+                    .count()
+            })
+        };
+        let profile_personal = vec![
+            make_cookie(".google.com", &gmail_sid, "personal-account"),
+            make_cookie(".bad.test", "", "nameless"),
+            make_cookie(".bad.test", "nl", "a\nb"),
+            make_cookie(".bad.test", "big", &"x".repeat(4096)),
+        ];
+        let profile_acme = vec![
+            make_cookie(".google.com", &gmail_sid, "acme-account"),
+            make_cookie(".bad.test", "", "nameless"),
+            make_cookie(".bad.test", "nl", "a\nb"),
+        ];
+        // Import both profiles in a row while Acme has zero open tabs.
+        check("importing Personal's cookies skips malformed ones", import_cookies(&personal, &profile_personal) == 1);
+        check("importing Acme's cookies works with no open Acme tab", import_cookies(&acme, &profile_acme) == 1);
+
+        let seen_on = |view: &WebView, host: &str, cname: &str| -> Vec<String> {
+            view.cookies()
+                .expect("the cookie store answers")
+                .into_iter()
+                .filter(|c| c.name() == cname && c.domain().is_some_and(|d| d.trim_start_matches('.') == host))
+                .map(|c| c.value().to_owned())
+                .collect()
+        };
+        autoreleasepool(|_| {
+            let p_tab = page(&parent, &personal);
+            let a_tab = page(&parent, &acme);
+            check("Personal sees only its own Gmail sign-in", seen_on(&p_tab, "google.com", &gmail_sid) == ["personal-account"]);
+            check("Acme sees only its own Gmail sign-in", seen_on(&a_tab, "google.com", &gmail_sid) == ["acme-account"]);
+            // Re-importing Acme a second time adds no duplicate cookie.
+            check("re-importing Acme succeeds", import_cookies(&acme, &profile_acme) == 1);
+            check("importing Acme twice produces no duplicate cookies", seen_on(&a_tab, "google.com", &gmail_sid) == ["acme-account"]);
+            let _ = p_tab.delete_cookie(&make_cookie(".google.com", &gmail_sid, "personal-account"));
+            drop(p_tab);
+            drop(a_tab);
+        });
+        let acme_store = acme.store().unwrap();
+        let (tx, rx) = mpsc::channel();
+        autoreleasepool(|_| {
+            crate::webkit_store::clear(Some(acme_store), move |ok| {
+                let _ = tx.send(ok);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while rx.try_recv().is_err() && Instant::now() < deadline {
+            autoreleasepool(|_| spin(0.05));
+        }
+        <WebView as WebViewExtDarwin>::remove_data_store(&acme_store, |_| {});
         spin(0.5);
         println!("persona_webkit: all checks passed");
     }

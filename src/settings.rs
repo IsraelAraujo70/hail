@@ -3,7 +3,7 @@
 //! sized to the pane it shows.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rune::{Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
 use serde_json::json;
@@ -137,6 +137,15 @@ pub struct SavedLogin {
     pub persona: String,
 }
 
+/// Where Settings → Import writes a Chrome profile: a new persona named after the profile, or
+/// an existing persona (by id).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ImportInto {
+    #[default]
+    New,
+    Existing(String),
+}
+
 /// The Settings window's own state, inside `Ui`.
 #[derive(Default)]
 pub struct SettingsUi {
@@ -154,6 +163,7 @@ pub struct SettingsUi {
     pub persona_names: HashMap<String, TextEdit>,
     pub profiles: Vec<chrome::Profile>,
     pub profile: usize,
+    pub import_into: ImportInto,
     pub import: [bool; 4],
     pub importing: bool,
     pub import_status: Option<(bool, String)>,
@@ -192,9 +202,10 @@ pub struct SkillForm {
 
 impl SettingsUi {
     /// Fills the fields from the saved settings when the window opens.
-    pub fn prepare(&mut self, prefs: &crate::config::Config) {
+    pub fn prepare(&mut self, prefs: &crate::config::Config, empty_hail: bool) {
         self.profiles = chrome::profiles();
         self.profile = 0;
+        self.import_into = default_import_into(&self.profiles, self.profile, &prefs.personas, empty_hail);
         self.import = [true; 4];
         self.import_status = None;
         for b in [Backend::Chat, Backend::Speech] {
@@ -1435,19 +1446,98 @@ fn forget_site(ui: &mut Ui, site: &str) {
     ui.settings.sites = crate::media::sites();
 }
 
+/// Whether Hail has no personal browsing data yet: one untouched default persona and an empty
+/// library. Used on first launch (and before anything is imported) so the first Chrome profile
+/// defaults into Personal and each profile after it defaults to a new persona.
+pub fn is_empty_hail(prefs: &Config, library: &Arc<Mutex<library::Libraries>>) -> bool {
+    let one_untouched = prefs.personas.len() == 1
+        && prefs.personas[0].id == crate::persona::DEFAULT_ID
+        && prefs.personas[0].chrome_profile.is_none();
+    if !one_untouched {
+        return false;
+    }
+    let mut libs = library.lock().unwrap();
+    let lib = libs.get(crate::persona::DEFAULT_ID);
+    lib.favorites.is_empty() && lib.history.is_empty()
+}
+
+/// The default destination persona for `profiles[index]`:
+/// - if this Chrome profile was already imported into a persona, update that persona;
+/// - on an empty Hail, the first Chrome profile goes into Personal and each profile after it
+///   defaults to a new persona;
+/// - otherwise, match an existing persona with the same name, or default to a new persona.
+pub fn default_import_into(profiles: &[chrome::Profile], index: usize, personas: &[crate::persona::Persona], empty_hail: bool) -> ImportInto {
+    let first_id = || personas.first().map_or(crate::persona::DEFAULT_ID, |p| p.id.as_str()).to_owned();
+    let Some(profile) = profiles.get(index) else {
+        return ImportInto::Existing(first_id());
+    };
+    if let Some(p) = personas.iter().find(|p| p.chrome_profile.as_deref() == Some(profile.dir.as_str())) {
+        return ImportInto::Existing(p.id.clone());
+    }
+    if empty_hail {
+        return if index == 0 { ImportInto::Existing(first_id()) } else { ImportInto::New };
+    }
+    let trimmed = profile.name.trim();
+    if !trimmed.is_empty() {
+        if let Some(p) = personas.iter().find(|p| p.label().eq_ignore_ascii_case(trimmed)) {
+            return ImportInto::Existing(p.id.clone());
+        }
+    }
+    ImportInto::New
+}
+
+fn effective_import_into(ui: &Ui) -> ImportInto {
+    match &ui.settings.import_into {
+        ImportInto::Existing(id) if ui.prefs.persona(id).is_some() => ImportInto::Existing(id.clone()),
+        ImportInto::New if ui.settings.profiles.get(ui.settings.profile).is_some() => ImportInto::New,
+        _ => {
+            let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
+            default_import_into(&ui.settings.profiles, ui.settings.profile, &ui.prefs.personas, empty)
+        }
+    }
+}
+
 fn import(ui: &Ui, t: &Theme) -> El {
     let s = &ui.settings;
-    let current = s.profiles.get(s.profile).map_or(tr("settings.import.no_chrome").to_owned(), |p| p.name.clone());
+    let current_profile = s.profiles.get(s.profile);
+    let current = current_profile.map_or(tr("settings.import.no_chrome").to_owned(), |p| p.name.clone());
     let picker = popup(t, "profile", &current, |ui, tx| {
         let items: Vec<(String, String)> = ui.settings.profiles.iter().enumerate().map(|(i, p)| (i.to_string(), p.name.clone())).collect();
         let menu = PopupMenu::picker(items, &ui.settings.profile.to_string());
         tx.popup_menu(menu, "profile", |ui: &mut Ui, picked, _| {
             if let Some(i) = picked.and_then(|p| p.parse().ok()) {
                 ui.settings.profile = i;
+                let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
+                ui.settings.import_into = default_import_into(&ui.settings.profiles, i, &ui.prefs.personas, empty);
             }
         });
     });
-    let mut rows = vec![setting(t, "profile-row", tr("settings.import.profile"), None, picker)];
+    let into = effective_import_into(ui);
+    let into_label = match (&into, current_profile) {
+        (ImportInto::New, Some(p)) => tr_with("settings.import.new_persona", &[("name", &p.name)]),
+        (ImportInto::Existing(id), _) => ui.persona(id).label(),
+        _ => ui.prefs.first_persona().label(),
+    };
+    let into_picker = popup(t, "into", &into_label, |ui, tx| {
+        let mut items: Vec<(String, String)> = Vec::new();
+        if let Some(p) = ui.settings.profiles.get(ui.settings.profile) {
+            items.push((String::new(), tr_with("settings.import.new_persona", &[("name", &p.name)])));
+        }
+        items.extend(ui.prefs.personas.iter().map(|p| (p.id.clone(), p.label())));
+        let selected = match effective_import_into(ui) {
+            ImportInto::New => String::new(),
+            ImportInto::Existing(id) => id,
+        };
+        tx.popup_menu(PopupMenu::picker(items, &selected), "into", |ui: &mut Ui, picked, _| {
+            if let Some(id) = picked {
+                ui.settings.import_into = if id.is_empty() { ImportInto::New } else { ImportInto::Existing(id.to_owned()) };
+            }
+        });
+    });
+    let mut rows = vec![
+        setting(t, "profile-row", tr("settings.import.profile"), None, picker),
+        setting(t, "into-row", tr("settings.import.into_label"), None, into_picker),
+    ];
     for (i, title) in import_titles().into_iter().enumerate() {
         let on = s.import[i];
         rows.push(
@@ -1485,96 +1575,196 @@ fn import(ui: &Ui, t: &Theme) -> El {
             .child(col().grow(1.0).min_w(0.0).child(status))
             .child(push_button(t, "impbtn", tr("pane.import"), true, start_import).dim(if can { 1.0 } else { 0.4 })),
     );
-    let mut out = col().child(heading(t, tr("settings.import.heading"))).child(group(t, "g-import", rows)).child(note(t, tr("settings.import.note")));
-    if ui.several_personas() {
-        out = out.child(note(t, &tr_with("settings.import.into", &[("persona", &ui.persona(&ui.active_persona()).label())])));
+    col().child(heading(t, tr("settings.import.heading"))).child(group(t, "g-import", rows)).child(note(t, tr("settings.import.note")))
+}
+
+/// Resolves the destination persona for an import (creating it with the first unused color when
+/// `New`, or recording `chrome_profile` on an existing one) and saves `config.json`. Returns
+/// `None` if `Existing` names a persona that was deleted while the import was running.
+fn resolve_import_persona(config: &Mutex<Config>, profile: &chrome::Profile, into: &ImportInto) -> Option<crate::persona::Persona> {
+    let mut c = config.lock().unwrap();
+    let persona = match into {
+        ImportInto::Existing(id) => {
+            let p = c.personas.iter_mut().find(|p| p.id == *id)?;
+            if p.chrome_profile.is_none() {
+                p.chrome_profile = Some(profile.dir.clone());
+            }
+            p.clone()
+        }
+        ImportInto::New => {
+            let name = match profile.name.trim() {
+                "" => profile.dir.clone(),
+                n => n.to_owned(),
+            };
+            let mut p = crate::persona::next(&c.personas, name);
+            p.chrome_profile = Some(profile.dir.clone());
+            c.personas.push(p.clone());
+            crate::persona::normalize(&mut c.personas);
+            p
+        }
+    };
+    if let Err(e) = c.save() {
+        eprintln!("[config] couldn't save personas after import: {e}");
     }
-    out
+    Some(persona)
+}
+
+/// What was read from a Chrome profile before touching Hail's own state.
+struct ReadImport {
+    bookmarks: Option<Vec<chrome::Bookmark>>,
+    history: Option<Vec<chrome::Visit>>,
+    passwords: Option<Vec<chrome::Login>>,
+    cookies: Option<Vec<cookie::Cookie<'static>>>,
+    failed: Vec<String>,
+}
+
+impl ReadImport {
+    fn has_any(&self) -> bool {
+        self.bookmarks.is_some() || self.history.is_some() || self.passwords.is_some() || self.cookies.is_some()
+    }
+}
+
+/// Outcome of applying a Chrome profile import into its destination persona.
+struct AppliedImport {
+    persona: Option<crate::persona::Persona>,
+    done: Vec<String>,
+    failed: Vec<String>,
+    aborted: Option<String>,
+    pending_cookies: Option<Vec<cookie::Cookie<'static>>>,
+}
+
+/// Applies everything read from `profile` into the destination persona (creating it if `New` and
+/// at least one item was read), keeping bookmarks, history, favicons and passwords scoped to that
+/// persona. Cookies are returned to be written on the UI thread against that persona's data store.
+fn apply_import(
+    config: &Mutex<Config>,
+    library: &Mutex<library::Libraries>,
+    profile: &chrome::Profile,
+    into: &ImportInto,
+    read: ReadImport,
+    load_favicons: impl FnOnce(&[String]) -> Result<HashMap<String, String>, String>,
+    merge_passwords: impl FnOnce(Vec<chrome::Login>, &str) -> Result<(usize, usize), String>,
+) -> AppliedImport {
+    let mut done = Vec::new();
+    let has_any = read.has_any();
+    let mut failed = read.failed;
+    if !has_any {
+        return AppliedImport { persona: None, done, failed, aborted: None, pending_cookies: None };
+    }
+    let Some(persona) = resolve_import_persona(config, profile, into) else {
+        return AppliedImport { persona: None, done, failed, aborted: Some(tr("import.persona_gone").into()), pending_cookies: None };
+    };
+    if let Some(b) = read.bookmarks {
+        let n = library.lock().unwrap().get(&persona.id).import_favorites(b.into_iter().map(|b| library::Favorite { title: b.title, url: b.url }).collect());
+        done.push(tr_n("import.favorites.one", "import.favorites.other", n));
+    }
+    if let Some(h) = read.history {
+        let visits = h.into_iter().map(|v| library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect();
+        let n = library.lock().unwrap().get(&persona.id).import_history(visits);
+        done.push(tr_n("import.history_items.one", "import.history_items.other", n));
+        // Chrome's cached icons for the sites the start page will show.
+        let hosts = library.lock().unwrap().get(&persona.id).frequent_hosts(40);
+        if let Ok(icons) = load_favicons(&hosts) {
+            library.lock().unwrap().get(&persona.id).import_icons(icons);
+        }
+    }
+    library.lock().unwrap().save();
+    if let Some(logins) = read.passwords {
+        match merge_passwords(logins, &persona.id) {
+            Ok((added, updated)) => done.push(tr_n("import.passwords_n.one", "import.passwords_n.other", added + updated)),
+            Err(e) => failed.push(tr_with("import.fail_passwords", &[("error", &e)])),
+        }
+    }
+    AppliedImport { persona: Some(persona), done, failed, aborted: None, pending_cookies: read.cookies }
 }
 
 /// Imports in the background (reading Chrome's key waits on a Keychain prompt); cookies come back
 /// to the UI thread because WebKit's cookie store lives there.
 fn start_import(ui: &mut Ui, _tx: &mut Tx) {
-    let s = &mut ui.settings;
-    if s.importing || !s.import.iter().any(|x| *x) {
+    if ui.settings.importing || !ui.settings.import.iter().any(|x| *x) {
         return;
     }
-    let Some(profile) = s.profiles.get(s.profile).cloned() else { return };
-    s.importing = true;
-    s.import_status = None;
-    let [bookmarks, history, passwords, cookies] = s.import;
-    // Everything comes into the active tab's persona (its cookie store is open in that tab).
-    let persona = ui.active_persona();
+    let Some(profile) = ui.settings.profiles.get(ui.settings.profile).cloned() else { return };
+    let into = effective_import_into(ui);
+    let [bookmarks, history, passwords, cookies] = ui.settings.import;
+    ui.settings.importing = true;
+    ui.settings.import_status = None;
     let shared = ui.shared.clone();
-    let library = shared.library.clone();
     std::thread::spawn(move || {
-        let mut done: Vec<String> = Vec::new();
-        let mut failed: Vec<String> = Vec::new();
+        let mut read = ReadImport { bookmarks: None, history: None, passwords: None, cookies: None, failed: Vec::new() };
         if bookmarks {
             match chrome::bookmarks(&profile) {
-                Ok(b) => {
-                    let n = library.lock().unwrap().get(&persona).import_favorites(b.into_iter().map(|b| library::Favorite { title: b.title, url: b.url }).collect());
-                    done.push(tr_n("import.favorites.one", "import.favorites.other", n));
-                }
-                Err(e) => failed.push(tr_with("import.fail_bookmarks", &[("error", &e)])),
+                Ok(b) => read.bookmarks = Some(b),
+                Err(e) => read.failed.push(tr_with("import.fail_bookmarks", &[("error", &e)])),
             }
         }
         if history {
             match chrome::history(&profile, 5000) {
-                Ok(h) => {
-                    let visits = h.into_iter().map(|v| library::Visit { url: v.url, title: v.title, visits: v.visit_count.max(1) as u32, last: v.last_visit_unix }).collect();
-                    let n = library.lock().unwrap().get(&persona).import_history(visits);
-                    done.push(tr_n("import.history_items.one", "import.history_items.other", n));
-                    // Chrome's cached icons for the sites the start page will show.
-                    let hosts = library.lock().unwrap().get(&persona).frequent_hosts(40);
-                    if let Ok(icons) = chrome::favicons(&profile, &hosts) {
-                        library.lock().unwrap().get(&persona).import_icons(icons);
-                    }
-                }
-                Err(e) => failed.push(tr_with("import.fail_history", &[("error", &e)])),
+                Ok(h) => read.history = Some(h),
+                Err(e) => read.failed.push(tr_with("import.fail_history", &[("error", &e)])),
             }
         }
-        library.lock().unwrap().save();
-        let mut pending_cookies = None;
         if passwords || cookies {
             match chrome::safe_storage_key() {
-                Err(e) => failed.push(tr_with("import.fail_storage", &[("error", &e)])),
+                Err(e) => read.failed.push(tr_with("import.fail_storage", &[("error", &e)])),
                 Ok(key) => {
                     if passwords {
-                        match chrome::passwords(&profile, &key).and_then(|l| vault::merge(l, &persona)) {
-                            Ok((added, updated)) => done.push(tr_n("import.passwords_n.one", "import.passwords_n.other", added + updated)),
-                            Err(e) => failed.push(tr_with("import.fail_passwords", &[("error", &e)])),
+                        match chrome::passwords(&profile, &key) {
+                            Ok(l) => read.passwords = Some(l),
+                            Err(e) => read.failed.push(tr_with("import.fail_passwords", &[("error", &e)])),
                         }
                     }
                     if cookies {
                         match chrome::cookies(&profile, &key) {
-                            Ok(c) => pending_cookies = Some(c.iter().map(chrome::CookieRecord::to_cookie).collect::<Vec<_>>()),
-                            Err(e) => failed.push(tr_with("import.fail_signins", &[("error", &e)])),
+                            Ok(c) => read.cookies = Some(c.iter().map(chrome::CookieRecord::to_cookie).collect()),
+                            Err(e) => read.failed.push(tr_with("import.fail_signins", &[("error", &e)])),
                         }
                     }
                 }
             }
         }
-        let ok = failed.is_empty();
+        let mut applied = apply_import(
+            &shared.config,
+            &shared.library,
+            &profile,
+            &into,
+            read,
+            |hosts| chrome::favicons(&profile, hosts),
+            vault::merge,
+        );
         let inner = Arc::clone(&shared);
         shared.ui(move |ui, _| {
-            if let Some(c) = pending_cookies {
-                let set = crate::web::set_cookies(&c, &persona);
-                done.push(tr_n("import.signins_n.one", "import.signins_n.other", set));
-            }
+            ui.prefs = inner.config();
+            let persona_name = match &applied.persona {
+                Some(persona) => {
+                    if let Some(c) = applied.pending_cookies.take() {
+                        let set = crate::web::set_cookies(&c, persona);
+                        applied.done.push(tr_n("import.signins_n.one", "import.signins_n.other", set));
+                    }
+                    if ui.settings.profiles.get(ui.settings.profile).is_some_and(|p| p.dir == profile.dir) {
+                        ui.settings.import_into = ImportInto::Existing(persona.id.clone());
+                    }
+                    persona.label()
+                }
+                None => String::new(),
+            };
+            let (ok, msg) = match applied.aborted {
+                Some(msg) => (false, msg),
+                None => (applied.failed.is_empty(), import_summary(&applied.done, &applied.failed, &persona_name)),
+            };
             ui.settings.importing = false;
-            ui.settings.import_status = Some((ok, import_summary(&done, &failed)));
+            ui.settings.import_status = Some((ok, msg));
             ui.refresh_favorites();
             crate::refresh_logins(&inner);
         });
     });
 }
 
-/// What an import tells the user: what came over, then what didn't and why.
-fn import_summary(done: &[String], failed: &[String]) -> String {
+/// What an import tells the user: what came over (and into which persona), then what didn't and why.
+fn import_summary(done: &[String], failed: &[String], persona: &str) -> String {
     let mut sentences = Vec::new();
     if !done.is_empty() {
-        sentences.push(tr_with("import.done", &[("list", &done.join(", "))]));
+        sentences.push(tr_with("import.done", &[("list", &done.join(", ")), ("persona", &persona)]));
     }
     if !failed.is_empty() {
         sentences.push(tr_with("import.failed", &[("list", &failed.join("; "))]));
@@ -1619,7 +1809,8 @@ mod tests {
     fn rt(pane: Pane) -> rune::Runtime<Ui> {
         let mut ui = Ui::headless();
         ui.settings.pane = pane;
-        ui.settings.prepare(&ui.prefs.clone());
+        let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
+        ui.settings.prepare(&ui.prefs.clone(), empty);
         let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt
@@ -1731,7 +1922,8 @@ mod tests {
         crate::ui::demo_personas(&mut ui);
         let work = ui.prefs.personas[1].id.clone();
         ui.settings.pane = Pane::Passwords;
-        ui.settings.prepare(&ui.prefs.clone());
+        let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
+        ui.settings.prepare(&ui.prefs.clone(), empty);
         ui.settings.logins = Some(vec![
             SavedLogin { origin: "https://mail.google.com".into(), username: "ana@acme.com".into(), persona: work.clone() },
             SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },
@@ -1801,12 +1993,12 @@ mod tests {
         use crate::i18n::apply;
         apply("en");
         let (done, failed) = (vec![tr_n("import.favorites.one", "import.favorites.other", 1), tr_n("import.history_items.one", "import.history_items.other", 1200)], vec![tr_with("import.fail_passwords", &[("error", &"denied")])]);
-        assert_eq!(import_summary(&done, &[]), "Imported 1 favorite, 1,200 history items.");
-        assert_eq!(import_summary(&[], &[]), "Nothing to import.");
-        assert_eq!(import_summary(&done, &failed), "Imported 1 favorite, 1,200 history items. Couldn't import passwords (denied).");
+        assert_eq!(import_summary(&done, &[], "Work"), "Imported 1 favorite, 1,200 history items into Work.");
+        assert_eq!(import_summary(&[], &[], "Work"), "Nothing to import.");
+        assert_eq!(import_summary(&done, &failed, "Work"), "Imported 1 favorite, 1,200 history items into Work. Couldn't import passwords (denied).");
         apply("pt");
         let (done, failed) = (vec![tr_n("import.favorites.one", "import.favorites.other", 1), tr_n("import.history_items.one", "import.history_items.other", 1200)], vec![tr_with("import.fail_passwords", &[("error", &"denied")])]);
-        assert_eq!(import_summary(&done, &failed), "Importado: 1 favorito, 1.200 itens do histórico. Não foi possível importar: senhas (denied).");
+        assert_eq!(import_summary(&done, &failed, "Trabalho"), "Importado para Trabalho: 1 favorito, 1.200 itens do histórico. Não foi possível importar: senhas (denied).");
     }
 
     #[test]
@@ -1984,5 +2176,284 @@ mod tests {
         r.frame(0.5);
         assert_eq!(r.state.prefs.voice_provider, "antigravity");
         assert_eq!(r.state.prefs.voice_model, "handy-computer/parakeet-unified-en-0.6b-gguf");
+    }
+
+    #[test]
+    fn import_pane_shows_into_picker_and_defaults_new_persona_for_profiles_after_the_first() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Import);
+        let profiles = vec![
+            chrome::Profile { dir: "Default".into(), name: "Israel".into() },
+            chrome::Profile { dir: "Profile 1".into(), name: "Acme".into() },
+        ];
+        r.update(|ui, _| {
+            ui.settings.profiles = profiles.clone();
+            ui.settings.profile = 0;
+            let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
+            ui.settings.import_into = default_import_into(&ui.settings.profiles, 0, &ui.prefs.personas, empty);
+        });
+        r.frame(0.1);
+        assert_eq!(label_of(&r, "profile"), "Israel");
+        assert_eq!(label_of(&r, "into"), "Personal", "first profile in an empty Hail defaults into Personal");
+
+        // Switching to the second Chrome profile picks New persona "Acme".
+        r.click("profile");
+        r.frame(0.2);
+        assert!(r.popup_menu().is_some());
+        r.resolve_popup(Some("1")).unwrap();
+        r.frame(0.3);
+        assert_eq!(label_of(&r, "profile"), "Acme");
+        assert_eq!(label_of(&r, "into"), "New persona “Acme”");
+
+        // User can also choose an existing persona explicitly from the Into menu.
+        r.click("into");
+        r.frame(0.4);
+        r.resolve_popup(Some(crate::persona::DEFAULT_ID)).unwrap();
+        r.frame(0.5);
+        assert_eq!(label_of(&r, "into"), "Personal");
+
+        // And switch back to New persona.
+        r.click("into");
+        r.frame(0.6);
+        r.resolve_popup(Some("")).unwrap();
+        r.frame(0.7);
+        assert_eq!(label_of(&r, "into"), "New persona “Acme”");
+
+        // In Portuguese the row and choice are localized too.
+        r.update(|ui, tx| ui.set_pref("language", json!("pt"), tx));
+        r.frame(0.8);
+        assert_eq!(label_of(&r, "into"), "Nova persona “Acme”");
+        let texts: Vec<String> = r.elements().iter().filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "Importar para"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("aba ativa")), "old active-tab footer is gone: {texts:?}");
+        r.update(|ui, tx| ui.set_pref("language", json!("en"), tx));
+        crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn importing_two_chrome_profiles_in_a_row_isolates_personas_and_reimport_adds_nothing() {
+        use aes::Aes128;
+        use aes::cipher::block_padding::Pkcs7;
+        use aes::cipher::{BlockEncryptMut, KeyIvInit};
+        use sha2::{Digest, Sha256};
+
+        crate::i18n::apply("en");
+        let root = std::env::temp_dir().join(format!("hail-import-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p0_dir = root.join("Default");
+        let p1_dir = root.join("Profile 1");
+        std::fs::create_dir_all(p0_dir.join("Network")).unwrap();
+        std::fs::create_dir_all(p1_dir.join("Network")).unwrap();
+        std::fs::write(
+            root.join("Local State"),
+            r#"{"profile":{"info_cache":{"Default":{"name":"Israel"},"Profile 1":{"name":"Acme"}}}}"#,
+        )
+        .unwrap();
+
+        let key: [u8; 16] = *b"0123456789abcdef";
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let enc_pw = |s: &str| {
+            let ct = cbc::Encryptor::<Aes128>::new((&key).into(), (&[b' '; 16]).into()).encrypt_padded_vec_mut::<Pkcs7>(s.as_bytes());
+            hex(&[b"v10".as_slice(), &ct].concat())
+        };
+        let enc_cookie = |host: &str, v: &str| {
+            let mut plain = Sha256::digest(host.as_bytes()).to_vec();
+            plain.extend_from_slice(v.as_bytes());
+            let ct = cbc::Encryptor::<Aes128>::new((&key).into(), (&[b' '; 16]).into()).encrypt_padded_vec_mut::<Pkcs7>(&plain);
+            hex(&[b"v10".as_slice(), &ct].concat())
+        };
+        let run_sql = |path: &std::path::Path, sql: &str| {
+            let st = std::process::Command::new("/usr/bin/sqlite3").arg(path).arg(sql).status().unwrap();
+            assert!(st.success(), "sqlite3 failed for {}", path.display());
+        };
+        let future = (4_000_000_000i64 + 11_644_473_600) * 1_000_000;
+        let visit_time = (1_704_067_200i64 + 11_644_473_600) * 1_000_000;
+
+        let make_profile = |dir: &std::path::Path, fav_url: &str, fav_title: &str, hist_url: &str, user: &str, pw: &str, sid: &str| {
+            std::fs::write(
+                dir.join("Bookmarks"),
+                format!(r#"{{"roots":{{"bookmark_bar":{{"name":"Bookmarks bar","type":"folder","children":[{{"name":"{fav_title}","type":"url","url":"{fav_url}"}}]}}}}}}"#),
+            )
+            .unwrap();
+            run_sql(
+                &dir.join("History"),
+                &format!(
+                    "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+                     INSERT INTO urls(url,title,visit_count,last_visit_time) VALUES ('{hist_url}','Site',4,{visit_time});"
+                ),
+            );
+            let pw_hex = enc_pw(pw);
+            run_sql(
+                &dir.join("Login Data"),
+                &format!(
+                    "CREATE TABLE logins(origin_url TEXT, signon_realm TEXT, username_value TEXT, password_value BLOB, blacklisted_by_user INTEGER);
+                     INSERT INTO logins VALUES ('https://mail.google.com/','https://mail.google.com/','{user}',X'{pw_hex}',0);"
+                ),
+            );
+            let sid_hex = enc_cookie(".google.com", sid);
+            let bad_nl = enc_cookie(".bad.test", "line\nbreak");
+            let bad_long = enc_cookie(".bad.test", &"x".repeat(4096));
+            run_sql(
+                &dir.join("Network").join("Cookies"),
+                &format!(
+                    "CREATE TABLE meta(key TEXT, value TEXT); INSERT INTO meta VALUES('version','24');
+                     CREATE TABLE cookies(host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, samesite INTEGER, has_expires INTEGER);
+                     INSERT INTO cookies VALUES
+                      ('.google.com','SID','',X'{sid_hex}','/',{future},1,1,1,1),
+                      ('.bad.test','','nameless',X'','/',{future},0,0,1,1),
+                      ('.bad.test','nl','',X'{bad_nl}','/',{future},0,0,1,1),
+                      ('.bad.test','big','',X'{bad_long}','/',{future},0,0,1,1);"
+                ),
+            );
+        };
+
+        make_profile(&p0_dir, "https://personal.test/", "Home", "https://news.personal.test/", "me@gmail.com", "pw-personal", "personal-sid");
+        make_profile(&p1_dir, "https://acme.test/", "Acme", "https://jira.acme.test/", "ana@acme.com", "pw-acme", "acme-sid");
+
+        let profiles = chrome::profiles_at(&root);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!((profiles[0].dir.as_str(), profiles[0].name.as_str()), ("Default", "Israel"));
+        assert_eq!((profiles[1].dir.as_str(), profiles[1].name.as_str()), ("Profile 1", "Acme"));
+
+        let ui = Ui::headless();
+        let vault_store: Mutex<Vec<chrome::Login>> = Mutex::new(Vec::new());
+        let read_from = |p: &chrome::Profile| -> ReadImport {
+            let dir = root.join(&p.dir);
+            ReadImport {
+                bookmarks: Some(chrome::bookmarks_in(&dir).unwrap()),
+                history: Some(chrome::history_at(&dir.join("History"), 5000).unwrap()),
+                passwords: Some(chrome::passwords_in(&dir, &key).unwrap().0),
+                cookies: Some(chrome::cookies_in(&dir, &key).unwrap().0.iter().map(chrome::CookieRecord::to_cookie).collect()),
+                failed: Vec::new(),
+            }
+        };
+
+        // 1. First profile into empty Hail -> Personal (DEFAULT_ID).
+        assert!(is_empty_hail(&ui.prefs, &ui.shared.library));
+        let into0 = default_import_into(&profiles, 0, &ui.prefs.personas, true);
+        assert_eq!(into0, ImportInto::Existing(crate::persona::DEFAULT_ID.into()));
+        let r0 = apply_import(
+            &ui.shared.config,
+            &ui.shared.library,
+            &profiles[0],
+            &into0,
+            read_from(&profiles[0]),
+            |_| Ok(HashMap::new()),
+            |logins, pid| Ok(vault::merge_into(&mut vault_store.lock().unwrap(), logins, pid)),
+        );
+        let p0 = r0.persona.unwrap();
+        assert_eq!(p0.id, crate::persona::DEFAULT_ID);
+        assert_eq!(p0.chrome_profile.as_deref(), Some("Default"));
+        assert!(r0.failed.is_empty() && r0.aborted.is_none());
+        let p0_valid_cookies: Vec<_> = r0.pending_cookies.unwrap().into_iter().filter(|c| crate::web::webkit_can_store(c)).collect();
+        assert_eq!(p0_valid_cookies.len(), 1, "#27 malformed cookies are filtered out");
+        assert_eq!((p0_valid_cookies[0].name(), p0_valid_cookies[0].value()), ("SID", "personal-sid"));
+        assert_eq!(import_summary(&r0.done, &r0.failed, &p0.label()), "Imported 1 favorite, 1 history item, 1 password into Personal.");
+
+        // 2. Second profile immediately in a row -> creates a new persona "Acme" with first unused color.
+        let cfg_after_0 = ui.shared.config();
+        let empty_after_0 = is_empty_hail(&cfg_after_0, &ui.shared.library);
+        assert!(!empty_after_0);
+        let into1 = default_import_into(&profiles, 1, &cfg_after_0.personas, empty_after_0);
+        assert_eq!(into1, ImportInto::New);
+        let r1 = apply_import(
+            &ui.shared.config,
+            &ui.shared.library,
+            &profiles[1],
+            &into1,
+            read_from(&profiles[1]),
+            |_| Ok(HashMap::new()),
+            |logins, pid| Ok(vault::merge_into(&mut vault_store.lock().unwrap(), logins, pid)),
+        );
+        let p1 = r1.persona.unwrap();
+        assert_eq!((p1.label().as_str(), p1.color.as_str(), p1.chrome_profile.as_deref()), ("Acme", "purple", Some("Profile 1")));
+        assert!(p1.store().is_some(), "Acme gets its own WebKit data store");
+        let p1_valid_cookies: Vec<_> = r1.pending_cookies.unwrap().into_iter().filter(|c| crate::web::webkit_can_store(c)).collect();
+        assert_eq!(p1_valid_cookies.len(), 1);
+        assert_eq!((p1_valid_cookies[0].name(), p1_valid_cookies[0].value()), ("SID", "acme-sid"));
+        assert_eq!(import_summary(&r1.done, &r1.failed, &p1.label()), "Imported 1 favorite, 1 history item, 1 password into Acme.");
+
+        // Libraries are completely isolated per persona.
+        {
+            let mut libs = ui.shared.library.lock().unwrap();
+            assert_eq!(libs.get(&p0.id).favorites.iter().map(|f| f.url.as_str()).collect::<Vec<_>>(), ["https://personal.test/"]);
+            assert_eq!(libs.get(&p1.id).favorites.iter().map(|f| f.url.as_str()).collect::<Vec<_>>(), ["https://acme.test/"]);
+            assert_eq!(libs.get(&p0.id).history.iter().map(|v| v.url.as_str()).collect::<Vec<_>>(), ["https://news.personal.test/"]);
+            assert_eq!(libs.get(&p1.id).history.iter().map(|v| v.url.as_str()).collect::<Vec<_>>(), ["https://jira.acme.test/"]);
+        }
+
+        // Settings → Passwords filter shows only each persona's own logins.
+        let cfg_after_1 = ui.shared.config();
+        assert_eq!(cfg_after_1.personas.len(), 2);
+        let persona_ids: Vec<String> = cfg_after_1.personas.iter().map(|p| p.id.clone()).collect();
+        let (_, saved_logins) = crate::index_logins(&vault_store.lock().unwrap(), &persona_ids);
+        let mut pw_ui = Ui::headless();
+        pw_ui.prefs = cfg_after_1.clone();
+        pw_ui.settings.pane = Pane::Passwords;
+        pw_ui.settings.logins = Some(saved_logins);
+        let mut pw_rt = rune::Runtime::new(pw_ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        pw_rt.frame(0.0);
+        let texts = |r: &rune::Runtime<Ui>| r.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+        pw_rt.update(|ui, _| ui.settings.login_persona = Some(p0.id.clone()));
+        pw_rt.frame(0.1);
+        pw_rt.frame(2.0);
+        assert!(texts(&pw_rt).iter().any(|t| t == "me@gmail.com · Personal") && !texts(&pw_rt).iter().any(|t| t.starts_with("ana@acme.com")));
+        pw_rt.update(|ui, _| ui.settings.login_persona = Some(p1.id.clone()));
+        pw_rt.frame(2.1);
+        pw_rt.frame(4.0);
+        assert!(texts(&pw_rt).iter().any(|t| t == "ana@acme.com · Acme") && !texts(&pw_rt).iter().any(|t| t.starts_with("me@gmail.com")));
+
+        // 3. Re-importing Profile 1 (even after renaming Acme -> Work) updates Work and adds nothing.
+        {
+            let mut c = ui.shared.config.lock().unwrap();
+            c.personas.iter_mut().find(|p| p.id == p1.id).unwrap().name = "Work".into();
+        }
+        let cfg_renamed = ui.shared.config();
+        let into1_again = default_import_into(&profiles, 1, &cfg_renamed.personas, false);
+        assert_eq!(into1_again, ImportInto::Existing(p1.id.clone()), "re-importing finds the renamed persona by chrome_profile");
+        let r1_again = apply_import(
+            &ui.shared.config,
+            &ui.shared.library,
+            &profiles[1],
+            &into1_again,
+            read_from(&profiles[1]),
+            |_| Ok(HashMap::new()),
+            |logins, pid| Ok(vault::merge_into(&mut vault_store.lock().unwrap(), logins, pid)),
+        );
+        assert_eq!(ui.shared.config().personas.len(), 2, "no duplicate persona");
+        assert_eq!(import_summary(&r1_again.done, &r1_again.failed, &r1_again.persona.unwrap().label()), "Imported 0 favorites, 0 history items, 0 passwords into Work.");
+        assert_eq!(vault_store.lock().unwrap().len(), 2, "no duplicate logins");
+        assert_eq!(ui.shared.library.lock().unwrap().get(&p1.id).favorites.len(), 1);
+        assert_eq!(ui.shared.library.lock().unwrap().get(&p1.id).history.len(), 1);
+
+        // 4. A completely failed import into New creates no empty persona.
+        let p2 = chrome::Profile { dir: "Profile 2".into(), name: "Denied".into() };
+        let denied = apply_import(
+            &ui.shared.config,
+            &ui.shared.library,
+            &p2,
+            &ImportInto::New,
+            ReadImport { bookmarks: None, history: None, passwords: None, cookies: None, failed: vec!["passwords and sign-ins (denied)".into()] },
+            |_| Ok(HashMap::new()),
+            |_, _| unreachable!(),
+        );
+        assert!(denied.persona.is_none());
+        assert_eq!(ui.shared.config().personas.len(), 2, "no empty persona on failure");
+
+        // 5. Deleting a target persona mid-import aborts cleanly without writing orphaned data.
+        let gone = apply_import(
+            &ui.shared.config,
+            &ui.shared.library,
+            &profiles[1],
+            &ImportInto::Existing("0123456789abcdef4123456789abcdef".into()),
+            read_from(&profiles[1]),
+            |_| Ok(HashMap::new()),
+            |_, _| unreachable!(),
+        );
+        assert!(gone.persona.is_none());
+        assert_eq!(gone.aborted.as_deref(), Some("That persona was deleted before the import finished."));
+        assert_eq!(vault_store.lock().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -196,17 +196,29 @@ fn chrome_to_unix(us: i64) -> i64 {
 
 pub fn profiles() -> Vec<Profile> {
     let Ok(dir) = chrome_dir() else { return Vec::new() };
+    profiles_at(&dir)
+}
+
+pub(crate) fn profiles_at(dir: &Path) -> Vec<Profile> {
     let state: Value = std::fs::read_to_string(dir.join("Local State")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut out: Vec<Profile> = state["profile"]["info_cache"]
         .as_object()
-        .map(|m| m.iter().map(|(d, v)| Profile { dir: d.clone(), name: v["name"].as_str().unwrap_or(d).to_owned() }).collect())
+        .map(|m| {
+            m.iter()
+                .map(|(d, v)| Profile { dir: d.clone(), name: v["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(d).to_owned() })
+                .collect()
+        })
         .unwrap_or_default();
     out.sort_by(|a, b| (a.dir != "Default", &a.dir).cmp(&(b.dir != "Default", &b.dir)));
     out
 }
 
 pub fn bookmarks(p: &Profile) -> Result<Vec<Bookmark>, String> {
-    match std::fs::read_to_string(profile_dir(p)?.join("Bookmarks")) {
+    bookmarks_in(&profile_dir(p)?)
+}
+
+pub(crate) fn bookmarks_in(dir: &Path) -> Result<Vec<Bookmark>, String> {
+    match std::fs::read_to_string(dir.join("Bookmarks")) {
         Ok(raw) => parse_bookmarks(&raw),
         // A profile that never saved a bookmark has no file.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -245,7 +257,7 @@ pub fn favicons(p: &Profile, hosts: &[String]) -> Result<std::collections::HashM
     favicons_at(&profile_dir(p)?.join("Favicons"), hosts)
 }
 
-fn favicons_at(db: &Path, hosts: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
+pub(crate) fn favicons_at(db: &Path, hosts: &[String]) -> Result<std::collections::HashMap<String, String>, String> {
     use std::collections::HashMap;
     let wanted: std::collections::HashSet<&str> = hosts.iter().map(String::as_str).collect();
     let host_of = |url: &str| url::Url::parse(url).ok()?.host_str().map(|h| h.trim_start_matches("www.").to_owned());
@@ -288,7 +300,7 @@ pub fn history(p: &Profile, limit: usize) -> Result<Vec<Visit>, String> {
     history_at(&profile_dir(p)?.join("History"), limit)
 }
 
-fn history_at(db: &Path, limit: usize) -> Result<Vec<Visit>, String> {
+pub(crate) fn history_at(db: &Path, limit: usize) -> Result<Vec<Visit>, String> {
     let rows = query(db, &format!("SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT {limit}"))?;
     Ok(rows
         .iter()
@@ -347,7 +359,10 @@ pub fn passwords(p: &Profile, key: &[u8; 16]) -> Result<Vec<Login>, String> {
 /// passwords saved to the Google account in `Login Data For Account` and local ones in `Login Data`;
 /// a missing file is no passwords.
 pub fn passwords_counted(p: &Profile, key: &[u8; 16]) -> Result<(Vec<Login>, usize), String> {
-    let dir = profile_dir(p)?;
+    passwords_in(&profile_dir(p)?, key)
+}
+
+pub(crate) fn passwords_in(dir: &Path, key: &[u8; 16]) -> Result<(Vec<Login>, usize), String> {
     let mut all = (Vec::new(), 0);
     for name in ["Login Data For Account", "Login Data"] {
         let db = dir.join(name);
@@ -387,7 +402,10 @@ pub fn cookies(p: &Profile, key: &[u8; 16]) -> Result<Vec<CookieRecord>, String>
 
 /// Like [`cookies`], plus how many unexpired cookies were found (decrypted or not).
 pub fn cookies_counted(p: &Profile, key: &[u8; 16]) -> Result<(Vec<CookieRecord>, usize), String> {
-    let dir = profile_dir(p)?;
+    cookies_in(&profile_dir(p)?, key)
+}
+
+pub(crate) fn cookies_in(dir: &Path, key: &[u8; 16]) -> Result<(Vec<CookieRecord>, usize), String> {
     let network = dir.join("Network").join("Cookies");
     cookies_at(&if network.exists() { network } else { dir.join("Cookies") }, key)
 }

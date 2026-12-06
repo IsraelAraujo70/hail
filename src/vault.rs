@@ -96,7 +96,7 @@ pub fn merge(imported: Vec<Login>, persona: &str) -> Result<(usize, usize), Stri
     Ok((added, updated))
 }
 
-fn merge_into(all: &mut Vec<Login>, imported: Vec<Login>, persona: &str) -> (usize, usize) {
+pub(crate) fn merge_into(all: &mut Vec<Login>, imported: Vec<Login>, persona: &str) -> (usize, usize) {
     let (mut added, mut updated) = (0, 0);
     for mut l in imported {
         match all.iter_mut().find(|e| same(e, &l.origin, &l.username, persona)) {
