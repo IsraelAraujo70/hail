@@ -16,6 +16,7 @@ mod config;
 mod i18n;
 mod library;
 mod mascot;
+mod media;
 mod providers;
 mod settings;
 mod theme;

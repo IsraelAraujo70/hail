@@ -265,6 +265,7 @@ pub mod icons {
     line_icon!(GEAR, r#"<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M21.2 12h-2.4M5.2 12H2.8M18.5 5.5l-1.7 1.7M7.2 16.8l-1.7 1.7M18.5 18.5l-1.7-1.7M7.2 7.2 5.5 5.5"/><circle cx="12" cy="12" r="6.6"/>"#);
     line_icon!(MIC, r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6"/>"#);
     line_icon!(MIC_OFF, r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6M4 4l16 16"/>"#);
+    fill_icon!(CAMERA_FILL, r#"<rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m16.8 10.4 4.7-3v9.2l-4.7-3z"/>"#);
     fill_icon!(MIC_FILL, r#"<rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 10.5a7 7 0 0 0 14 0h-1.8a5.2 5.2 0 0 1-10.4 0zM11.1 18.9h1.8V21h-1.8z"/>"#);
     line_icon!(UP, r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#);
     line_icon!(STAR, r#"<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>"#);
