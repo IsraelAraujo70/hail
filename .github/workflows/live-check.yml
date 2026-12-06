@@ -1,4 +1,7 @@
 name: Live check
+# Names each run after its scenario and a token from scripts/live-check.sh, so two dispatches at once
+# never get mixed up.
+run-name: "Live check: ${{ inputs.scenario }} @ ${{ inputs.ref }} ${{ inputs.token }}"
 
 # Builds a ref, launches the bundled app on a real macOS runner and runs one scenario from
 # scripts/live/, recording the screen. Dispatch it with scripts/live-check.sh <scenario> [ref].
@@ -13,6 +16,9 @@ on:
         type: choice
         options: [smoke, sidebar, settings, assistant, url]
         default: smoke
+      token:
+        description: Set by scripts/live-check.sh to find this run again
+        default: ""
   # Lets another workflow run a scenario, the same way the dispatch does.
   workflow_call:
     inputs:
