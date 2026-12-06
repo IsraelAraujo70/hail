@@ -296,33 +296,53 @@ impl AcpProcess {
 
     fn select_model(&mut self, sid: &str, model: &str, session: &Value) -> Result<(), String> {
         // Prefer `session/set_model` (works on agy 1.5+ with full model IDs like `gemini-4-hydrogen-low`).
-        if self.rpc("session/set_model", json!({"sessionId": sid, "modelId": model}), None).is_ok() {
-            return Ok(());
-        }
+        let set_model_err = match self.rpc("session/set_model", json!({"sessionId": sid, "modelId": model}), None) {
+            Ok(_) => return Ok(()),
+            Err(e) => e,
+        };
         // Fallback for runtimes exposing separate `model` + `thought_level` config options (as in T3 Code).
-        let opts = session["configOptions"].as_array();
-        if let Some(options) = opts {
-            let thinking_id = options
-                .iter()
-                .find(|o| o["category"].as_str() == Some("thought_level"))
-                .and_then(|o| o["id"].as_str());
+        let find_option = |opts: Option<&Vec<Value>>, category: &str, fallback_id: Option<&str>| {
+            opts.and_then(|arr| {
+                arr.iter()
+                    .find(|o| o["category"].as_str() == Some(category) || fallback_id.is_some_and(|id| o["id"].as_str() == Some(id)))
+                    .and_then(|o| o["id"].as_str())
+                    .map(str::to_owned)
+            })
+        };
+        let options = session["configOptions"].as_array();
+        let model_config_id = find_option(options, "model", Some("model"));
+        let thinking_id = find_option(options, "thought_level", None);
+
+        if let Some(mid) = &model_config_id {
             if let Some((family, effort)) = split_model_effort(model)
-                && self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": "model", "value": family}), None).is_ok()
+                && let Ok(resp) = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": family}), None)
             {
-                if let Some(tid) = thinking_id {
+                let tid = find_option(resp["configOptions"].as_array(), "thought_level", None).or(thinking_id);
+                if let Some(tid) = tid {
                     let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None);
                 }
                 return Ok(());
             }
-            self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": "model", "value": model}), None)?;
+            if self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": model}), None).is_ok() {
+                return Ok(());
+            }
+        }
+        // Fallback for runtimes where `session/set_model` takes a base model family ID and
+        // reasoning effort is set separately via `thought_level`.
+        if let Some((family, effort)) = split_model_effort(model)
+            && self.rpc("session/set_model", json!({"sessionId": sid, "modelId": family}), None).is_ok()
+        {
+            if let Some(tid) = thinking_id {
+                let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None);
+            }
             return Ok(());
         }
-        Err(format!("Antigravity could not select model “{model}”."))
+        Err(format!("Antigravity could not select model “{model}”: {set_model_err}"))
     }
 }
 
 fn split_model_effort(model: &str) -> Option<(&str, &str)> {
-    for suffix in ["xhigh", "high", "medium", "low"] {
+    for suffix in ["xhigh", "high", "medium", "low", "max", "minimal"] {
         if let Some(family) = model.strip_suffix(&format!("-{suffix}"))
             && !family.is_empty()
         {
@@ -635,6 +655,103 @@ for line in sys.stdin:
         let args: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["index"], 2);
         assert_eq!(args["finish"], true);
+
+        drop(proc);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_select_model_falls_back_to_split_config_options_and_family_set_model() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("voice-browser-mock-acp-model-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-agy-model");
+        fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json
+
+mode = "config"
+selected = []
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
+    elif m == "session/new":
+        if mode == "config":
+            print(json.dumps({
+                "jsonrpc": "2.0", "id": rid,
+                "result": {
+                    "sessionId": "sess-config",
+                    "models": {"currentModelId": "gemini-4-hydrogen"},
+                    "configOptions": [
+                        {"id": "llm_model", "category": "model", "currentValue": "gemini-4-hydrogen"},
+                        {"id": "thinking", "category": "thought_level", "currentValue": "low"}
+                    ]
+                }
+            }), flush=True)
+            mode = "family"
+        else:
+            print(json.dumps({
+                "jsonrpc": "2.0", "id": rid,
+                "result": {
+                    "sessionId": "sess-family",
+                    "models": {"currentModelId": "gemini-4-hydrogen"},
+                    "configOptions": [
+                        {"id": "effort", "category": "thought_level", "currentValue": "low"}
+                    ]
+                }
+            }), flush=True)
+    elif m == "session/set_model":
+        mid = msg["params"]["modelId"]
+        if mid == "gemini-4-neon" and msg["params"]["sessionId"] == "sess-family":
+            selected.append(("set_model", mid))
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"unknown model {mid}"}}), flush=True)
+    elif m == "session/set_config_option":
+        cid = msg["params"]["configId"]
+        val = msg["params"]["value"]
+        selected.append(("config", cid, val))
+        if cid == "llm_model" and val == "gemini-4-neon":
+            print(json.dumps({
+                "jsonrpc": "2.0", "id": rid,
+                "result": {"configOptions": [{"id": "thinking_v2", "category": "thought_level", "currentValue": "low"}]}
+            }), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif m == "session/prompt":
+        reply = json.dumps({"tool_calls": [{"name": "go_back", "arguments": {"selected": selected, "finish": True}}]})
+        print(json.dumps({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": msg["params"]["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}), flush=True)
+        selected.clear()
+    elif m == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut proc = AcpProcess::spawn(&script, dir.join("cwd")).unwrap();
+        let messages = vec![json!({"role": "user", "content": "Go back"})];
+
+        // Turn 1: `session/set_model` rejects combined ID, falls back to `configOptions` (`llm_model` + updated `thinking_v2`).
+        let msg = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools()).unwrap();
+        let args: Value = serde_json::from_str(msg["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["selected"], json!([["config", "llm_model", "gemini-4-neon"], ["config", "thinking_v2", "high"]]));
+
+        // Turn 2: `configOptions` has no `model` option; falls back to `session/set_model` with base family + `effort` config option.
+        let msg2 = proc.chat_turn("gemini-4-neon-high", &messages, &agent::tools()).unwrap();
+        let args2: Value = serde_json::from_str(msg2["tool_calls"][0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args2["selected"], json!([["set_model", "gemini-4-neon"], ["config", "effort", "high"]]));
 
         drop(proc);
         let _ = fs::remove_dir_all(&dir);
