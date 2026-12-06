@@ -1566,8 +1566,10 @@ fn fill_with(tab: u64, account: &vault::Account, password: &str, line: String, r
                 Value::String(s) if s.starts_with('{') => serde_json::from_str(s).unwrap_or(r),
                 _ => r,
             };
+            // The page's own text never reaches the model: a hostile script on the site could put
+            // the password it was just handed into its error. Only page.js's known errors pass.
             let msg = match r.get("__error").and_then(Value::as_str) {
-                Some(e) => format!("error: {e}"),
+                Some(e) => format!("error: {}", fill_error(e)),
                 None => line.clone(),
             };
             let _ = r2.send(msg);
@@ -1576,6 +1578,12 @@ fn fill_with(tab: u64, account: &vault::Account, password: &str, line: String, r
     if found.is_none() {
         let _ = reply.send("error: the tab was closed".into());
     }
+}
+
+/// What a failed fill tells the model: one of `fillLogin`'s own errors (page.js), else a fixed line.
+fn fill_error(page_said: &str) -> &'static str {
+    const KNOWN: [&str; 2] = ["the page changed site before the password was filled", "no password field on this page"];
+    KNOWN.into_iter().find(|k| *k == page_said).unwrap_or("the page refused the login form")
 }
 
 /// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
@@ -2845,6 +2853,13 @@ fn demo_log(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_fill_never_repeats_what_the_page_said() {
+        assert_eq!(super::fill_error("no password field on this page"), "no password field on this page");
+        assert_eq!(super::fill_error("the page changed site before the password was filled"), "the page changed site before the password was filled");
+        assert_eq!(super::fill_error("hunter2"), "the page refused the login form", "a page can't smuggle the password out");
+    }
+
     use super::*;
 
     fn rt(ui: Ui) -> rune::Runtime<Ui> {
