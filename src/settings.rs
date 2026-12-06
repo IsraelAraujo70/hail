@@ -170,6 +170,8 @@ pub struct SettingsUi {
     pub login_persona: Option<String>,
     /// Personas pane: the names being typed, by persona id.
     pub persona_names: HashMap<String, TextEdit>,
+    /// Personas pane: pre-filled draft when the assistant opens Settings for "create a … persona".
+    pub new_persona_name: Option<TextEdit>,
     pub profiles: Vec<chrome::Profile>,
     pub profile: usize,
     pub import_into: ImportInto,
@@ -260,6 +262,7 @@ impl SettingsUi {
         self.login_persona = None;
         // Only names someone types: an untouched "Personal" keeps following the language.
         self.persona_names.clear();
+        self.new_persona_name = None;
         self.sites = crate::media::sites();
         self.memory_edit = None;
         self.skill_edit = None;
@@ -2534,13 +2537,35 @@ fn personas(ui: &Ui, t: &Theme) -> El {
                 .child(delete)
         })
         .collect();
-    col()
-        .child(heading(t, tr("settings.personas.heading")))
-        .child(group(t, "g-personas", rows))
-        .child(row().key("persona-actions").w_full().pt(10.0).child(el().grow(1.0)).child(push_button(t, "persona-new", tr("settings.personas.new"), false, |ui, tx| {
+    let mut out = col().child(heading(t, tr("settings.personas.heading"))).child(group(t, "g-personas", rows));
+    if let Some(draft) = &ui.settings.new_persona_name {
+        let draft_row = row()
+            .key("persona-draft")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                field(t, draft, "persona-new-name", tr("settings.personas.name"), 220.0)
+                    .grow(1.0)
+                    .on_edit(|ui: &mut Ui| ui.settings.new_persona_name.get_or_insert_with(|| TextEdit::new("")))
+                    .on_submit(|ui: &mut Ui, tx| create_draft_persona(ui, tx)),
+            )
+            .child(push_button(t, "persona-cancel", tr("fill.cancel"), false, |ui, _| ui.settings.new_persona_name = None))
+            .child(push_button(t, "persona-create", tr("persona.create"), true, |ui, tx| create_draft_persona(ui, tx)));
+        out = out.child(el().h(10.0)).child(group(t, "g-persona-new", vec![draft_row]));
+    }
+    out.child(row().key("persona-actions").w_full().pt(10.0).child(el().grow(1.0)).child(push_button(t, "persona-new", tr("settings.personas.new"), false, |ui, tx| {
             ui.add_persona(tx);
         })))
         .child(note(t, tr("settings.personas.note")))
+}
+
+/// Creates the persona the user reviewed in the pre-filled draft row.
+fn create_draft_persona(ui: &mut Ui, tx: &mut Tx) {
+    let Some(edit) = ui.settings.new_persona_name.take() else { return };
+    ui.add_persona_named(edit.text.clone(), tx);
 }
 
 /// A persona icon's name, for its menu.
@@ -4094,5 +4119,35 @@ mod tests {
         // Claude Code is chat-only (`speech: None`), so trying to assign it as voice_provider is ignored.
         r.state.prefs.set("voice_provider", &json!("claude_code"));
         assert_ne!(r.state.prefs.voice_provider, "claude_code");
+    }
+
+    #[test]
+    fn create_persona_from_assistant_prefills_settings_without_creating_until_confirmed() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::General);
+        assert_eq!(r.state.prefs.personas.len(), 1);
+        let mut msg = String::new();
+        r.update(|ui, tx| msg = ui.open_new_persona_settings(Some("Work".into()), tx));
+        r.frame(0.1);
+        assert!(msg.contains("Work"), "{msg}");
+        assert_eq!(r.state.settings.pane, Pane::Personas);
+        assert_eq!(r.state.prefs.personas.len(), 1, "assistant never creates a persona on its own");
+        assert_eq!(r.state.settings.new_persona_name.as_ref().map(|e| e.text.as_str()), Some("Work"));
+        assert!(r.find("persona-new-name").is_some() && r.find("persona-create").is_some() && r.find("persona-cancel").is_some());
+
+        r.click("persona-cancel");
+        r.frame(0.2);
+        assert!(r.state.settings.new_persona_name.is_none());
+        assert_eq!(r.state.prefs.personas.len(), 1, "cancel leaves personas unchanged");
+
+        r.update(|ui, tx| {
+            ui.open_new_persona_settings(Some("Work".into()), tx);
+        });
+        r.frame(0.3);
+        r.click("persona-create");
+        r.frame(0.4);
+        assert!(r.state.settings.new_persona_name.is_none());
+        assert_eq!(r.state.prefs.personas.len(), 2);
+        assert_eq!(r.state.prefs.personas[1].label(), "Work");
     }
 }

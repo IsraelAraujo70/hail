@@ -198,9 +198,9 @@ pub struct Ui {
     pub prefs: Config,
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// Last active tab id per persona id, so "switch to Work" returns to where you left off.
+    pub last_tab: HashMap<String, u64>,
     next_id: u64,
-    /// Last active tab id per persona, so switching persona from the chip returns where you were.
-    last_tab_per_persona: HashMap<String, u64>,
     pub tab_drag: Option<TabDrag>,
     /// True once startup tabs have finished opening, so saving never overwrites a session mid-restore.
     pub session_ready: bool,
@@ -270,8 +270,8 @@ impl Ui {
             tabs: vec![Tab { id: 1, persona: first.clone(), url: START.into(), zoom: 1.0, ..Tab::default() }],
             prefs,
             active: 0,
+            last_tab: HashMap::from([(first.clone(), 1)]),
             next_id: 2,
-            last_tab_per_persona: HashMap::new(),
             tab_drag: None,
             session_ready: false,
             launch_urls: Vec::new(),
@@ -325,6 +325,7 @@ impl Ui {
             loading: false.into(),
             tabs: Default::default(),
             login_origins: Default::default(),
+            pending_fill: Default::default(),
             memory: Default::default(),
             commands,
             app: Default::default(),
@@ -344,6 +345,12 @@ impl Ui {
     /// The persona `id`, or the first one if it's gone.
     pub fn persona(&self, id: &str) -> &Persona {
         self.prefs.persona(id).unwrap_or_else(|| self.prefs.first_persona())
+    }
+
+    /// Strict lookup by persona display name (case-insensitive); never falls back or invents one.
+    pub fn persona_by_name(&self, name: &str) -> Option<&Persona> {
+        let want = name.trim();
+        self.prefs.personas.iter().find(|p| p.label().eq_ignore_ascii_case(want))
     }
 
     /// The active tab's persona id: where ⌘T, the assistant's new tabs and links from other apps open.
@@ -403,15 +410,15 @@ impl Ui {
         self.select(visible[next]);
     }
 
-    /// Switches to `persona`: its last active tab if one is open, else its first open tab, else a
-    /// new Start Page tab in that persona.
-    pub fn switch_persona(&mut self, persona: &str, tx: &mut Tx) {
+    /// Switches to `persona` (by ID): its last active tab if one is open, else its first open tab,
+    /// else a new Start Page tab in that persona.
+    pub fn switch_persona_id(&mut self, persona: &str, tx: &mut Tx) {
         let target_id = self.persona(persona).id.clone();
         if self.active_persona() == target_id {
             return;
         }
         let remembered = self
-            .last_tab_per_persona
+            .last_tab
             .get(&target_id)
             .and_then(|&id| self.tabs.iter().position(|t| t.id == id && self.persona(&t.persona).id == target_id));
         if let Some(idx) = remembered.or_else(|| self.tabs.iter().position(|t| self.persona(&t.persona).id == target_id)) {
@@ -432,6 +439,7 @@ impl Ui {
             r
         };
         crate::bitwarden::sync_config(&self.prefs);
+        self.sync_tabs();
         if let Err(e) = saved {
             self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
         }
@@ -478,6 +486,32 @@ impl Ui {
         id
     }
 
+    /// Adds a persona with the given name (or the next default name when blank). Returns its id.
+    pub fn add_persona_named(&mut self, name: String, tx: &mut Tx) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return self.add_persona(tx);
+        }
+        let persona = crate::persona::next(&self.prefs.personas, trimmed.to_owned());
+        let id = persona.id.clone();
+        self.edit_personas(|list| list.push(persona), tx);
+        id
+    }
+
+    /// Opens Settings → Personas with `name` pre-filled in a draft row so the user can create it.
+    /// The assistant never creates identities on its own.
+    pub fn open_new_persona_settings(&mut self, name: Option<String>, tx: &mut Tx) -> String {
+        self.open_settings(Some(Pane::Personas), tx);
+        let filled = name.map(|s| s.trim().to_owned()).unwrap_or_default();
+        self.settings.new_persona_name = Some(TextEdit::new(filled.clone()));
+        tx.focus_when_shown("persona-new-name", true);
+        if filled.is_empty() {
+            "opened Settings → Personas".into()
+        } else {
+            format!("opened Settings → Personas with “{filled}” filled in")
+        }
+    }
+
     /// Deletes a persona and everything that is only its: its tabs first, then its history and
     /// favorites, its saved logins, and its cookies and site data. The last persona stays.
     pub fn delete_persona(&mut self, id: &str, tx: &mut Tx) {
@@ -494,6 +528,13 @@ impl Ui {
         let doomed: Vec<u64> = self.tabs.iter().filter(|t| t.persona == id).map(|t| t.id).collect();
         for tab in doomed {
             close_id(self, tab);
+        }
+        self.last_tab.remove(id);
+        {
+            let mut pending = self.shared.pending_fill.lock().unwrap();
+            if pending.as_ref().is_some_and(|p| p.account.persona == id || p.tab_persona == id) {
+                *pending = None;
+            }
         }
         self.edit_personas(|list| list.retain(|p| p.id != id), tx);
         if self.settings.login_persona.as_deref() == Some(id) {
@@ -526,11 +567,11 @@ impl Ui {
     }
 
     /// Reopens the active tab's page in `persona` (a tab's persona never changes): a new tab there,
-    /// and this one closes.
-    pub fn reopen_in(&mut self, persona: &str, tx: &mut Tx) {
-        let Some(t) = self.active_tab() else { return };
+    /// and this one closes. Returns true when a new tab was opened.
+    pub fn reopen_in(&mut self, persona: &str, tx: &mut Tx) -> bool {
+        let Some(t) = self.active_tab() else { return false };
         if t.persona == persona {
-            return;
+            return false;
         }
         let (old, url) = (t.id, web::current_url(t.id).unwrap_or_else(|| t.url.clone()));
         if self.open_tab_in(Some(url), persona, false, tx) {
@@ -540,6 +581,77 @@ impl Ui {
                 let (pid, name) = (p.id.clone(), p.label());
                 self.set_status_for_persona(tr_with("persona.opened_in", &[("persona", &name)]), Kind::Done, Some(pid), tx);
             }
+            return true;
+        }
+        false
+    }
+
+    /// Opens `url` (or the current page when None) in `persona_name`. When `close_current` is true,
+    /// closes the previous tab once the new one opens ("move this tab to Personal").
+    pub fn open_in_persona(&mut self, persona_name: &str, url: Option<String>, close_current: bool, tx: &mut Tx) -> String {
+        let Some(target) = self.persona_by_name(persona_name).cloned() else {
+            self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
+            return format!("error: there is no persona “{persona_name}”");
+        };
+        let label = target.label();
+        let active = self.active_tab().cloned();
+        let explicit_url = url.is_some();
+        let target_url = match url {
+            Some(u) => u,
+            None => match &active {
+                Some(t) => web::current_url(t.id).unwrap_or_else(|| t.url.clone()),
+                None => START.into(),
+            },
+        };
+        if close_current {
+            if active.as_ref().is_some_and(|t| t.persona == target.id) {
+                if explicit_url {
+                    self.navigate(&target_url);
+                    return if is_start(&target_url) { format!("opened Start Page in {label}") } else { format!("opened {} in {label}", host_of(&target_url)) };
+                }
+                self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
+                return format!("already in {label}");
+            }
+            let old = self.active_id();
+            if !self.open_tab_in(Some(target_url), &target.id, false, tx) {
+                return "error: couldn't open a tab".into();
+            }
+            if old != 0 {
+                close_id(self, old);
+            }
+            return tr_with("persona.reopened_sign_in", &[("persona", &label)]);
+        }
+        if !self.open_tab_in(Some(target_url.clone()), &target.id, false, tx) {
+            return "error: couldn't open a tab".into();
+        }
+        if is_start(&target_url) {
+            format!("opened Start Page in {label}")
+        } else {
+            format!("opened {} in {label}", host_of(&target_url))
+        }
+    }
+
+    /// Switches to `persona_name`'s most recently active tab (or its last tab, or opens a Start
+    /// Page tab there if it currently has none).
+    pub fn switch_persona(&mut self, persona_name: &str, tx: &mut Tx) -> String {
+        let Some(target) = self.persona_by_name(persona_name).cloned() else {
+            return format!("error: there is no persona “{persona_name}”");
+        };
+        let label = target.label();
+        let last = self
+            .last_tab
+            .get(&target.id)
+            .and_then(|&id| self.tabs.iter().position(|t| t.id == id && t.persona == target.id))
+            .or_else(|| self.tabs.iter().rposition(|t| t.persona == target.id));
+        if let Some(idx) = last {
+            self.select(idx);
+            let title = tab_title(&self.tabs[idx]);
+            return format!("switched to {label} ({title})");
+        }
+        if self.open_tab_in(None, &target.id, false, tx) {
+            format!("switched to {label}")
+        } else {
+            "error: couldn't open a tab".into()
         }
     }
 
@@ -621,7 +733,7 @@ impl Ui {
         self.active = index;
         let id = self.tabs[index].id;
         let pid = self.persona(&self.tabs[index].persona).id.clone();
-        self.last_tab_per_persona.insert(pid, id);
+        self.last_tab.insert(pid, id);
         if self.tabs[index].persona != self.favorites_of {
             self.refresh_favorites();
         }
@@ -655,6 +767,12 @@ impl Ui {
         let closed = self.tabs.remove(index);
         if self.tab_drag.is_some_and(|g| g.id == closed.id) {
             self.tab_drag = None;
+        }
+        {
+            let mut pending = self.shared.pending_fill.lock().unwrap();
+            if pending.as_ref().is_some_and(|p| p.tab_id == closed.id) {
+                *pending = None;
+            }
         }
         web::remove(closed.id);
         if closed.capture.microphone {
@@ -750,7 +868,12 @@ impl Ui {
 
     /// Publishes the tabs to the agent.
     pub fn sync_tabs(&mut self) {
-        *self.shared.tabs.lock().unwrap() = (self.tabs.iter().map(|t| (t.title.clone(), t.url.clone())).collect(), self.active);
+        let list = self
+            .tabs
+            .iter()
+            .map(|t| agent::TabInfo { title: t.title.clone(), url: t.url.clone(), persona: self.persona(&t.persona).label() })
+            .collect();
+        *self.shared.tabs.lock().unwrap() = (list, self.active);
     }
 
     /// Opens `url` in the active tab and gives the page the keys (a choice the user made).
@@ -1411,6 +1534,7 @@ impl Ui {
 
     fn cancel(&mut self) {
         self.shared.cancel.store(true, Ordering::Relaxed);
+        self.shared.pending_fill.lock().unwrap().take();
         // Stop answers a skill waiting for a yes, too.
         let dropped = self.shared.memory.lock().unwrap().answer(false);
         if let Some(d) = dropped {
@@ -1563,26 +1687,136 @@ impl Ui {
 
     /// The assistant's fill: reads the accounts saved for the active tab's site off the UI thread
     /// (the Keychain or Bitwarden Touch ID may ask the user), then fills the tab's persona's one
-    /// (`username` picks among several). It never crosses personas: a login saved only elsewhere is
-    /// reported, not filled.
-    pub fn fill_login(&mut self, username: Option<String>, reply: Sender<String>) {
+    /// (`account` picks among several). Crossing personas (`persona` != tab's) or `require_confirm`
+    /// never fills on its own: it stores a `PendingFill` and returns `NeedsConfirmation` so only
+    /// the user's next words or click can confirm it.
+    pub fn fill_login(&mut self, persona_name: Option<String>, account: Option<String>, require_confirm: bool, reply: Sender<agent::FillOutcome>) {
         let Some(t) = self.active_tab() else { return };
         if t.loading() {
-            let _ = reply.send("error: the page is still loading; try again once it has loaded".into());
+            let _ = reply.send(agent::FillOutcome::Message("error: the page is still loading; try again once it has loaded".into()));
             return;
         }
-        let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
+        let own_id = self.persona(&t.persona).id.clone();
+        let target_id = match persona_name.as_deref() {
+            Some(name) => match self.persona_by_name(name) {
+                Some(p) => p.id.clone(),
+                None => {
+                    let _ = reply.send(agent::FillOutcome::Message(format!("error: there is no persona “{name}”")));
+                    return;
+                }
+            },
+            None => own_id.clone(),
+        };
+        let (tab, url) = (t.id, t.url.clone());
         let (shared, known, names) = (self.shared.clone(), self.persona_ids(), self.persona_names());
         std::thread::spawn(move || {
-            let outcome = crate::bitwarden::manager().lookup_for_fill(&url, &persona, &known);
-            let accounts = outcome.accounts;
-            let plan = fill::plan(&accounts, &persona, username.as_deref());
-            match plan {
-                fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, reply),
-                // What only the model reads stays in English, like its other tool results.
+            let (accounts, bw_error, persona_uses_bitwarden) =
+                if require_confirm && matches!(crate::bitwarden::manager().persona_lock_state(&target_id), Some(crate::bitwarden::LockState::Locked)) {
+                    let accounts = vault::find_keychain_only(&url).into_iter().filter(|a| known.contains(&a.persona)).collect();
+                    (accounts, None, true)
+                } else {
+                    let outcome = crate::bitwarden::manager().lookup_for_fill(&url, &target_id, &known);
+                    (outcome.accounts, outcome.bw_error, outcome.persona_uses_bitwarden)
+                };
+            let crossing = target_id != own_id;
+            let list_choices = |several: &[vault::Account]| {
+                several.iter().map(|a| format!("{} ({})", fill::account_name(a), a.source)).collect::<Vec<_>>().join(", ")
+            };
+            let own_label = names(&own_id);
+            let target_label = names(&target_id);
+            let nothing_msg = |label: &str, bw_error: Option<crate::bitwarden::BwError>| -> String {
+                if let Some(err) = bw_error {
+                    match err {
+                        crate::bitwarden::BwError::SessionExpired => {
+                            "error: Bitwarden needs your master password again. Tell the user to unlock Bitwarden in Settings → Passwords (never ask for the master password aloud).".to_owned()
+                        }
+                        other => format!("error: {}", other.user_message()),
+                    }
+                } else if let Some(acct_name) = account.as_deref() {
+                    format!("no saved account named {acct_name} in {label} for this site")
+                } else if persona_uses_bitwarden && url.starts_with("https://") {
+                    tr_with("bw.fill.none", &[("persona", &label)])
+                } else if crossing {
+                    format!("no saved login in {label} for {}", library::host(&url))
+                } else {
+                    tr_with("fill.none", &[("site", &library::host(&url))])
+                }
+            };
+            if crossing {
+                match fill::plan(&accounts, &target_id, account.as_deref()) {
+                    fill::Plan::Fill(acct) => {
+                        let acct_label = fill::account_name(&acct);
+                        let question = tr_with("fill.cross_ask", &[("persona", &target_label), ("account", &acct_label), ("here", &own_label)]);
+                        *shared.pending_fill.lock().unwrap() = Some(fill::PendingFill {
+                            tab_id: tab,
+                            tab_persona: own_id,
+                            account: acct,
+                            their_label: target_label.clone(),
+                            here_label: own_label.clone(),
+                            crossing: true,
+                        });
+                        if reply
+                            .send(agent::FillOutcome::NeedsConfirmation {
+                                question,
+                                reply: format!("needs confirmation: asked the user before using the {target_label} login {acct_label} in this {own_label} tab"),
+                            })
+                            .is_err()
+                        {
+                            *shared.pending_fill.lock().unwrap() = None;
+                        }
+                    }
+                    fill::Plan::Choose(_) if require_confirm => {
+                        let _ = reply.send(agent::FillOutcome::Message("error: the user didn't ask to sign in or fill a password".into()));
+                    }
+                    fill::Plan::Choose(several) => {
+                        let _ = reply.send(agent::FillOutcome::Choose(format!(
+                            "several logins match in {target_label}: {}. Ask the user on screen and aloud (ask with speak=true) which one, then call fill_login again with persona and account.",
+                            list_choices(&several)
+                        )));
+                    }
+                    fill::Plan::Nothing | fill::Plan::Elsewhere(_) => {
+                        let _ = reply.send(agent::FillOutcome::Message(nothing_msg(&target_label, bw_error)));
+                    }
+                }
+                return;
+            }
+            match fill::plan(&accounts, &own_id, account.as_deref()) {
+                fill::Plan::Fill(acct) if require_confirm => {
+                    let acct_label = fill::account_name(&acct);
+                    let question = tr_with("fill.confirm_ask", &[("persona", &own_label), ("account", &acct_label)]);
+                    *shared.pending_fill.lock().unwrap() = Some(fill::PendingFill {
+                        tab_id: tab,
+                        tab_persona: own_id,
+                        account: acct,
+                        their_label: own_label.clone(),
+                        here_label: own_label,
+                        crossing: false,
+                    });
+                    if reply
+                        .send(agent::FillOutcome::NeedsConfirmation {
+                            question,
+                            reply: format!("needs confirmation: the user didn't ask to fill a password; waiting for their confirmation for {acct_label}"),
+                        })
+                        .is_err()
+                    {
+                        *shared.pending_fill.lock().unwrap() = None;
+                    }
+                }
+                fill::Plan::Fill(acct) => {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    reveal_and_fill(shared, tab, acct, None, tx);
+                    if let Ok(msg) = rx.recv_timeout(Duration::from_secs(30)) {
+                        let _ = reply.send(agent::FillOutcome::Message(msg));
+                    }
+                }
+                fill::Plan::Choose(_) if require_confirm => {
+                    let _ = reply.send(agent::FillOutcome::Message("error: the user didn't ask to sign in or fill a password".into()));
+                }
                 fill::Plan::Choose(several) => {
-                    let list = several.iter().map(fill::account_name).collect::<Vec<_>>().join(", ");
-                    let _ = reply.send(format!("several accounts are saved for this site in {}: {list}. Call fill_login again with the username the user wants.", names(&persona)));
+                    let _ = reply.send(agent::FillOutcome::Choose(format!(
+                        "several logins match in {own_label}: {}. Ask the user on screen and aloud (ask with speak=true) which one, then call fill_login again with account.",
+                        list_choices(&several)
+                    )));
                 }
                 fill::Plan::Elsewhere(others) => {
                     let mut where_: Vec<String> = Vec::new();
@@ -1591,27 +1825,74 @@ impl Ui {
                             where_.push(name);
                         }
                     }
-                    let _ = reply.send(format!("no {} login for this site; one is saved in {}. Nothing was filled: crossing personas is the user's choice, from the key button in the address bar.", names(&persona), where_.join(", ")));
+                    let _ = reply.send(agent::FillOutcome::Message(format!(
+                        "no {own_label} login for this site; one is saved in {}. Tell the user where it is saved so they can say “sign me in as …” or “use my … password here”.",
+                        where_.join(", ")
+                    )));
                 }
                 fill::Plan::Nothing => {
-                    if let Some(err) = outcome.bw_error {
-                        let msg = match err {
-                            crate::bitwarden::BwError::SessionExpired => {
-                                "error: Bitwarden needs your master password again. Tell the user to unlock Bitwarden in Settings → Passwords (never ask for the master password aloud).".to_owned()
-                            }
-                            other => format!("error: {}", other.user_message()),
-                        };
-                        let _ = reply.send(msg);
-                    } else if username.is_some() {
-                        let _ = reply.send(format!("no saved account named {} in {} for this site", username.unwrap_or_default(), names(&persona)));
-                    } else if outcome.persona_uses_bitwarden && url.starts_with("https://") {
-                        let _ = reply.send(tr_with("bw.fill.none", &[("persona", &names(&persona))]));
-                    } else {
-                        let _ = reply.send(tr_with("fill.none", &[("site", &library::host(&url))]));
-                    }
+                    let _ = reply.send(agent::FillOutcome::Message(nothing_msg(&own_label, bw_error)));
                 }
             }
         });
+    }
+
+    /// Resolves a pending fill confirmation from the user's spoken/typed answer (called by the agent
+    /// before invoking the model).
+    pub fn answer_pending_fill(&mut self, answer: fill::CrossAnswer, reply: Sender<Option<String>>, tx: &mut Tx) {
+        let Some(p) = self.shared.pending_fill.lock().unwrap().take() else {
+            let _ = reply.send(None);
+            return;
+        };
+        match answer {
+            fill::CrossAnswer::Cancel => {
+                let _ = reply.send(Some(tr_with("fill.didnt_fill", &[("account", &fill::account_name(&p.account))])));
+            }
+            fill::CrossAnswer::Open => {
+                if self.active_id() != p.tab_id {
+                    let _ = reply.send(Some("error: the tab changed before reopening".into()));
+                } else if self.reopen_in(&p.account.persona, tx) {
+                    let _ = reply.send(Some(tr_with("persona.reopened_sign_in", &[("persona", &p.their_label)])));
+                } else {
+                    let _ = reply.send(Some("error: couldn't reopen the tab".into()));
+                }
+            }
+            fill::CrossAnswer::FillHere => {
+                if self.active_id() != p.tab_id || self.active_persona() != p.tab_persona {
+                    let _ = reply.send(Some("error: the tab changed before the password was filled".into()));
+                    return;
+                }
+                let (str_tx, str_rx) = std::sync::mpsc::channel();
+                reveal_and_fill(self.shared.clone(), p.tab_id, p.account, p.crossing.then_some(p.here_label), str_tx);
+                std::thread::spawn(move || {
+                    let _ = reply.send(str_rx.recv_timeout(Duration::from_secs(30)).ok());
+                });
+            }
+        }
+    }
+
+    /// Resolves a pending fill confirmation from a button click in the assistant panel.
+    pub fn resolve_pending_fill_ui(&mut self, answer: fill::CrossAnswer, tx: &mut Tx) {
+        let Some(p) = self.shared.pending_fill.lock().unwrap().take() else { return };
+        match answer {
+            fill::CrossAnswer::Cancel => {
+                let msg = tr_with("fill.didnt_fill", &[("account", &fill::account_name(&p.account))]);
+                self.set_status(msg.clone(), Kind::Done, tx);
+                self.add_log(Role::Note, msg, false);
+            }
+            fill::CrossAnswer::Open => {
+                if self.active_id() == p.tab_id && self.reopen_in(&p.account.persona, tx) {
+                    let msg = tr_with("persona.reopened_sign_in", &[("persona", &p.their_label)]);
+                    self.set_status(msg.clone(), Kind::Done, tx);
+                    self.add_log(Role::Done, msg, false);
+                }
+            }
+            fill::CrossAnswer::FillHere => {
+                if self.active_id() == p.tab_id && self.active_persona() == p.tab_persona {
+                    reveal_and_fill(self.shared.clone(), p.tab_id, p.account, p.crossing.then_some(p.here_label), status_reply(&self.shared));
+                }
+            }
+        }
     }
 
     /// Every persona's id, for threads that can't reach `prefs`.
@@ -1736,7 +2017,9 @@ impl Ui {
             return;
         }
         match choice {
-            Cross::Open => self.reopen_in(&account.persona, tx),
+            Cross::Open => {
+                self.reopen_in(&account.persona, tx);
+            }
             Cross::FillHere => {
                 let here = self.persona(&self.active_persona()).label();
                 let pid = account.persona.clone();
@@ -2583,8 +2866,10 @@ fn persona_menu(ui: &mut Ui, tx: &mut Tx) {
         menu = menu.item(rune::PopupItem::new(format!("new:{}", p.id), tr_with("persona.new_tab_in", &[("persona", &p.label())])));
     }
     tx.popup_menu(menu, "persona-chip", |ui: &mut Ui, picked, tx| match picked.and_then(|p| p.split_once(':')) {
-        Some(("switch", id)) => ui.switch_persona(id, tx),
-        Some(("reopen", id)) => ui.reopen_in(id, tx),
+        Some(("switch", id)) => ui.switch_persona_id(id, tx),
+        Some(("reopen", id)) => {
+            ui.reopen_in(id, tx);
+        }
         Some(("new", id)) => {
             ui.open_tab_in(None, id, true, tx);
         }
@@ -2808,7 +3093,7 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
                             .help(a11y)
                             .size(44.0, 24.0)
                             .center()
-                            .on_press_tx(move |ui: &mut Ui, tx| ui.switch_persona(&pid, tx))
+                            .on_press_tx(move |ui: &mut Ui, tx| ui.switch_persona_id(&pid, tx))
                             .child(el().size(24.0, 20.0).radius(6.0).fill(color.alpha(0.16)).center().child(glyph(persona_icon(p), 13.0, ink))),
                     );
                     last_persona = Some(p.id.as_str());
@@ -3013,6 +3298,31 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .child(text(title).font(font(size::SMALL, 500.0)).color(if primary { t.on_accent } else { t.text }))
         };
         log = log.child(row().key("confirm").gap(6.0).child(button("confirm-yes", tr("confirm.yes"), tr("confirm.yes"), true)).child(button("confirm-no", tr("confirm.no"), tr("confirm.no"), false)));
+    }
+    // A cross-persona (or unasked) login fill waiting for your confirmation: click or say it.
+    if ui.log.last().is_some_and(|e| e.role == Role::Ask)
+        && let Some(pending) = ui.shared.pending_fill.lock().unwrap().clone()
+    {
+        let pill = |key: &str, title: String, choice: fill::CrossAnswer, primary: bool| {
+            el().key(key)
+                .role("button")
+                .label(title.clone())
+                .h(26.0)
+                .px(12.0)
+                .radius(13.0)
+                .center()
+                .fill(if primary { t.accent } else { t.hover })
+                .on_press_tx(move |ui: &mut Ui, tx| ui.resolve_pending_fill_ui(choice, tx))
+                .child(text(title).font(font(size::SMALL, 500.0)).color(if primary { t.on_accent } else { t.text }))
+        };
+        let mut choices = row().key("confirm-fill").gap(6.0);
+        if pending.crossing {
+            choices = choices.child(pill("cross-open", tr_with("fill.open_in", &[("persona", &pending.their_label)]), fill::CrossAnswer::Open, true));
+        }
+        choices = choices
+            .child(pill("cross-fill", tr("fill.fill_anyway").into(), fill::CrossAnswer::FillHere, !pending.crossing))
+            .child(pill("cross-cancel", tr("fill.cancel").into(), fill::CrossAnswer::Cancel, false));
+        log = log.child(choices);
     }
     if ui.busy {
         log = log.child(text(tr("status.thinking")).key("thinking").font(font(12.0, 500.0)).color(t.text2).looping(LoopSpec::opacity(1.4, 0.0, 0.35, 1.0)));
@@ -4237,7 +4547,9 @@ mod tests {
         let mut ui = Ui::headless();
         demo_personas(&mut ui);
         let mut r = rt(ui);
-        r.update(|ui, tx| ui.reopen_in(crate::persona::DEFAULT_ID, tx));
+        r.update(|ui, tx| {
+            ui.reopen_in(crate::persona::DEFAULT_ID, tx);
+        });
         assert_eq!(r.state.tabs.len(), 5);
         assert_eq!(r.state.active_id(), 4);
     }
@@ -4281,7 +4593,7 @@ mod tests {
         assert_eq!(r.state.active, 2);
         let (published, active) = r.state.shared.tabs.lock().unwrap().clone();
         assert_eq!((published.len(), active), (3, 2));
-        assert_eq!(published[2].1, "https://en.wikipedia.org/wiki/Lisbon");
+        assert_eq!(published[2].url, "https://en.wikipedia.org/wiki/Lisbon");
     }
 
     #[test]
@@ -4406,5 +4718,67 @@ mod tests {
         r.update(|ui, tx| ui.set_pref("restore_tabs", json!(true), tx));
         assert_eq!(session::Session::load(), Some(after_drag));
         session::clear();
+    }
+
+    #[test]
+    fn switch_persona_returns_to_last_active_tab_and_rejects_unknown_names() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, _| {
+            ui.select(1); // Personal tab 2
+            ui.select(4); // Work tab 5
+        });
+        let mut res = String::new();
+        r.update(|ui, tx| res = ui.switch_persona("Personal", tx));
+        assert!(res.starts_with("switched to Personal"), "{res}");
+        assert_eq!(r.state.active, 1, "returned to Personal's last active tab");
+
+        r.update(|ui, tx| res = ui.switch_persona("work", tx));
+        assert!(res.starts_with("switched to Work"), "{res}");
+        assert_eq!(r.state.active, 4, "returned to Work's last active tab (case-insensitive)");
+
+        r.update(|ui, tx| res = ui.switch_persona("Nonexistent", tx));
+        assert!(res.starts_with("error: there is no persona"), "{res}");
+        assert_eq!(r.state.active, 4, "unknown persona never switches or invents one");
+
+        r.update(|ui, tx| res = ui.open_in_persona("Nonexistent", Some("https://example.com".into()), false, tx));
+        assert!(res.starts_with("error: there is no persona"), "{res}");
+    }
+
+    #[test]
+    fn assistant_panel_shows_cross_fill_confirmation_buttons_and_cancel_clears_them() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        ui.prefs.panel = true;
+        let tab_id = ui.active_id();
+        let tab_persona = ui.active_persona();
+        *ui.shared.pending_fill.lock().unwrap() = Some(fill::PendingFill {
+            tab_id,
+            tab_persona,
+            account: vault::Account {
+                origin: "https://mail.google.com".into(),
+                username: "you@gmail.com".into(),
+                persona: crate::persona::DEFAULT_ID.into(),
+                source: "Hail Keychain",
+                item_id: None,
+            },
+            their_label: "Personal".into(),
+            here_label: "Work".into(),
+            crossing: true,
+        });
+        ui.add_log(Role::Ask, "Use the Personal login you@gmail.com in this Work tab?".into(), false);
+        let mut r = rt(ui);
+        assert_eq!(label_of(&r, "cross-open"), "Open in Personal");
+        assert_eq!(label_of(&r, "cross-fill"), "Fill Here Anyway");
+        assert_eq!(label_of(&r, "cross-cancel"), "Cancel");
+
+        r.click("cross-cancel");
+        r.frame(0.1);
+        assert!(r.state.shared.pending_fill.lock().unwrap().is_none(), "pending fill cleared");
+        assert!(r.find("cross-fill").is_none(), "buttons dismissed");
+        assert_eq!(r.state.log.last().map(|e| e.text.as_str()), Some("Didn't fill you@gmail.com."));
     }
 }
