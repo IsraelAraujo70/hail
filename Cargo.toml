@@ -52,6 +52,14 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKPreferences", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 is required so wry's WebKitGTK child window can embed inside Rune's window; embedded-fonts
+# provides crisp fallback UI fonts when macOS system fonts aren't installed.
+rune = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39", default-features = false, features = ["dbus", "embedded-fonts", "wayland-csd-title", "x11"] }
+# Same versions wry already links, used to initialize/pump GTK and query WebKitGTK load/focus state.
+gtk = "0.19"
+webkit2gtk = "3.1"
+
 # A plain main on the main thread, where WebKit has to run.
 [[test]]
 name = "page_js"

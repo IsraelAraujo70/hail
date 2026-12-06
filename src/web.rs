@@ -12,7 +12,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use rune::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+#[cfg(target_os = "macos")]
+use rune::raw_window_handle::RawWindowHandle;
+use rune::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
@@ -49,6 +51,36 @@ const _: () = assert!(!std::mem::needs_drop::<Registry>(), "the page registry mu
 
 thread_local! {
     static WEB: Registry = std::mem::ManuallyDrop::new(RefCell::new(Web::default()));
+    // Per-persona WebKitGTK contexts on Linux: kept alive for as long as the process runs (wry
+    // warns dropping a WebContext breaks its views' custom protocols) and Never-dropped for the
+    // same exit-order reason as WEB above.
+    #[cfg(target_os = "linux")]
+    static CONTEXTS: std::mem::ManuallyDrop<RefCell<std::collections::HashMap<String, wry::WebContext>>> =
+        std::mem::ManuallyDrop::new(RefCell::new(std::collections::HashMap::new()));
+}
+
+#[cfg(target_os = "linux")]
+fn persona_data_dir(persona_id: &str) -> std::path::PathBuf {
+    crate::config::dir().join("webkit").join(persona_id)
+}
+
+/// Initializes GTK on the UI thread on Linux before any WebKitGTK view is created.
+#[cfg(target_os = "linux")]
+pub fn init() -> Result<(), String> {
+    gtk::init().map_err(|e| e.to_string())
+}
+
+/// Pumps pending GTK/WebKitGTK events on Linux so pages paint, load and answer JS while Rune owns
+/// the outer event loop. Returns true while GTK is active and needs periodic polling.
+#[cfg(target_os = "linux")]
+pub fn pump() -> bool {
+    if !gtk::is_initialized() {
+        return false;
+    }
+    while gtk::events_pending() {
+        gtk::main_iteration_do(false);
+    }
+    true
 }
 
 struct Raw<'a>(WindowHandle<'a>);
@@ -93,64 +125,83 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
         (w.window.clone(), w.rect, w.radius)
     });
     let window = window.ok_or("the window isn't open yet")?;
-    let mut builder = WebViewBuilder::new();
-    #[cfg(target_os = "macos")]
-    if let Some(store) = persona.store() {
-        use wry::WebViewBuilderExtDarwin;
-        builder = builder.with_data_store_identifier(store);
-    }
-    if !passkeys_allowed() {
-        builder = builder.with_initialization_script_for_main_only(NO_PASSKEYS, false);
-    }
-    let builder = builder
-        .with_bounds(bounds(rect))
-        .with_url(url)
-        .with_user_agent(crate::USER_AGENT)
-        .with_back_forward_navigation_gestures(true)
-        .with_devtools(true)
-        .with_visible(false)
-        // media.rs answers camera and microphone requests in front of wry's delegate; should that
-        // ever be skipped, wry refuses them instead of granting (its default with no handler).
-        .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1, &p_start))
-        .with_on_page_load_handler(move |ev, url| {
-            let finished = matches!(ev, PageLoadEvent::Finished);
-            a1.update(move |ui, tx| ui.page_load(id, url, finished, tx));
-        })
-        .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
-        // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
-        // start page may: any other page could otherwise talk to the assistant as the user.
-        .with_navigation_handler(move |url| match crate::command_link(&url) {
-            Some(text) => {
-                // The assistant clicking a chip (it reads the start page too) would ask itself again.
-                let from_start = current_url(id).is_some_and(|u| u.starts_with(crate::START));
-                if from_start && !s2.working.load(std::sync::atomic::Ordering::Relaxed) {
-                    crate::request(&s2, &text, false);
-                }
-                false
-            }
-            None => {
-                // wry reports a load only once the server answers: look for it now, so the load
-                // line shows from the click, as in Safari. Nothing shows yet, so no redraw: the
-                // poll it asks for does the rest.
-                a_watch.update_if(move |ui, tx| {
-                    ui.watch_load(id, tx);
+    let build = |mut builder: WebViewBuilder<'_>, register_vb: bool| -> Result<WebView, String> {
+        if !passkeys_allowed() {
+            builder = builder.with_initialization_script_for_main_only(NO_PASSKEYS, false);
+        }
+        if register_vb {
+            builder = builder.with_custom_protocol("vb".into(), move |_, _req| crate::start_page(&s1, &p_start));
+        }
+        let builder = builder
+            .with_bounds(bounds(rect))
+            .with_url(url)
+            .with_user_agent(crate::USER_AGENT)
+            .with_back_forward_navigation_gestures(true)
+            .with_devtools(true)
+            .with_visible(false)
+            // media.rs answers camera and microphone requests in front of wry's delegate; should that
+            // ever be skipped, wry refuses them instead of granting (its default with no handler).
+            .with_permission_handler(|_| wry::PermissionResponse::Deny)
+            .with_on_page_load_handler(move |ev, url| {
+                let finished = matches!(ev, PageLoadEvent::Finished);
+                a1.update(move |ui, tx| ui.page_load(id, url, finished, tx));
+            })
+            .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
+            // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
+            // start page may: any other page could otherwise talk to the assistant as the user.
+            .with_navigation_handler(move |url| match crate::command_link(&url) {
+                Some(text) => {
+                    // The assistant clicking a chip (it reads the start page too) would ask itself again.
+                    let from_start = current_url(id).is_some_and(|u| u.starts_with(crate::START));
+                    if from_start && !s2.working.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::request(&s2, &text, false);
+                    }
                     false
-                });
-                true
-            }
-        })
-        // Links that ask for a new window open in a new tab (web pages only), in the opener's persona.
-        .with_new_window_req_handler(move |url, _| {
-            if let Some(url) = agent::web_url(&url) {
-                let persona = p_open.clone();
-                a3.update(move |ui, tx| {
-                    ui.open_tab_in(Some(url), &persona, false, tx);
-                });
-            }
-            NewWindowResponse::Deny
+                }
+                None => {
+                    // wry reports a load only once the server answers: look for it now, so the load
+                    // line shows from the click, as in Safari. Nothing shows yet, so no redraw: the
+                    // poll it asks for does the rest.
+                    a_watch.update_if(move |ui, tx| {
+                        ui.watch_load(id, tx);
+                        false
+                    });
+                    true
+                }
+            })
+            // Links that ask for a new window open in a new tab (web pages only), in the opener's persona.
+            .with_new_window_req_handler(move |url, _| {
+                if let Some(url) = agent::web_url(&url) {
+                    let persona = p_open.clone();
+                    a3.update(move |ui, tx| {
+                        ui.open_tab_in(Some(url), &persona, false, tx);
+                    });
+                }
+                NewWindowResponse::Deny
+            });
+        window.with_raw_handle(|h| builder.build_as_child(&Raw(h)))?.map_err(|e| e.to_string())
+    };
+    #[cfg(target_os = "linux")]
+    let view = CONTEXTS.with(|ctxs| {
+        let mut ctxs = ctxs.borrow_mut();
+        let ctx = ctxs.entry(persona.id.clone()).or_insert_with(|| {
+            let dir = persona_data_dir(&persona.id);
+            let _ = std::fs::create_dir_all(&dir);
+            wry::WebContext::new(Some(dir))
         });
-    let view = window.with_raw_handle(|h| builder.build_as_child(&Raw(h)))?.map_err(|e| e.to_string())?;
+        let register_vb = !ctx.is_custom_protocol_registered("vb");
+        build(WebViewBuilder::new_with_web_context(ctx), register_vb)
+    })?;
+    #[cfg(not(target_os = "linux"))]
+    let view = {
+        let mut builder = WebViewBuilder::new();
+        #[cfg(target_os = "macos")]
+        if let Some(store) = persona.store() {
+            use wry::WebViewBuilderExtDarwin;
+            builder = builder.with_data_store_identifier(store);
+        }
+        build(builder, true)?
+    };
     round_corners(&view, radius);
     paint_while_covered(&view);
     #[cfg(target_os = "macos")]
@@ -174,7 +225,16 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
 pub fn clear_store(persona: &crate::persona::Persona, done: impl FnOnce(bool) + 'static) {
     #[cfg(target_os = "macos")]
     crate::webkit_store::clear(persona.store(), done);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        CONTEXTS.with(|ctxs| {
+            ctxs.borrow_mut().remove(&persona.id);
+        });
+        let dir = persona_data_dir(&persona.id);
+        let ok = !dir.exists() || std::fs::remove_dir_all(&dir).is_ok();
+        done(ok);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = persona;
         done(false);
@@ -189,7 +249,17 @@ pub fn delete_store(store: [u8; 16], done: impl FnOnce(bool) + Send + 'static) {
         use wry::WebViewExtDarwin;
         <WebView as WebViewExtDarwin>::remove_data_store(&store, move |r| done(r.is_ok()));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let id: String = store.iter().map(|b| format!("{b:02x}")).collect();
+        CONTEXTS.with(|ctxs| {
+            ctxs.borrow_mut().remove(&id);
+        });
+        let dir = persona_data_dir(&id);
+        let ok = !dir.exists() || std::fs::remove_dir_all(&dir).is_ok();
+        done(ok);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = store;
         done(false);
@@ -331,7 +401,16 @@ pub fn progress(id: u64) -> Option<(bool, f64)> {
             unsafe { (objc2::msg_send![&*wk, isLoading], objc2::msg_send![&*wk, estimatedProgress]) }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        use wry::WebViewExtUnix;
+        with(id, |view| {
+            let wk = view.webview();
+            (wk.is_loading(), wk.estimated_load_progress())
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = id;
         None
@@ -382,6 +461,12 @@ pub fn focus_chrome() {
             }
         });
     });
+    #[cfg(target_os = "linux")]
+    WEB.with(|w| {
+        if let Some(window) = &w.borrow().window {
+            window.focus();
+        }
+    });
 }
 
 /// Whether the keyboard is in the active page rather than in Rune's view (a click on the page
@@ -402,7 +487,17 @@ pub fn page_has_focus() -> bool {
             }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt;
+        use wry::WebViewExtUnix;
+        WEB.with(|w| {
+            let w = w.borrow();
+            let Some(page) = w.views.iter().find(|p| p.id == w.active) else { return false };
+            page.view.webview().has_focus()
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     false
 }
 

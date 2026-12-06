@@ -697,6 +697,10 @@ fn main() {
         // SAFETY: set before any other thread starts (GPU prewarm and the history saver come later).
         unsafe { std::env::set_var("VOICE_BROWSER_SIMULATING", "1") };
     }
+    #[cfg(target_os = "linux")]
+    if !headless {
+        init_linux_gui();
+    }
     rune::prewarm_gpu();
 
     let config = Config::load();
@@ -749,7 +753,7 @@ fn main() {
         .args(rune_args)
         .color_scheme(scheme)
         .titlebar(Titlebar::new(ui::TOOLBAR_H).traffic_lights(20.0, 19.0))
-        .window_options(WindowOptions { transparent: true, ..Default::default() })
+        .window_options(WindowOptions { transparent: cfg!(target_os = "macos"), ..Default::default() })
         .macos_window(MacWindowOptions::default())
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
         .on_open_url(open_link)
@@ -844,6 +848,32 @@ fn main() {
         }
     })
     .run();
+}
+
+/// Prepares the process environment and initializes GTK on Linux before any worker thread starts.
+///
+/// wry's `build_as_child` only embeds WebKitGTK into an X11 window (`RawWindowHandle::Xlib`), so
+/// when an X11/XWayland `DISPLAY` is available we align both Rune (winit) and GTK on X11. When no
+/// `/dev/dri` GPU node exists (software rendering / headless Xvfb), disabling WebKitGTK's DMA-BUF
+/// renderer avoids blank frames and compositor crashes.
+#[cfg(target_os = "linux")]
+fn init_linux_gui() {
+    // SAFETY: called on the main thread at startup before any background threads are spawned.
+    unsafe {
+        if std::env::var_os("GDK_BACKEND").is_none() {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
+        if std::env::var_os("DISPLAY").is_some() {
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("WAYLAND_SOCKET");
+        }
+        if !std::path::Path::new("/dev/dri").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+    if let Err(e) = web::init() {
+        eprintln!("hail: GTK initialization failed: {e}");
+    }
 }
 
 #[cfg(test)]

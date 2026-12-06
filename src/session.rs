@@ -116,11 +116,21 @@ pub fn clear_at(path: &Path) {
 /// first of those becomes active, so clicking a link doesn't discard the previous session.
 pub fn startup_tabs(
     cli_urls: Vec<String>,
-    launch_urls: Vec<String>,
+    mut launch_urls: Vec<String>,
     restore_tabs: bool,
     simulating: bool,
     saved: Option<Session>,
 ) -> (Vec<String>, usize) {
+    // On Linux Rune's `on_open_url` also delivers URL arguments from argv at launch, so drop one
+    // matching launch URL per CLI URL to avoid opening every command-line tab twice. Compare as
+    // parsed URLs too because `agent::normalize_url` keeps `"https://example.com"` while
+    // `web_link` canonicalizes it to `"https://example.com/"`.
+    let same_url = |a: &str, b: &str| a == b || url::Url::parse(a).ok().zip(url::Url::parse(b).ok()).is_some_and(|(x, y)| x == y);
+    for u in &cli_urls {
+        if let Some(i) = launch_urls.iter().position(|l| same_url(l, u)) {
+            launch_urls.remove(i);
+        }
+    }
     let mut extra = cli_urls;
     extra.extend(launch_urls);
     if !simulating && restore_tabs {
@@ -147,6 +157,19 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         crate::config::dir().join(format!("test-session-{name}.json"))
+    }
+
+    #[test]
+    fn duplicate_cli_and_launch_urls_open_once() {
+        let (tabs, active) = startup_tabs(
+            vec!["https://a.example".into(), "https://b.example/path".into()],
+            vec!["https://a.example/".into(), "https://b.example/path".into()],
+            true,
+            false,
+            None,
+        );
+        assert_eq!(tabs, vec!["https://a.example", "https://b.example/path"]);
+        assert_eq!(active, 0);
     }
 
     #[test]

@@ -1743,6 +1743,10 @@ fn fill_error(page_said: &str) -> &'static str {
 /// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
 /// a Rune field (Rune never sees a click on the page).
 pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
+    #[cfg(target_os = "linux")]
+    if web::pump() {
+        tx.wake_after(Duration::from_millis(16));
+    }
     let mut changed = ui.track_loads(tx);
     if let Hud::Answer { until: Some(u), .. } = ui.hud
         && tx.clock() >= u
@@ -1906,6 +1910,7 @@ fn divider(t: &Theme) -> El {
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), &ui.prefs.accent, cx.accent());
+    let chrome = cx.chrome_insets();
     let p = &ui.prefs;
     let side = p.layout == "side";
     let rail = side && !p.sidebar;
@@ -1914,7 +1919,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let mut middle = col().key("middle").grow(1.0).min_w(0.0).h_full();
     if !rail {
-        middle = middle.child(toolbar(ui, &t, sidebar_open, panel));
+        middle = middle.child(toolbar(ui, &t, sidebar_open, panel, chrome));
     }
     // The sidebar lists the tabs itself, so the strip only shows while it's closed.
     if !sidebar_open && ui.tabs.len() > 1 {
@@ -1931,14 +1936,14 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
 
     let mut pages = row().key("pages").grow(1.0).min_h(0.0).w_full();
     if sidebar_open {
-        pages = pages.child(sidebar(ui, &t, rail)).child(sidebar_edge());
+        pages = pages.child(sidebar(ui, &t, rail, chrome)).child(sidebar_edge());
     }
     pages = pages.child(middle);
     // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it. The
     // tree keeps one shape either way, so a drag of the sidebar's edge goes on across a fold.
     let mut main = col().key("main").grow(1.0).min_w(0.0).h_full();
     if rail {
-        main = main.child(toolbar(ui, &t, false, panel));
+        main = main.child(toolbar(ui, &t, false, panel, chrome));
     }
     let main = main.child(pages);
     // The assistant panel runs the window's full height, beside everything else.
@@ -1949,23 +1954,37 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .window_fill(&t, cx.system_reduced_transparency())
         .child(main.grow(1.0).min_w(0.0));
     if panel {
-        root = root.child(assistant(ui, &t));
+        root = root.child(assistant(ui, &t, chrome));
     }
     root
 }
 
 // ── Toolbar ──────────────────────────────────────────────────────────────────
 
-fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool) -> El {
+fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool, chrome: rune::ChromeInsets) -> El {
     let side = ui.prefs.layout == "side";
+    let pl = if sidebar_shown {
+        12.0
+    } else if cfg!(target_os = "macos") {
+        90.0
+    } else {
+        12.0 + chrome.leading
+    };
+    let pr = if panel {
+        8.0
+    } else if cfg!(target_os = "macos") {
+        10.0
+    } else {
+        10.0 + chrome.trailing
+    };
     let mut bar = row()
         .key("toolbar")
         .h(TOOLBAR_H)
         .w_full()
         .center_y()
         .gap(8.0)
-        .pl(if sidebar_shown { 12.0 } else { 90.0 })
-        .pr(if panel { 8.0 } else { 10.0 })
+        .pl(pl)
+        .pr(pr)
         .window_drag();
     if !sidebar_shown {
         let help = if side { tr("toolbar.expand_sidebar") } else { tr("toolbar.show_sidebar") };
@@ -2453,12 +2472,13 @@ fn sheet(t: &Theme, key: &str) -> El {
         .clip_rounded(16.0)
 }
 
-fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
+fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
     let side = ui.prefs.layout == "side";
     let mut s = sheet(t, "sheet");
     if !rail {
         let help = if side { tr("sidebar.collapse") } else { tr("sidebar.hide") };
-        s = s.child(row().key("sb-head").h(36.0).w_full().pl(78.0).pr(8.0).center_y().window_drag().child(spacer()).child(tool_button(
+        let head_pl = if cfg!(target_os = "macos") { 78.0 } else { 12.0 + chrome.leading };
+        s = s.child(row().key("sb-head").h(36.0).w_full().pl(head_pl).pr(8.0).center_y().window_drag().child(spacer()).child(tool_button(
             t,
             "sb-toggle",
             &icons::SIDEBAR,
@@ -2628,16 +2648,17 @@ fn vtab(ui: &Ui, t: &Theme, tab: &Tab, active: bool, rail: bool) -> El {
 
 // ── Assistant panel ──────────────────────────────────────────────────────────
 
-fn assistant(ui: &Ui, t: &Theme) -> El {
+fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     let tab = ui.active_tab().cloned().unwrap_or_default();
     let looking = if is_start(&tab.url) { tr("panel.on_start").to_owned() } else { tr_with("panel.looking", &[("host", &host_of(&tab.url))]) };
+    let head_pr = if cfg!(target_os = "macos") { 10.0 } else { 10.0 + chrome.trailing };
     let head = row()
         .key("p-head")
         .h(44.0)
         .w_full()
         .gap(10.0)
         .pl(14.0)
-        .pr(10.0)
+        .pr(head_pr)
         .center_y()
         .border_sides([0.0, 0.0, 0.5, 0.0], t.sep)
         .window_drag()

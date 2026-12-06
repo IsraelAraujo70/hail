@@ -227,7 +227,7 @@ impl SettingsUi {
 pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
     SharedWindowSpec::new("settings", ui.settings.pane.name(), (700.0, 560.0), view)
         .titlebar(Titlebar::new(28.0))
-        .options(WindowOptions { transparent: true, resizable: false, ..Default::default() })
+        .options(WindowOptions { transparent: cfg!(target_os = "macos"), resizable: false, ..Default::default() })
         .color_scheme(crate::color_scheme(&ui.prefs.theme))
         .fit_content_height()
         .on_key_capture(record_key)
