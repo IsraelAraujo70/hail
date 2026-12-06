@@ -1,18 +1,18 @@
 name: Release
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Test version (0.x.y-rc.N)'
-        required: true
+        description: 'Release version (e.g. 0.2.0 or 0.2.0-rc.1; leave blank for next patch)'
+        required: false
         type: string
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('voice-browser-validate-{0}', github.event.pull_request.number) || (github.ref != 'refs/heads/main' && format('voice-browser-test-{0}', github.ref)) || 'voice-browser-release' }}
+  group: ${{ format('voice-browser-release-{0}', github.ref) }}
   cancel-in-progress: false
 jobs:
   version:
@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
       - id: version
         env:
-          RELEASE_VERSION: ${{ inputs.version || (github.ref != 'refs/heads/main' && format('0.1.1-rc.{0}', github.run_number)) || '' }}
+          RELEASE_VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: echo "version=$(python3 scripts/release-version.py)" >> "$GITHUB_OUTPUT"
   macos:
     needs: version
@@ -76,7 +76,6 @@ jobs:
           keychain="$RUNNER_TEMP/vb-signing.keychain-db"
           if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
   publish:
-    if: github.event_name != 'pull_request'
     needs: [version, macos]
     runs-on: ubuntu-24.04
     permissions:
@@ -91,13 +90,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           args=()
           if [[ "$VERSION" == *-rc.* ]]; then args+=(--prerelease); fi
+          if [[ "$REF_TYPE" != "tag" ]]; then args+=(--target "$GITHUB_SHA"); fi
           # The updater reads `minimum-macos:` from the notes and skips a release the running macOS
           # can't launch (src/updater.rs, minimum_macos). GitHub puts --notes before the generated ones.
           minimum=$(sed -n 's:.*<key>LSMinimumSystemVersion</key><string>\([0-9.]*\)</string>.*:\1:p' packaging/Info.plist)
           test -n "$minimum"
           notes=$(printf 'Requires macOS %s or later.\n<!-- minimum-macos: %s -->' "$minimum" "$minimum")
           # Voice-Browser-macOS.zip is what installs from before the rename update from; keep publishing it.
-          gh release create "v$VERSION" dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Hail $VERSION" --notes "$notes" --generate-notes "${args[@]}"
+          gh release create "v$VERSION" dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip --title "Hail $VERSION" --notes "$notes" --generate-notes "${args[@]}"

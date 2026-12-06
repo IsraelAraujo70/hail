@@ -2,7 +2,7 @@
 """Release versions.
 
   release-version.py          print the next patch release (above Cargo.toml and every v* tag),
-                              or validate RELEASE_VERSION when set (test prereleases: 0.x.y-rc.N)
+                              or validate RELEASE_VERSION when set (e.g. v0.2.0, 0.2.0, 0.2.0-rc.1)
   release-version.py set X    write X into Cargo.toml and Cargo.lock (so `cargo --locked` still passes)
 """
 import os
@@ -13,10 +13,11 @@ from pathlib import Path
 
 
 def version():
-    requested = os.environ.get('RELEASE_VERSION', '')
+    requested = os.environ.get('RELEASE_VERSION', '').strip()
     if requested:
-        if not re.fullmatch(r'0\.\d+\.\d+-rc\.\d+', requested):
-            raise SystemExit('Manual releases must be 0.x.y-rc.N')
+        requested = requested.removeprefix('v')
+        if not re.fullmatch(r'\d+\.\d+\.\d+(-rc\.\d+)?', requested):
+            raise SystemExit(f'Invalid release version: {requested!r} (expected X.Y.Z or X.Y.Z-rc.N)')
         return requested
     tags = subprocess.check_output(['git', 'tag', '--list', 'v*'], text=True)
     versions = [tuple(map(int, match.groups())) for tag in tags.splitlines()
