@@ -11,6 +11,9 @@ use crate::START;
 pub struct Session {
     pub tabs: Vec<String>,
     pub active: usize,
+    /// Each tab's persona id, by position. Empty in sessions saved before personas: those tabs
+    /// reopen in the first persona.
+    pub personas: Vec<String>,
 }
 
 /// Only web pages and the Start Page belong in a restored session (never internal command links or
@@ -34,14 +37,21 @@ impl Session {
     /// Builds a clean session from open tab URLs and the active index, dropping anything that
     /// shouldn't be restored and keeping `active` on the same tab.
     pub fn from_tabs<'a>(urls: impl IntoIterator<Item = &'a str>, active: usize) -> Self {
+        Self { personas: Vec::new(), ..Self::from_entries(urls.into_iter().map(|u| (u, "")), active) }
+    }
+
+    /// [`from_tabs`](Self::from_tabs) for tabs with their persona ids, kept in step with the URLs.
+    pub fn from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>, active: usize) -> Self {
         let mut tabs = Vec::new();
+        let mut personas = Vec::new();
         let mut mapped_active = 0;
-        for (i, u) in urls.into_iter().enumerate() {
+        for (i, (u, persona)) in entries.into_iter().enumerate() {
             if let Some(clean) = restorable(u) {
                 if i <= active {
                     mapped_active = tabs.len();
                 }
                 tabs.push(clean);
+                personas.push(persona.to_owned());
             }
         }
         if tabs.is_empty() {
@@ -49,7 +59,16 @@ impl Session {
         } else {
             mapped_active = mapped_active.min(tabs.len() - 1);
         }
-        Self { tabs, active: mapped_active }
+        // A session with no persona on any tab reads the same as one saved before personas.
+        if personas.iter().all(String::is_empty) {
+            personas.clear();
+        }
+        Self { tabs, active: mapped_active, personas }
+    }
+
+    /// The persona id saved for tab `i`, if the session has one.
+    pub fn persona(&self, i: usize) -> Option<&str> {
+        self.personas.get(i).map(String::as_str).filter(|p| !p.is_empty())
     }
 
     pub fn load() -> Option<Self> {
@@ -59,7 +78,8 @@ impl Session {
     pub fn load_from(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
         let parsed: Self = serde_json::from_str(&raw).ok()?;
-        let clean = Self::from_tabs(parsed.tabs.iter().map(String::as_str), parsed.active);
+        let persona = |i: usize| parsed.personas.get(i).map_or("", String::as_str);
+        let clean = Self::from_entries(parsed.tabs.iter().enumerate().map(|(i, u)| (u.as_str(), persona(i))), parsed.active);
         (!clean.tabs.is_empty()).then_some(clean)
     }
 
@@ -146,12 +166,27 @@ mod tests {
     }
 
     #[test]
+    fn personas_stay_with_their_tabs_and_old_sessions_still_load() {
+        let s = Session::from_entries([("https://work.test/", "w"), ("file:///etc/passwd", "w"), ("https://home.test/", "p")], 2);
+        assert_eq!((s.tabs.len(), s.persona(0), s.persona(1), s.active), (2, Some("w"), Some("p"), 1), "a dropped tab takes its persona with it");
+
+        let path = scratch("personas");
+        s.save_to(&path).unwrap();
+        assert_eq!(Session::load_from(&path).unwrap().persona(1), Some("p"));
+
+        // Saved before personas existed: every tab reopens in the first persona.
+        std::fs::write(&path, r#"{"tabs":["https://a.test/"],"active":0}"#).unwrap();
+        assert_eq!(Session::load_from(&path).unwrap().persona(0), None);
+        clear_at(&path);
+    }
+
+    #[test]
     fn session_round_trips_and_clears_on_disk() {
         let path = scratch("roundtrip");
         clear_at(&path);
         assert_eq!(Session::load_from(&path), None);
 
-        let s = Session { tabs: vec!["https://a.test/".into(), "https://b.test/".into()], active: 1 };
+        let s = Session { tabs: vec!["https://a.test/".into(), "https://b.test/".into()], active: 1, personas: vec![] };
         s.save_to(&path).unwrap();
         #[cfg(unix)]
         {
@@ -169,6 +204,7 @@ mod tests {
         let saved = Some(Session {
             tabs: vec!["https://a.test/".into(), "https://b.test/".into(), "https://c.test/".into()],
             active: 1,
+            personas: vec![],
         });
 
         // Normal launch with restore enabled: restores saved tabs and active index.
@@ -196,7 +232,7 @@ mod tests {
         );
 
         // Out-of-bounds saved active index is clamped safely.
-        let bad_active = Some(Session { tabs: vec!["https://a.test/".into()], active: 99 });
+        let bad_active = Some(Session { tabs: vec!["https://a.test/".into()], active: 99, personas: vec![] });
         assert_eq!(startup_tabs(vec![], vec![], true, false, bad_active), (vec!["https://a.test/".into()], 0));
     }
 }

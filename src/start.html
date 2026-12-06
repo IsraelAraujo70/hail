@@ -38,6 +38,7 @@
   @media (prefers-reduced-motion: reduce) { .skipper .fig, .skipper .eyes { animation: none; } }
   .card h3 { font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
   .card p { color: var(--text-2); font-size: 12px; }
+  .card .persona { font-size: 12px; font-weight: 600; letter-spacing: .2px; color: var(--text-2); }
   .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 2px; }
   .chip { height: 28px; padding: 0 12px; border-radius: 14px; display: inline-flex; align-items: center; font-size: 13px; color: var(--text); text-decoration: none;
     background: var(--card); box-shadow: inset 0 0 0 .5px var(--edge); }
@@ -78,6 +79,7 @@
           </g>
         </g>
       </svg></div>
+      <p class="persona" id="persona" hidden></p>
       <h3 id="where"></h3>
       <div class="chips" id="chips"></div>
       <p id="tip"></p>
@@ -133,6 +135,8 @@ function fit(img) { img.className = img.naturalWidth >= 96 ? '' : 'small'; }
 const T = DATA.t;
 document.getElementById('skipper').setAttribute('aria-label', T.skipper);
 document.getElementById('where').textContent = T.where_to;
+// With several personas, whose Start Page this is (its favorites and frequent sites are its own).
+if (DATA.persona) Object.assign(document.getElementById('persona'), { textContent: DATA.persona, hidden: false });
 // A chip sends its own words to the assistant as the request.
 document.getElementById('chips').innerHTML = T.chips.map((c) => `<a class="chip" href="vb://command/?q=${encodeURIComponent(c)}">${esc(c)}</a>`).join('');
 document.querySelector('#favorites h2').textContent = T.favorites;

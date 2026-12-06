@@ -57,12 +57,25 @@ pub struct Login {
     pub origin: String,
     pub username: String,
     pub password: String,
+    /// The persona this login belongs to (`persona::Persona::id`). None, as every login saved before
+    /// personas has, means the persona that install became ("Personal", `persona::DEFAULT_ID`), and
+    /// only that one: deleting it never hands such a login to another persona. An older build
+    /// reading the vault ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+}
+
+impl Login {
+    /// The persona this login belongs to.
+    pub fn persona(&self) -> &str {
+        self.persona.as_deref().unwrap_or(crate::persona::DEFAULT_ID)
+    }
 }
 
 // Keeps the password out of `{:?}` output (and so out of logs and failed-assert messages).
 impl std::fmt::Debug for Login {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Login").field("origin", &self.origin).field("username", &self.username).finish_non_exhaustive()
+        f.debug_struct("Login").field("origin", &self.origin).field("username", &self.username).field("persona", &self.persona).finish_non_exhaustive()
     }
 }
 
@@ -362,7 +375,7 @@ fn passwords_at(db: &Path, key: &[u8; 16]) -> Result<(Vec<Login>, usize), String
         .filter_map(|r| {
             let origin = crate::vault::origin_of(&text(r, "origin_url")).or_else(|| crate::vault::origin_of(&text(r, "signon_realm")))?;
             let password = decrypt(key, &from_hex(&text(r, "pw")), None).ok().filter(|p| !p.is_empty())?;
-            Some(Login { origin, username: text(r, "username_value"), password })
+            Some(Login { origin, username: text(r, "username_value"), password, persona: None })
         })
         .collect();
     Ok((logins, rows.len()))

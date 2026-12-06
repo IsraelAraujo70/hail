@@ -94,5 +94,10 @@ jobs:
         run: |
           args=()
           if [[ "$VERSION" == *-rc.* ]]; then args+=(--prerelease); fi
+          # The updater reads `minimum-macos:` from the notes and skips a release the running macOS
+          # can't launch (src/updater.rs, minimum_macos). GitHub puts --notes before the generated ones.
+          minimum=$(sed -n 's:.*<key>LSMinimumSystemVersion</key><string>\([0-9.]*\)</string>.*:\1:p' packaging/Info.plist)
+          test -n "$minimum"
+          notes=$(printf 'Requires macOS %s or later.\n<!-- minimum-macos: %s -->' "$minimum" "$minimum")
           # Voice-Browser-macOS.zip is what installs from before the rename update from; keep publishing it.
-          gh release create "v$VERSION" dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Hail $VERSION" --generate-notes "${args[@]}"
+          gh release create "v$VERSION" dist/Hail-macOS.zip dist/Voice-Browser-macOS.zip --target "$GITHUB_SHA" --title "Hail $VERSION" --notes "$notes" --generate-notes "${args[@]}"

@@ -57,6 +57,40 @@ pub struct Release {
     pub draft: bool,
     pub prerelease: bool,
     pub assets: Vec<Asset>,
+    /// The release notes; the release workflow puts `minimum-macos: X.Y` in them.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// The oldest macOS a release launches on, from the `minimum-macos: 14.0` line the release
+/// workflow writes into its notes (from `LSMinimumSystemVersion`). Releases from before that line
+/// existed all ran on macOS 12.
+fn minimum_macos(release: &Release) -> (u64, u64) {
+    let body = release.body.as_deref().unwrap_or_default();
+    body.lines()
+        .find_map(|line| line.split("minimum-macos:").nth(1))
+        .and_then(|v| {
+            let v = v.trim().trim_end_matches("-->").trim();
+            let mut parts = v.split('.');
+            Some((parts.next()?.parse().ok()?, parts.next().and_then(|m| m.parse().ok()).unwrap_or(0)))
+        })
+        .unwrap_or((12, 0))
+}
+
+/// The running macOS version (major, minor), or None when it can't be read (not macOS).
+fn running_macos() -> Option<(u64, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 32];
+        let mut len = buf.len();
+        // SAFETY: sysctlbyname with a NUL-terminated name and a buffer of `len` bytes it may fill.
+        let ok = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+        let text = std::str::from_utf8(buf.get(..len)?).ok()?.trim_end_matches('\0');
+        let mut parts = text.split('.');
+        ok.then(|| Some((parts.next()?.parse().ok()?, parts.next().and_then(|m| m.parse().ok()).unwrap_or(0))))?
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 fn agent() -> ureq::Agent {
@@ -98,8 +132,12 @@ fn stable(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(value)
 }
 
-/// Whether `release` should be offered to the running `current` version.
-fn offered(release: &Release, current: &str, test_tag: Option<&str>) -> bool {
+/// Whether `release` should be offered to the running `current` version on macOS `running`: never
+/// one this Mac can't launch, which would download, fail to start and roll back on every check.
+fn offered(release: &Release, current: &str, test_tag: Option<&str>, running: Option<(u64, u64)>) -> bool {
+    if running.is_some_and(|os| os < minimum_macos(release)) {
+        return false;
+    }
     let newer = if test_tag.is_some() {
         release.tag_name.trim_start_matches('v') != current
     } else {
@@ -132,7 +170,7 @@ pub fn check(current: &str, test_tag: Option<&str>) -> Result<Option<Release>, S
         Err(_) => return Err(tr("update.err.check").into()),
     };
     let release: Release = response.body_mut().read_json().map_err(|_| tr("update.err.metadata"))?;
-    Ok(offered(&release, current, test_tag).then_some(release))
+    Ok(offered(&release, current, test_tag, running_macos()).then_some(release))
 }
 
 /// Returns the enclosing .app of the running executable.
@@ -471,7 +509,7 @@ mod verify_tests {
         let dir = scratch("moved");
         let gone = dir.join("Voice Browser.app");
         let asset = Asset { id: 1, name: super::ASSET.into(), digest: Some(format!("sha256:{}", "0".repeat(64))), size: 1 };
-        let release = Release { tag_name: "v9.9.9".into(), draft: false, prerelease: false, assets: vec![asset] };
+        let release = Release { tag_name: "v9.9.9".into(), draft: false, prerelease: false, assets: vec![asset], body: None };
         assert!(prepare(&release, &gone).is_err());
         assert!(!dir.join(super::STAGE).exists(), "the next update can stage");
         let _ = fs::remove_dir_all(dir);
@@ -489,7 +527,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn release(tag: &str, prerelease: bool) -> Release {
-        Release { tag_name: tag.into(), draft: false, prerelease, assets: vec![] }
+        Release { tag_name: tag.into(), draft: false, prerelease, assets: vec![], body: None }
     }
 
     #[test]
@@ -502,22 +540,37 @@ mod tests {
 
     #[test]
     fn only_a_newer_stable_release_is_offered() {
-        assert!(offered(&release("v0.1.1", false), "0.1.0", None));
-        assert!(!offered(&release("v0.1.0", false), "0.1.0", None));
-        assert!(!offered(&release("v0.1.0", false), "0.1.1", None));
+        assert!(offered(&release("v0.1.1", false), "0.1.0", None, None));
+        assert!(!offered(&release("v0.1.0", false), "0.1.0", None, None));
+        assert!(!offered(&release("v0.1.0", false), "0.1.1", None, None));
         // A prerelease build is offered its own stable release.
-        assert!(offered(&release("v0.1.1", false), "0.1.1-rc.1", None));
-        assert!(!offered(&release("v0.1.2-rc.1", true), "0.1.0", None));
+        assert!(offered(&release("v0.1.1", false), "0.1.1-rc.1", None, None));
+        assert!(!offered(&release("v0.1.2-rc.1", true), "0.1.0", None, None));
         let draft = Release { draft: true, ..release("v0.1.1", false) };
-        assert!(!offered(&draft, "0.1.0", None));
+        assert!(!offered(&draft, "0.1.0", None, None));
+    }
+
+    #[test]
+    fn a_release_this_mac_cant_launch_is_never_offered() {
+        let notes = |body: &str| Release { body: Some(body.into()), ..release("v0.2.0", false) };
+        let needs_14 = notes("Requires macOS 14 or later.\n<!-- minimum-macos: 14.0 -->\n## What's Changed\n* feat: personas");
+        assert_eq!(minimum_macos(&needs_14), (14, 0));
+        assert!(!offered(&needs_14, "0.1.11", None, Some((13, 6))), "a Ventura Mac skips it instead of rolling back on every check");
+        assert!(offered(&needs_14, "0.1.11", None, Some((14, 0))));
+        assert!(offered(&needs_14, "0.1.11", None, Some((26, 1))));
+        assert!(!offered(&Release { prerelease: true, ..needs_14.clone() }, "0.1.11", Some("v0.2.0"), Some((13, 0))), "nor as a test release");
+        // Releases from before the line ran on macOS 12.
+        assert_eq!(minimum_macos(&release("v0.1.11", false)), (12, 0));
+        assert!(offered(&release("v0.1.12", false), "0.1.11", None, Some((12, 7))));
+        assert_eq!(minimum_macos(&notes("minimum-macos: 15")), (15, 0));
     }
 
     #[test]
     fn a_test_tag_opts_into_that_prerelease_unless_already_running() {
         let rc = release("v0.1.1-rc.2", true);
-        assert!(offered(&rc, "0.1.1-rc.1", Some("v0.1.1-rc.2")));
-        assert!(!offered(&rc, "0.1.1-rc.2", Some("v0.1.1-rc.2")));
-        assert!(!offered(&rc, "0.1.1-rc.1", None));
+        assert!(offered(&rc, "0.1.1-rc.1", Some("v0.1.1-rc.2"), None));
+        assert!(!offered(&rc, "0.1.1-rc.2", Some("v0.1.1-rc.2"), None));
+        assert!(!offered(&rc, "0.1.1-rc.1", None, None));
     }
 
     #[test]

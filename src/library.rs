@@ -1,4 +1,7 @@
-//! The browser's own history and favorites, kept as JSON next to the settings.
+//! The browser's own history and favorites, one library per persona, kept as JSON next to the
+//! settings. The first persona of an install from before personas ([`crate::persona::DEFAULT_ID`])
+//! keeps `library.json`, in the shape it always had, so nothing moves and an older build reading it
+//! after an update rollback still finds everything; any other persona has `library-<id>.json`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,23 +52,63 @@ pub fn host(url: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
-impl Library {
-    fn path() -> PathBuf {
-        crate::config::dir().join("library.json")
+/// Every persona's library, each read from its file the first time it's asked for.
+#[derive(Default)]
+pub struct Libraries {
+    open: HashMap<String, Library>,
+    /// Read and write the files in `config::dir()`; off for tests and headless scenes, whose
+    /// libraries start empty and stay in memory.
+    on_disk: bool,
+}
+
+/// The file persona `id`'s library lives in.
+pub fn file_of(id: &str) -> PathBuf {
+    let name = if id == crate::persona::DEFAULT_ID { "library.json".to_owned() } else { format!("library-{id}.json") };
+    crate::config::dir().join(name)
+}
+
+impl Libraries {
+    pub fn on_disk() -> Self {
+        Libraries { open: HashMap::new(), on_disk: true }
     }
 
-    pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    /// Persona `id`'s library.
+    pub fn get(&mut self, id: &str) -> &mut Library {
+        let on_disk = self.on_disk;
+        self.open.entry(id.to_owned()).or_insert_with(|| if on_disk { Library::load(&file_of(id)) } else { Library::default() })
     }
 
+    /// Writes every library that changed.
     pub fn save(&mut self) {
+        if !self.on_disk {
+            return;
+        }
+        for (id, lib) in &mut self.open {
+            lib.save(&file_of(id));
+        }
+    }
+
+    /// A deleted persona's history and favorites go with it.
+    pub fn remove(&mut self, id: &str) {
+        self.open.remove(id);
+        if self.on_disk {
+            let _ = std::fs::remove_file(file_of(id));
+        }
+    }
+}
+
+impl Library {
+    fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    fn save(&mut self, path: &std::path::Path) {
         if !self.dirty {
             return;
         }
-        let path = Self::path();
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         if let Ok(s) = serde_json::to_string(self) {
-            if std::fs::write(&path, s).is_ok() {
+            if std::fs::write(path, s).is_ok() {
                 self.dirty = false;
             }
         }
@@ -286,6 +329,33 @@ mod tests {
         let f = l.frequent(8);
         assert!(f.iter().all(|s| s["title"] != "Sign In"));
         assert_eq!(f[0]["icon"], "https://www.youtube.com/apple-touch-icon.png");
+    }
+
+    #[test]
+    fn each_persona_has_its_own_library_and_the_first_keeps_library_json() {
+        let dir = crate::config::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        // An install from before personas: its library.json is the first persona's, as it was.
+        let mut old = lib();
+        old.toggle_favorite("https://mail.google.com/", "Gmail");
+        old.save(&file_of(crate::persona::DEFAULT_ID));
+        assert!(file_of(crate::persona::DEFAULT_ID).ends_with("library.json"));
+
+        let work = crate::persona::new_id();
+        let mut libs = Libraries::on_disk();
+        assert!(libs.get(crate::persona::DEFAULT_ID).is_favorite("https://mail.google.com/"), "favorites and history stay");
+        assert_eq!(libs.get(crate::persona::DEFAULT_ID).history.len(), 3);
+        assert!(libs.get(&work).history.is_empty() && libs.get(&work).favorites.is_empty(), "a new persona starts empty");
+        libs.get(&work).visit("https://jira.example.com/", "Jira");
+        libs.save();
+        assert!(file_of(&work).exists());
+
+        let mut again = Libraries::on_disk();
+        assert_eq!(again.get(&work).history[0].url, "https://jira.example.com/", "it survives a relaunch");
+        assert!(again.get(crate::persona::DEFAULT_ID).suggest("jira", 5).is_empty(), "and stays out of the other persona");
+        again.remove(&work);
+        assert!(!file_of(&work).exists());
+        let _ = std::fs::remove_file(file_of(crate::persona::DEFAULT_ID));
     }
 
     #[test]

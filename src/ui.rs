@@ -26,7 +26,8 @@ use crate::mascot::{self, Mood};
 use crate::media::Capture;
 use crate::settings::{self, Pane, SettingsUi};
 use crate::theme::{Theme, WindowFill, icons, size};
-use crate::{START, Shared, agent, library, load, session, updater, vault, web};
+use crate::persona::Persona;
+use crate::{START, Shared, agent, fill, library, load, session, updater, vault, web};
 
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
@@ -107,6 +108,8 @@ pub struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct Tab {
     pub id: u64,
+    /// The persona the tab belongs to, for its whole life (`Persona::id`).
+    pub persona: String,
     pub url: String,
     pub title: String,
     /// The load line under the address field, which also knows whether the page is loading.
@@ -199,7 +202,9 @@ pub struct Ui {
     pub session_ready: bool,
     /// Links the system opened Hail with before its first tabs opened.
     pub launch_urls: Vec<String>,
+    /// The active tab's persona's favorites, and which persona that is.
     pub favorites: Vec<library::Favorite>,
+    favorites_of: String,
     // Address field.
     pub addr: TextEdit,
     pub addr_focus: bool,
@@ -249,17 +254,19 @@ impl Ui {
 
     fn with_shared(shared: Arc<Shared>) -> Self {
         let prefs = shared.config();
-        let favorites = shared.library.lock().unwrap().favorites.clone();
+        let first = prefs.first_persona().id.clone();
+        let favorites = shared.library.lock().unwrap().get(&first).favorites.clone();
         Ui {
             shared,
+            tabs: vec![Tab { id: 1, persona: first.clone(), url: START.into(), zoom: 1.0, ..Tab::default() }],
             prefs,
-            tabs: vec![Tab { id: 1, url: START.into(), zoom: 1.0, ..Tab::default() }],
             active: 0,
             next_id: 2,
             tab_drag: None,
             session_ready: false,
             launch_urls: Vec::new(),
             favorites,
+            favorites_of: first,
             addr: TextEdit::new(""),
             addr_focus: false,
             suggestions: Vec::new(),
@@ -319,6 +326,109 @@ impl Ui {
         self.tabs.get(self.active)
     }
 
+    // ── Personas ──────────────────────────────────────────
+
+    /// The persona `id`, or the first one if it's gone.
+    pub fn persona(&self, id: &str) -> &Persona {
+        self.prefs.persona(id).unwrap_or_else(|| self.prefs.first_persona())
+    }
+
+    /// The active tab's persona id: where ⌘T, the assistant's new tabs and links from other apps open.
+    pub fn active_persona(&self) -> String {
+        self.persona(self.active_tab().map_or("", |t| t.persona.as_str())).id.clone()
+    }
+
+    /// Whether there's more than one persona. With one, nothing about personas is drawn.
+    pub fn several_personas(&self) -> bool {
+        self.prefs.personas.len() > 1
+    }
+
+    /// Changes the persona list (Settings → Personas) and saves it.
+    pub fn edit_personas(&mut self, f: impl FnOnce(&mut Vec<Persona>), tx: &mut Tx) {
+        let saved = {
+            let mut c = self.shared.config.lock().unwrap();
+            f(&mut c.personas);
+            crate::persona::normalize(&mut c.personas);
+            let r = c.save();
+            self.prefs = c.clone();
+            r
+        };
+        if let Err(e) = saved {
+            self.set_status(tr_with("status.save_failed", &[("error", &e)]), Kind::Error, tx);
+        }
+    }
+
+    /// Adds a persona: "Work" first, then numbered ones. Returns its id.
+    pub fn add_persona(&mut self, tx: &mut Tx) -> String {
+        let taken = |name: &str| self.prefs.personas.iter().any(|p| p.label() == name);
+        let mut name = tr("persona.work").to_owned();
+        let mut n = self.prefs.personas.len() + 1;
+        while taken(&name) {
+            name = tr_with("persona.numbered", &[("n", &n)]);
+            n += 1;
+        }
+        let persona = crate::persona::next(&self.prefs.personas, name);
+        let id = persona.id.clone();
+        self.edit_personas(|list| list.push(persona), tx);
+        id
+    }
+
+    /// Deletes a persona and everything that is only its: its tabs first, then its history and
+    /// favorites, its saved logins, and its cookies and site data. The last persona stays.
+    pub fn delete_persona(&mut self, id: &str, tx: &mut Tx) {
+        if !self.several_personas() {
+            return;
+        }
+        let Some(persona) = self.prefs.persona(id).cloned() else { return };
+        if self.tabs.iter().all(|t| t.persona == id) {
+            let other = self.prefs.personas.iter().find(|p| p.id != id).map(|p| p.id.clone()).unwrap_or_default();
+            if !self.open_tab_in(None, &other, false, tx) {
+                return;
+            }
+        }
+        let doomed: Vec<u64> = self.tabs.iter().filter(|t| t.persona == id).map(|t| t.id).collect();
+        for tab in doomed {
+            close_id(self, tab);
+        }
+        self.edit_personas(|list| list.retain(|p| p.id != id), tx);
+        if self.settings.login_persona.as_deref() == Some(id) {
+            self.settings.login_persona = None;
+        }
+        self.shared.library.lock().unwrap().remove(id);
+        self.refresh_favorites();
+        let shared = self.shared.clone();
+        let gone = id.to_owned();
+        std::thread::spawn(move || {
+            if let Err(e) = vault::remove_persona(&gone) {
+                eprintln!("[vault] {e}");
+            }
+            crate::refresh_logins(&shared);
+        });
+        let (shared, own_store) = (self.shared.clone(), persona.store());
+        web::clear_store(&persona, move |cleared| {
+            if !cleared {
+                eprintln!("[persona] WebKit didn't empty a deleted persona's data");
+            }
+            // The default store stays: WebKit's own, emptied. A persona's own store goes.
+            if let Some(store) = own_store {
+                delete_store(shared, store, 5);
+            }
+        });
+    }
+
+    /// Reopens the active tab's page in `persona` (a tab's persona never changes): a new tab there,
+    /// and this one closes.
+    pub fn reopen_in(&mut self, persona: &str, tx: &mut Tx) {
+        let Some(t) = self.active_tab() else { return };
+        if t.persona == persona {
+            return;
+        }
+        let (old, url) = (t.id, web::current_url(t.id).unwrap_or_else(|| t.url.clone()));
+        if self.open_tab_in(Some(url), persona, false, tx) {
+            close_id(self, old);
+        }
+    }
+
     pub fn quit(&mut self, tx: &mut Tx) {
         self.save_session();
         self.shared.library.lock().unwrap().save();
@@ -335,7 +445,8 @@ impl Ui {
                 _ => t.url.clone(),
             })
             .collect();
-        session::Session::from_tabs(urls.iter().map(String::as_str), self.active)
+        let entries = urls.iter().map(String::as_str).zip(self.tabs.iter().map(|t| t.persona.as_str()));
+        session::Session::from_entries(entries, self.active)
     }
 
     pub fn save_session(&self) {
@@ -350,24 +461,42 @@ impl Ui {
 
     // ── Tabs ──────────────────────────────────────────────
 
+    /// Opens a tab in the active tab's persona.
     pub fn open_tab(&mut self, url: Option<String>, focus_address: bool, tx: &mut Tx) {
+        let persona = self.active_persona();
+        self.open_tab_in(url, &persona, focus_address, tx);
+    }
+
+    /// Opens a tab in `persona`, after that persona's last tab, so each persona's tabs stay together
+    /// in the order the personas are listed. False if WebKit couldn't make its page.
+    pub fn open_tab_in(&mut self, url: Option<String>, persona: &str, focus_address: bool, tx: &mut Tx) -> bool {
         let url = url.map(|u| agent::normalize_url(&u)).unwrap_or_else(|| START.into());
+        let persona = self.persona(persona).clone();
         let id = self.next_id;
         self.next_id += 1;
-        if let Err(e) = web::create(id, &url, &self.shared) {
+        if let Err(e) = web::create(id, &url, &persona, &self.shared) {
             // The assistant marked the page loading when it asked for this tab.
             self.shared.loading.store(self.active_tab().is_some_and(Tab::loading), Ordering::Relaxed);
             self.set_status(tr_with("status.tab_failed", &[("error", &e)]), Kind::Error, tx);
-            return;
+            return false;
         }
-        let mut tab = Tab { id, url, zoom: 1.0, ..Tab::default() };
+        let mut tab = Tab { id, persona: persona.id.clone(), url, zoom: 1.0, ..Tab::default() };
         tab.line.start(web::progress(id));
-        self.tabs.push(tab);
-        self.select(self.tabs.len() - 1);
+        let at = self.insert_index(&persona.id);
+        self.tabs.insert(at, tab);
+        self.select(at);
         self.save_session();
         if focus_address {
             self.focus_address(tx);
         }
+        true
+    }
+
+    /// Where a new tab of `persona` goes: after the last tab of it or of a persona listed before it.
+    fn insert_index(&self, persona: &str) -> usize {
+        let rank = |id: &str| self.prefs.personas.iter().position(|p| p.id == id).unwrap_or(0);
+        let r = rank(persona);
+        self.tabs.iter().rposition(|t| rank(&t.persona) <= r).map_or(0, |i| i + 1)
     }
 
     pub fn select(&mut self, index: usize) {
@@ -377,6 +506,9 @@ impl Ui {
         let changed = self.active != index;
         self.active = index;
         let id = self.tabs[index].id;
+        if self.tabs[index].persona != self.favorites_of {
+            self.refresh_favorites();
+        }
         web::show(id);
         // Like Safari, switching tabs leaves the address field for the new tab's page.
         if self.addr_focus {
@@ -463,9 +595,12 @@ impl Ui {
                     }
                     drag.active = true;
                 }
-                let max_pos = (n - 1) as f32 * drag.pitch;
-                let pos = (drag.origin as f32 * drag.pitch + travel).clamp(0.0, max_pos);
-                let target = (pos / drag.pitch).round().clamp(0.0, (n - 1) as f32) as usize;
+                // A tab stays in its persona's section: its sign-ins can't move with it.
+                let persona = self.tabs[current].persona.clone();
+                let lo = self.tabs.iter().position(|t| t.persona == persona).unwrap_or(0);
+                let hi = self.tabs.iter().rposition(|t| t.persona == persona).unwrap_or(n - 1);
+                let pos = (drag.origin as f32 * drag.pitch + travel).clamp(lo as f32 * drag.pitch, hi as f32 * drag.pitch);
+                let target = (pos / drag.pitch).round().clamp(lo as f32, hi as f32) as usize;
                 if target != current {
                     self.move_tab(current, target);
                     // Animate the neighbor tab sliding into the vacated slot; the dragged tab
@@ -602,7 +737,7 @@ impl Ui {
             t.login = false;
         }
         if finished {
-            self.shared.library.lock().unwrap().visit(&url, &t.title);
+            self.shared.library.lock().unwrap().get(&t.persona).visit(&url, &t.title);
             self.query_page_info(id);
             // Sites that pick their icon by script (GitHub's dark-mode favicon) settle a moment later.
             let shared = self.shared.clone();
@@ -642,7 +777,7 @@ impl Ui {
 
     pub fn page_title(&mut self, id: u64, title: String) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-            self.shared.library.lock().unwrap().title(&t.url, &title);
+            self.shared.library.lock().unwrap().get(&t.persona).title(&t.url, &title);
             t.title = title;
         }
         self.sync_tabs();
@@ -650,15 +785,26 @@ impl Ui {
 
     fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
-        self.shared.library.lock().unwrap().set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
+        self.shared.library.lock().unwrap().get(&t.persona).set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
         t.icon = icon.clone();
         t.login = login;
         self.want_icon(&icon);
     }
 
-    /// Whether the key button shows: the page has a login form and a password is saved for its site.
-    fn can_fill(&self, t: &Tab) -> bool {
-        t.login && vault::origin_of(&t.url).is_some_and(|o| self.shared.login_origins.lock().unwrap().contains(&o))
+    /// The key button: hidden unless the page has a login form and a password is saved for its
+    /// site; solid when the tab's persona has one, hollow when only other personas do.
+    fn key_button(&self, t: &Tab) -> Option<KeyLook> {
+        if !t.login {
+            return None;
+        }
+        let origin = vault::origin_of(&t.url)?;
+        let origins = self.shared.login_origins.lock().unwrap();
+        let personas: Vec<String> = origins.get(&origin)?.iter().filter(|p| self.prefs.persona(p).is_some()).cloned().collect();
+        if personas.is_empty() {
+            return None;
+        }
+        let own = self.persona(&t.persona).id.clone();
+        Some(if personas.contains(&own) { KeyLook::Own } else { KeyLook::Elsewhere(personas) })
     }
 
     // ── Favicons ──────────────────────────────────────────
@@ -721,10 +867,12 @@ impl Ui {
         self.suggestions = if q.is_empty() {
             Vec::new()
         } else {
+            let persona = self.active_persona();
             self.shared
                 .library
                 .lock()
                 .unwrap()
+                .get(&persona)
                 .suggest(&q, 6)
                 .into_iter()
                 .map(|v| Suggestion {
@@ -1197,14 +1345,14 @@ impl Ui {
 
     pub fn toggle_favorite(&mut self, tx: &mut Tx) {
         let Some(t) = self.active_tab() else { return };
-        let (url, title) = (t.url.clone(), t.title.clone());
+        let (url, title, persona) = (t.url.clone(), t.title.clone(), self.active_persona());
         if !url.starts_with("http") {
             return;
         }
         let added = {
-            let mut lib = self.shared.library.lock().unwrap();
-            let added = lib.toggle_favorite(&url, &title);
-            lib.save();
+            let mut libs = self.shared.library.lock().unwrap();
+            let added = libs.get(&persona).toggle_favorite(&url, &title);
+            libs.save();
             added
         };
         self.refresh_favorites();
@@ -1212,7 +1360,9 @@ impl Ui {
     }
 
     pub fn refresh_favorites(&mut self) {
-        self.favorites = self.shared.library.lock().unwrap().favorites.clone();
+        let persona = self.active_persona();
+        self.favorites = self.shared.library.lock().unwrap().get(&persona).favorites.clone();
+        self.favorites_of = persona;
         // Only the ones the sidebar shows.
         let favs: Vec<String> = self.favorites.iter().take(MAX_FAVORITES).map(|f| favicon_url(&f.url)).collect();
         for f in favs {
@@ -1222,32 +1372,134 @@ impl Ui {
 
     // ── Logins ────────────────────────────────────────────
 
-    /// Reads the password for the active tab's site off the UI thread, then fills it there. The page
-    /// itself checks it is still on that origin when the password arrives (see `fillLogin`).
-    pub fn fill_login(&mut self, reply: Sender<String>) {
+    /// The assistant's fill: reads the accounts saved for the active tab's site off the UI thread
+    /// (the Keychain may ask the user), then fills the tab's persona's one (`username` picks among
+    /// several). It never crosses personas: a login saved only elsewhere is reported, not filled.
+    pub fn fill_login(&mut self, username: Option<String>, reply: Sender<String>) {
         let Some(t) = self.active_tab() else { return };
         if t.loading() {
             let _ = reply.send("error: the page is still loading; try again once it has loaded".into());
             return;
         }
-        let (tab, url) = (t.id, t.url.clone());
-        let shared = self.shared.clone();
-        std::thread::spawn(move || match vault::for_url(&url).into_iter().next() {
-            Some(l) => shared.ui(move |_, _| fill_with(tab, &l.origin, &l.username, &l.password, reply)),
-            None => drop(reply.send(format!("no saved password for {}", library::host(&url)))),
+        let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
+        let (shared, known, names) = (self.shared.clone(), self.persona_ids(), self.persona_names());
+        std::thread::spawn(move || {
+            let accounts = known_accounts(&url, &known);
+            match fill::plan(&accounts, &persona, username.as_deref()) {
+                fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, reply),
+                // What only the model reads stays in English, like its other tool results.
+                fill::Plan::Choose(several) => {
+                    let list = several.iter().map(fill::account_name).collect::<Vec<_>>().join(", ");
+                    let _ = reply.send(format!("several accounts are saved for this site in {}: {list}. Call fill_login again with the username the user wants.", names(&persona)));
+                }
+                fill::Plan::Elsewhere(others) => {
+                    let mut where_: Vec<String> = Vec::new();
+                    for name in others.iter().map(|a| names(&a.persona)) {
+                        if !where_.contains(&name) {
+                            where_.push(name);
+                        }
+                    }
+                    let _ = reply.send(format!("no {} login for this site; one is saved in {}. Nothing was filled: crossing personas is the user's choice, from the key button in the address bar.", names(&persona), where_.join(", ")));
+                }
+                fill::Plan::Nothing if username.is_some() => drop(reply.send(format!("no saved account named {} in {} for this site", username.unwrap_or_default(), names(&persona)))),
+                fill::Plan::Nothing => drop(reply.send(tr_with("fill.none", &[("site", &library::host(&url))]))),
+            }
         });
     }
 
+    /// Every persona's id, for threads that can't reach `prefs`.
+    fn persona_ids(&self) -> Vec<String> {
+        self.prefs.personas.iter().map(|p| p.id.clone()).collect()
+    }
+
+    /// A function naming personas by id, for threads that can't reach `prefs`.
+    fn persona_names(&self) -> impl Fn(&str) -> String + Send + 'static {
+        let list = self.prefs.personas.clone();
+        move |id: &str| list.iter().find(|p| p.id == id).unwrap_or(&list[0]).label()
+    }
+
+    /// The key button: the tab's own login fills at once; several, or only other personas' ones,
+    /// open a menu of accounts (account · source), where another persona's are under "Also saved
+    /// in …" and choosing one asks before crossing.
     fn fill_from_key_button(&mut self) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.fill_login(tx);
-        let shared = self.shared.clone();
+        let Some(t) = self.active_tab() else { return };
+        let (tab, url, persona) = (t.id, t.url.clone(), self.persona(&t.persona).id.clone());
+        let (shared, known) = (self.shared.clone(), self.persona_ids());
         std::thread::spawn(move || {
-            if let Ok(r) = rx.recv_timeout(Duration::from_secs(10)) {
-                let kind = if r.starts_with("error") { Kind::Error } else { Kind::Done };
-                shared.status(&r, kind);
+            let accounts = known_accounts(&url, &known);
+            shared.clone().ui(move |ui, tx| {
+                if ui.active_id() != tab {
+                    return;
+                }
+                match fill::plan(&accounts, &persona, None) {
+                    fill::Plan::Fill(account) => reveal_and_fill(shared, tab, account, None, status_reply(&ui.shared)),
+                    fill::Plan::Nothing => ui.set_status(tr_with("fill.none", &[("site", &library::host(&url))]), Kind::Error, tx),
+                    _ => ui.key_menu(tab, accounts, tx),
+                }
+            });
+        });
+    }
+
+    /// The key button's menu of accounts for tab `tab`.
+    fn key_menu(&mut self, tab: u64, accounts: Vec<vault::Account>, tx: &mut Tx) {
+        let own = self.active_persona();
+        let mut menu = rune::PopupMenu::new();
+        for (i, a) in accounts.iter().enumerate().filter(|(_, a)| a.persona == own) {
+            menu = menu.item(rune::PopupItem::new(i.to_string(), format!("{}  ·  {}", fill::account_name(a), a.source)));
+        }
+        for p in self.prefs.personas.iter().filter(|p| p.id != own) {
+            let theirs: Vec<rune::PopupItem> =
+                accounts.iter().enumerate().filter(|(_, a)| a.persona == p.id).map(|(i, a)| rune::PopupItem::new(i.to_string(), format!("{}  ·  {}", fill::account_name(a), a.source))).collect();
+            if !theirs.is_empty() {
+                if !menu.entries().is_empty() {
+                    menu = menu.separator();
+                }
+                menu = menu.submenu(tr_with("fill.also_saved", &[("persona", &p.label())]), rune::PopupMenu::new().items(theirs));
+            }
+        }
+        tx.popup_menu(menu, "keybtn", move |ui: &mut Ui, picked, tx| {
+            let Some(account) = picked.and_then(|i| i.parse::<usize>().ok()).and_then(|i| accounts.get(i)).cloned() else { return };
+            if ui.active_id() != tab {
+                return;
+            }
+            if account.persona == ui.active_persona() {
+                reveal_and_fill(ui.shared.clone(), tab, account, None, status_reply(&ui.shared));
+            } else {
+                ui.ask_cross(tab, account, tx);
             }
         });
+    }
+
+    /// Another persona's login was chosen in a tab of this one: "Open in Personal" (the default) or
+    /// "Fill here anyway", asked in a native alert.
+    fn ask_cross(&mut self, tab: u64, account: vault::Account, tx: &mut Tx) {
+        let (theirs, here) = (self.persona(&account.persona).label(), self.persona(&self.active_persona()).label());
+        let answer = rune::MessageDialog::warning(tr_with("fill.cross_title", &[("persona", &theirs), ("account", &fill::account_name(&account))]))
+            .detail(tr_with("fill.cross_detail", &[("persona", &theirs), ("here", &here)]))
+            .button(rune::MessageButton::default_action(tr_with("fill.open_in", &[("persona", &theirs)])))
+            .button(rune::MessageButton::new(tr("fill.fill_anyway")))
+            .button(rune::MessageButton::cancel(tr("fill.cancel")))
+            .show();
+        match answer {
+            Some(0) => self.cross_fill(tab, account, Cross::Open, tx),
+            Some(1) => self.cross_fill(tab, account, Cross::FillHere, tx),
+            _ => {}
+        }
+    }
+
+    /// What the user chose for another persona's login: reopen the page in that persona, or fill
+    /// this tab anyway (a shared login), which the fill line then says.
+    pub fn cross_fill(&mut self, tab: u64, account: vault::Account, choice: Cross, tx: &mut Tx) {
+        if self.active_id() != tab {
+            return;
+        }
+        match choice {
+            Cross::Open => self.reopen_in(&account.persona, tx),
+            Cross::FillHere => {
+                let here = self.persona(&self.active_persona()).label();
+                reveal_and_fill(self.shared.clone(), tab, account, Some(here), status_reply(&self.shared));
+            }
+        }
     }
 
     // ── Updates ───────────────────────────────────────────
@@ -1374,21 +1626,92 @@ impl Ui {
     }
 }
 
-/// Fills a saved login into tab `tab`. The password goes straight into the page; neither the reply
-/// nor any log carries it.
-fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Sender<String>) {
+/// The key button's look: the tab's persona has a login for the site, or only these others do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyLook {
+    Own,
+    Elsewhere(Vec<String>),
+}
+
+/// What the user chose for another persona's login.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cross {
+    Open,
+    FillHere,
+}
+
+/// Where a fill from the key button reports: the status line, and the assistant panel when it
+/// filled (an assistant fill reaches the panel as the assistant's own step).
+fn status_reply(shared: &Arc<Shared>) -> Sender<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        if let Ok(r) = rx.recv_timeout(Duration::from_secs(30)) {
+            let failed = r.starts_with("error");
+            shared.status(&r, if failed { Kind::Error } else { Kind::Done });
+            if !failed {
+                shared.log(Role::Done, &r);
+            }
+        }
+    });
+    tx
+}
+
+/// The accounts saved for `url` in personas that still exist: a deleted persona's logins, still on
+/// their way out of the Keychain, belong to nobody.
+fn known_accounts(url: &str, known: &[String]) -> Vec<vault::Account> {
+    vault::find(url).into_iter().filter(|a| known.contains(&a.persona)).collect()
+}
+
+/// Deletes a deleted persona's emptied data store a second from now, when the objects its pages
+/// and the emptying left behind are gone (WebKit refuses while one lives); a refusal is tried
+/// again a second later, `tries` times in all.
+fn delete_store(shared: Arc<Shared>, store: [u8; 16], tries: u32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let again = shared.clone();
+        shared.ui(move |_, _| {
+            web::delete_store(store, move |ok| {
+                if !ok && tries > 1 {
+                    delete_store(again, store, tries - 1);
+                } else if !ok {
+                    eprintln!("[persona] WebKit kept the (emptied) data store of a deleted persona");
+                }
+            });
+        });
+    });
+}
+
+/// Reads the account's password from its source off the UI thread, then fills it into tab `tab`.
+/// `crossed` names the tab's persona when the user chose another persona's login for it.
+fn reveal_and_fill(shared: Arc<Shared>, tab: u64, account: vault::Account, crossed: Option<String>, reply: Sender<String>) {
+    std::thread::spawn(move || {
+        match vault::reveal(&account) {
+            Ok(password) => {
+                shared.ui(move |ui, _| {
+                    let line = fill::line(&account, &ui.persona(&account.persona).label(), crossed.as_deref());
+                    fill_with(tab, &account, &password, line, reply);
+                });
+            }
+            Err(e) => drop(reply.send(format!("error: {e}"))),
+        }
+    });
+}
+
+/// Fills a saved login into tab `tab` and reports `line` (account · persona · source). The password
+/// goes straight into the page; neither the reply nor any log carries it.
+fn fill_with(tab: u64, account: &vault::Account, password: &str, line: String, reply: Sender<String>) {
     // The page checks the origin too, but the password shouldn't reach a page that already left.
-    if web::current_url(tab).and_then(|u| vault::origin_of(&u)).as_deref() != Some(origin) {
+    if web::current_url(tab).and_then(|u| vault::origin_of(&u)).as_deref() != Some(account.origin.as_str()) {
         let _ = reply.send("error: the page moved to another site before the password was filled".into());
         return;
     }
     let js = agent::wrap(&format!(
         "fillLogin({}, {}, {})",
-        Value::String(username.to_owned()),
+        Value::String(account.username.clone()),
         Value::String(password.to_owned()),
-        Value::String(origin.to_owned())
+        Value::String(account.origin.clone())
     ));
-    let host = library::host(origin).to_owned();
     let r2 = reply.clone();
     let found = web::with(tab, move |v| {
         v.evaluate_script_with_callback(&js, move |r| {
@@ -1397,9 +1720,11 @@ fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Send
                 Value::String(s) if s.starts_with('{') => serde_json::from_str(s).unwrap_or(r),
                 _ => r,
             };
+            // The page's own text never reaches the model: a hostile script on the site could put
+            // the password it was just handed into its error. Only page.js's known errors pass.
             let msg = match r.get("__error").and_then(Value::as_str) {
-                Some(e) => format!("error: {e}"),
-                None => format!("{} for {host}", r.as_str().unwrap_or("filled login")),
+                Some(e) => format!("error: {}", fill_error(e)),
+                None => line.clone(),
             };
             let _ = r2.send(msg);
         })
@@ -1407,6 +1732,12 @@ fn fill_with(tab: u64, origin: &str, username: &str, password: &str, reply: Send
     if found.is_none() {
         let _ = reply.send("error: the tab was closed".into());
     }
+}
+
+/// What a failed fill tells the model: one of `fillLogin`'s own errors (page.js), else a fixed line.
+fn fill_error(page_said: &str) -> &'static str {
+    const KNOWN: [&str; 2] = ["the page changed site before the password was filled", "no password field on this page"];
+    KNOWN.into_iter().find(|k| *k == page_said).unwrap_or("the page refused the login form")
 }
 
 /// Frame hook: hides an answer whose time is up, and notices when the page took the keyboard from
@@ -1809,6 +2140,8 @@ fn address(ui: &Ui, t: &Theme) -> El {
         };
         let shown = if start { tr("address.placeholder").to_owned() } else { host_of(&tab.url) };
         let capturing = ui.capturing_tab().map(|(i, c)| (i, host_of(&c.url), c.capture));
+        // With a persona chip on the left, the domain keeps the field's middle clear of it.
+        let inset = if ui.several_personas() { 124.0 } else if capturing.is_some() { 100.0 } else { 70.0 };
         field = field.child(
             row()
                 .key("addr-idle")
@@ -1817,13 +2150,16 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .h_full()
                 .center()
                 .gap(6.0)
-                .px(if capturing.is_some() { 100.0 } else { 70.0 })
+                .px(inset)
                 .role("button")
                 .label(tr("address.label"))
                 .on_press_tx(|ui: &mut Ui, tx| ui.focus_address(tx))
                 .child(glyph(lead, if start { 14.0 } else { 12.0 }, t.text2))
                 .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
         );
+        if ui.several_personas() {
+            field = field.child(persona_chip(ui, &tab));
+        }
         let mut trail = row().key("trail").pin(None, Some(3.0), Some(3.0), None);
         if let Some((index, site, capture)) = capturing {
             // Pages never hold a device unseen: this shows while any tab does. Click: that tab, or
@@ -1844,18 +2180,26 @@ fn address(ui: &Ui, t: &Theme) -> El {
                     .child(glyph(icon, 15.0, color)),
             );
         }
-        if ui.can_fill(&tab) {
+        if let Some(look) = ui.key_button(&tab) {
+            // Hollow when only another persona has a login here: "No Work login. Saved in Personal."
+            let (help, ic, color) = match &look {
+                KeyLook::Own => (tr("address.fill_password").to_owned(), &icons::KEY, t.accent),
+                KeyLook::Elsewhere(others) => {
+                    let names = others.iter().map(|p| ui.persona(p).label()).collect::<Vec<_>>().join(", ");
+                    (tr_with("address.fill_elsewhere", &[("persona", &ui.persona(&tab.persona).label()), ("others", &names)]), &icons::KEY_HOLLOW, t.text2)
+                }
+            };
             trail = trail.child(
                 el().key("keybtn")
                     .role("button")
-                    .label(tr("address.fill_password"))
-                    .help(tr("address.fill_password"))
+                    .label(&help)
+                    .help(&help)
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .center()
                     .hover(t.hover)
                     .on_press(|ui: &mut Ui| ui.fill_from_key_button())
-                    .child(glyph(&icons::KEY, 15.0, t.accent)),
+                    .child(glyph(ic, 15.0, color)),
             );
         }
         if !start {
@@ -1889,6 +2233,70 @@ fn address(ui: &Ui, t: &Theme) -> El {
         );
     }
     field
+}
+
+/// A persona's color.
+pub fn persona_color(p: &Persona) -> Color {
+    crate::theme::ACCENTS.iter().find(|(c, _)| *c == p.color).map_or(Color::WHITE, |(_, rgba)| rgba.color())
+}
+
+/// A persona's icon.
+pub fn persona_icon(p: &Persona) -> &'static Icon {
+    match p.icon.as_str() {
+        "briefcase" => &icons::BRIEFCASE,
+        "home" => &icons::HOME,
+        "star" => &icons::STAR,
+        "heart" => &icons::HEART,
+        "book" => &icons::BOOK,
+        _ => &icons::PERSON,
+    }
+}
+
+/// The address field's persona chip (only with several personas): the tab's persona's icon and
+/// name in its color. Click: reopen this page in another persona, or a new tab in one.
+fn persona_chip(ui: &Ui, tab: &Tab) -> El {
+    let p = ui.persona(&tab.persona);
+    let color = persona_color(p);
+    let name = p.label();
+    row()
+        .key("persona-chip")
+        .role("button")
+        .label(tr_with("address.persona", &[("persona", &name)]))
+        .help(tr_with("address.persona", &[("persona", &name)]))
+        .pin(Some(4.0), Some(4.0), None, None)
+        .h(28.0)
+        .max_w(116.0)
+        .pl(8.0)
+        .pr(10.0)
+        .gap(5.0)
+        .radius(14.0)
+        .center_y()
+        .fill(color.alpha(0.14))
+        .hover(color.alpha(0.24))
+        .on_press_tx(|ui: &mut Ui, tx| persona_menu(ui, tx))
+        .child(glyph(persona_icon(p), 13.0, color))
+        .child(text(name).font(font(12.5, 600.0)).color(color).truncate())
+}
+
+/// The chip's menu: each persona to reopen this page in (this one checked), then "New Tab in …".
+fn persona_menu(ui: &mut Ui, tx: &mut Tx) {
+    let current = ui.active_persona();
+    let mut menu = rune::PopupMenu::new();
+    for p in &ui.prefs.personas {
+        let title = if p.id == current { p.label() } else { tr_with("persona.reopen_in", &[("persona", &p.label())]) };
+        menu = menu.item(rune::PopupItem::new(format!("reopen:{}", p.id), title).checked(p.id == current));
+    }
+    menu = menu.separator();
+    for p in &ui.prefs.personas {
+        menu = menu.item(rune::PopupItem::new(format!("new:{}", p.id), tr_with("persona.new_tab_in", &[("persona", &p.label())])));
+    }
+    tx.popup_menu(menu, "persona-chip", |ui: &mut Ui, picked, tx| match picked.and_then(|p| p.split_once(':')) {
+        Some(("reopen", id)) => ui.reopen_in(id, tx),
+        Some(("new", id)) => {
+            ui.open_tab_in(None, id, true, tx);
+        }
+        _ => {}
+    });
 }
 
 /// The voice HUD, docked in the address field: listening with a live level, what it heard while it
@@ -2059,20 +2467,51 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool) -> El {
         )));
     }
     let mut list = col().key("sb-list").w_full().px(if rail { 8.0 } else { 8.0 }).py(if rail { 8.0 } else { 4.0 }).gap(if rail { 4.0 } else { 1.0 });
-    if !rail {
+    let new_row = |key: String, persona: Option<String>| {
+        sb_row(t, &key, rail)
+            .label(tr("menu.new_tab"))
+            .on_press_tx(move |ui: &mut Ui, tx| match &persona {
+                Some(p) => {
+                    ui.open_tab_in(None, p, true, tx);
+                }
+                None => ui.open_tab(None, true, tx),
+            })
+            .child(el().w(16.0).center().child(glyph(&icons::PLUS, 15.0, t.text2)))
+            .child(text(tr("menu.new_tab")).font(font(size::BODY, 400.0)).color(t.text2))
+    };
+    if rail {
+        // The rail has no room for names: a hairline between one persona's tabs and the next's.
+        for (i, tab) in ui.tabs.iter().enumerate() {
+            if i > 0 && ui.tabs[i - 1].persona != tab.persona {
+                list = list.child(el().key(format!("ps-sep{}", tab.id)).w(44.0).h(0.5).my(4.0).fill(t.sep));
+            }
+            list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+        }
+    } else if ui.several_personas() {
+        // One section per persona, headed by its color dot and name, with its own New Tab.
+        for (n, p) in ui.prefs.personas.iter().enumerate() {
+            list = list.child(
+                row()
+                    .key(format!("ps-head{n}"))
+                    .pt(12.0)
+                    .pb(5.0)
+                    .px(10.0)
+                    .gap(7.0)
+                    .center_y()
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(persona_color(p)))
+                    .child(text(p.label()).font(font(11.0, 600.0)).color(t.text2).truncate()),
+            );
+            for (i, tab) in ui.tabs.iter().enumerate().filter(|(_, tab)| ui.persona(&tab.persona).id == p.id) {
+                list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+            }
+            list = list.child(new_row(format!("newrow-{n}"), Some(p.id.clone())));
+        }
+    } else {
         list = list.child(section_title(t, "tabs", tr("sidebar.tabs")));
-    }
-    for (i, tab) in ui.tabs.iter().enumerate() {
-        list = list.child(vtab(ui, t, tab, i == ui.active, rail));
-    }
-    if !rail {
-        list = list.child(
-            sb_row(t, "newrow", rail)
-                .label(tr("menu.new_tab"))
-                .on_press_tx(|ui: &mut Ui, tx| ui.open_tab(None, true, tx))
-                .child(el().w(16.0).center().child(glyph(&icons::PLUS, 15.0, t.text2)))
-                .child(text(tr("menu.new_tab")).font(font(size::BODY, 400.0)).color(t.text2)),
-        );
+        for (i, tab) in ui.tabs.iter().enumerate() {
+            list = list.child(vtab(ui, t, tab, i == ui.active, rail));
+        }
+        list = list.child(new_row("newrow".into(), None));
     }
     if !ui.favorites.is_empty() {
         list = list.child(if rail { el().key("fav-sep").w(44.0).h(0.5).my(6.0).fill(t.sep) } else { section_title(t, "favorites", tr("sidebar.favorites")) });
@@ -2549,15 +2988,33 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.show_history(true);
         ui.history.reading = Some(id);
     }),
+    // Two personas: the address bar's chip, and the sidebar's sections.
+    ("personas", demo_personas),
+    ("personas-sidebar", |ui| {
+        demo_personas(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+    }),
 ];
 
 pub fn demo_tabs(ui: &mut Ui) {
+    let p = ui.prefs.first_persona().id.clone();
     ui.tabs = vec![
-        Tab { id: 1, url: "https://en.wikipedia.org/wiki/Lisbon".into(), title: "Lisbon - Wikipedia".into(), zoom: 1.0, ..Tab::default() },
-        Tab { id: 2, url: "https://news.ycombinator.com/".into(), title: "Hacker News".into(), zoom: 1.0, ..Tab::default() },
-        Tab { id: 3, url: "https://github.com/".into(), title: "GitHub".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 1, persona: p.clone(), url: "https://en.wikipedia.org/wiki/Lisbon".into(), title: "Lisbon - Wikipedia".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 2, persona: p.clone(), url: "https://news.ycombinator.com/".into(), title: "Hacker News".into(), zoom: 1.0, ..Tab::default() },
+        Tab { id: 3, persona: p, url: "https://github.com/".into(), title: "GitHub".into(), zoom: 1.0, ..Tab::default() },
     ];
     ui.active = 0;
+}
+
+/// Two personas, Personal and Work, with tabs in each and a Work tab in front.
+pub fn demo_personas(ui: &mut Ui) {
+    demo_tabs(ui);
+    let work = Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into() };
+    ui.prefs.personas.push(work.clone());
+    ui.tabs.push(Tab { id: 4, persona: work.id.clone(), url: "https://mail.google.com/mail/u/0/".into(), title: "Inbox – Gmail".into(), zoom: 1.0, ..Tab::default() });
+    ui.tabs.push(Tab { id: 5, persona: work.id, url: "https://acme.atlassian.net/".into(), title: "Acme – Jira".into(), zoom: 1.0, ..Tab::default() });
+    ui.active = 3;
 }
 
 fn demo_log(ui: &mut Ui) {
@@ -2569,6 +3026,13 @@ fn demo_log(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_fill_never_repeats_what_the_page_said() {
+        assert_eq!(super::fill_error("no password field on this page"), "no password field on this page");
+        assert_eq!(super::fill_error("the page changed site before the password was filled"), "the page changed site before the password was filled");
+        assert_eq!(super::fill_error("hunter2"), "the page refused the login form", "a page can't smuggle the password out");
+    }
+
     use super::*;
 
     fn rt(ui: Ui) -> rune::Runtime<Ui> {
@@ -3147,6 +3611,159 @@ mod tests {
         let sheet = rect(&r, "sheet");
         assert_eq!(edge.rect[0], sheet[0] + sheet[2], "it fills the gap beside the sheet");
         assert_eq!(rect(&r, "content")[0], edge.rect[0] + GAP, "and the page starts after it");
+    }
+
+    #[test]
+    fn with_one_persona_nothing_about_personas_is_drawn() {
+        for layout in ["top", "side"] {
+            let mut ui = Ui::headless();
+            demo_tabs(&mut ui);
+            (ui.prefs.layout, ui.prefs.sidebar) = (layout.into(), true);
+            let r = rt(ui);
+            assert!(r.find("persona-chip").is_none() && r.find("ps-head0").is_none(), "{layout}");
+            assert!(r.find("title-tabs").is_some() && r.find("newrow").is_some(), "{layout}: the sidebar is as it was");
+        }
+    }
+
+    #[test]
+    fn a_dragged_tab_stays_in_its_personas_section() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
+        let mut r = rt(ui);
+        let t3 = rect(&r, "vtab3");
+        let (x, y) = (t3[0] + t3[2] / 2.0, t3[1] + t3[3] / 2.0);
+        r.pointer_down(x, y);
+        for step in 1..=6 {
+            r.pointer_move(x, y + step as f32 * t3[3]);
+            r.frame(1.0 / 60.0);
+        }
+        r.pointer_up(x, y + 6.0 * t3[3]);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [1, 2, 3, 4, 5], "Personal's last tab can't land among Work's");
+
+        let t4 = rect(&r, "vtab4");
+        let (x, y) = (t4[0] + t4[2] / 2.0, t4[1] + t4[3] / 2.0);
+        r.pointer_down(x, y);
+        r.pointer_move(x, y + t4[3]);
+        r.frame(1.0 / 60.0);
+        r.pointer_up(x, y + t4[3]);
+        r.frame(1.0 / 60.0);
+        assert_eq!(tab_ids(&r), [1, 2, 3, 5, 4], "but tabs still reorder within a persona");
+    }
+
+    #[test]
+    fn the_saved_session_remembers_each_tabs_persona() {
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let s = ui.session_snapshot();
+        let work = ui.prefs.personas[1].id.clone();
+        let first = ui.prefs.first_persona().id.clone();
+        assert_eq!(s.personas, [first.clone(), first.clone(), first, work.clone(), work]);
+        assert_eq!(s.active, 3, "a Work tab was in front");
+    }
+
+    #[test]
+    fn a_second_persona_brings_the_chip_and_one_sidebar_section_each() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        (ui.prefs.layout, ui.prefs.sidebar) = ("side".into(), true);
+        let r = rt(ui);
+        assert_eq!(label_of(&r, "persona-chip"), "Persona: Work", "the active tab is a Work tab");
+        assert!(r.find("ps-head0").is_some() && r.find("ps-head1").is_some() && r.find("title-tabs").is_none());
+        let y = |k: &str| rect(&r, k)[1];
+        assert!(y("ps-head0") < y("vtab1") && y("vtab3") < y("newrow-0") && y("newrow-0") < y("ps-head1"), "Personal's tabs and New Tab sit under Personal");
+        assert!(y("ps-head1") < y("vtab4") && y("vtab5") < y("newrow-1"), "and Work's under Work");
+    }
+
+    #[test]
+    fn a_new_tab_goes_with_its_personas_tabs() {
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        assert_eq!(ui.insert_index(&work), 5, "after the last Work tab");
+        assert_eq!(ui.insert_index(crate::persona::DEFAULT_ID), 3, "after the last Personal tab, before Work's");
+        ui.select(0);
+        assert_eq!(ui.active_persona(), crate::persona::DEFAULT_ID, "⌘T opens in the active tab's persona");
+        ui.select(4);
+        assert_eq!(ui.active_persona(), work);
+    }
+
+    #[test]
+    fn each_persona_has_its_own_favorites_in_the_sidebar() {
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        ui.shared.library.lock().unwrap().get(&work).toggle_favorite("https://acme.atlassian.net/", "Jira");
+        ui.select(0);
+        assert!(ui.favorites.is_empty(), "Personal has none");
+        ui.select(3);
+        assert_eq!(ui.favorites.iter().map(|f| f.url.as_str()).collect::<Vec<_>>(), ["https://acme.atlassian.net/"]);
+    }
+
+    #[test]
+    fn the_key_is_hollow_when_only_another_persona_has_a_login() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let work = ui.prefs.personas[1].id.clone();
+        ui.shared.login_origins.lock().unwrap().insert("https://mail.google.com".into(), vec![crate::persona::DEFAULT_ID.into()]);
+        ui.tabs[3].login = true;
+        assert_eq!(ui.key_button(&ui.tabs[3]), Some(KeyLook::Elsewhere(vec![crate::persona::DEFAULT_ID.into()])));
+        assert_eq!(label_of(&rt(ui), "keybtn"), "No Work login. Saved in Personal.");
+
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        ui.shared.login_origins.lock().unwrap().insert("https://mail.google.com".into(), vec![crate::persona::DEFAULT_ID.into(), work]);
+        ui.tabs[3].login = true;
+        assert_eq!(ui.key_button(&ui.tabs[3]), Some(KeyLook::Own));
+        assert_eq!(label_of(&rt(ui), "keybtn"), "Fill saved password");
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        assert!(rt(ui).find("keybtn").is_none(), "no login form, no key");
+    }
+
+    #[test]
+    fn a_deleted_personas_logins_draw_no_key() {
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.shared.login_origins.lock().unwrap().insert("https://news.ycombinator.com".into(), vec!["0123456789abcdef4123456789abcdef".into()]);
+        ui.tabs[1].login = true;
+        assert_eq!(ui.key_button(&ui.tabs[1]), None, "a persona that's gone has no logins to offer");
+    }
+
+    #[test]
+    fn deleting_a_persona_takes_its_tabs_and_the_last_one_stays() {
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+        let work = ui.prefs.personas[1].id.clone();
+        ui.shared.library.lock().unwrap().get(&work).visit("https://acme.atlassian.net/", "Jira");
+        ui.settings.login_persona = Some(work.clone());
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.delete_persona(&work, tx));
+        r.frame(0.1);
+        assert_eq!(r.state.prefs.personas.len(), 1);
+        assert_eq!(r.state.shared.config().personas.len(), 1, "saved");
+        assert_eq!(r.state.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3], "its tabs went first");
+        assert_eq!(r.state.settings.login_persona, None, "Passwords no longer filters on it");
+        assert!(r.state.shared.library.lock().unwrap().get(&work).history.is_empty(), "its history went too");
+        assert!(r.find("persona-chip").is_none(), "one persona again: no chip");
+        r.update(|ui, tx| ui.delete_persona(crate::persona::DEFAULT_ID, tx));
+        assert_eq!(r.state.prefs.personas.len(), 1, "the last persona can't be deleted");
+    }
+
+    #[test]
+    fn a_page_that_cant_reopen_elsewhere_keeps_its_tab() {
+        // Headless, WebKit can't make the new page: the tab mustn't be lost on the way.
+        let mut ui = Ui::headless();
+        demo_personas(&mut ui);
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.reopen_in(crate::persona::DEFAULT_ID, tx));
+        assert_eq!(r.state.tabs.len(), 5);
+        assert_eq!(r.state.active_id(), 4);
     }
 
     #[test]

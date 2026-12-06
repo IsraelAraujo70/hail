@@ -13,6 +13,7 @@ mod agent;
 mod audio;
 mod chrome;
 mod config;
+mod fill;
 mod i18n;
 mod history;
 mod library;
@@ -20,6 +21,7 @@ mod load;
 mod mascot;
 mod media;
 mod memory;
+mod persona;
 mod providers;
 mod session;
 mod settings;
@@ -28,8 +30,10 @@ mod ui;
 mod updater;
 mod vault;
 mod web;
+#[cfg(target_os = "macos")]
+mod webkit_store;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -42,7 +46,7 @@ use agent::{Agent, Browser, Outcome};
 use audio::AudioEvent;
 use config::Config;
 use i18n::{tr, tr_with};
-use library::Library;
+use library::Libraries;
 use ui::{Kind, Role, Ui};
 
 pub const START: &str = "vb://start/";
@@ -54,7 +58,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// reach it through `ui(..)`.
 pub struct Shared {
     pub config: Mutex<Config>,
-    pub library: Arc<Mutex<Library>>,
+    /// History and favorites, one library per persona.
+    pub library: Arc<Mutex<Libraries>>,
     pub listening: AtomicBool,
     pub mic: Arc<audio::Control>,
     pub cancel: Arc<AtomicBool>,
@@ -63,8 +68,9 @@ pub struct Shared {
     pub loading: AtomicBool,
     /// Title and URL of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<(String, String)>, usize)>,
-    /// Origins with a saved password (no passwords), so page loads never touch the Keychain.
-    pub login_origins: Mutex<HashSet<String>>,
+    /// Origins with a saved password and the personas that have one there (no passwords, no
+    /// usernames), so page loads never touch the Keychain.
+    pub login_origins: Mutex<HashMap<String, Vec<String>>>,
     /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
     pub memory: Arc<Mutex<memory::Store>>,
     pub commands: Sender<String>,
@@ -105,13 +111,30 @@ pub fn refresh_logins(shared: &Arc<Shared>) {
             eprintln!("[vault] {e}");
             Vec::new()
         });
-        *shared.login_origins.lock().unwrap() = logins.iter().map(|l| l.origin.clone()).collect();
-        let list: Vec<(String, String)> = logins.into_iter().map(|l| (l.origin, l.username)).collect();
+        let personas: Vec<String> = shared.config.lock().unwrap().personas.iter().map(|p| p.id.clone()).collect();
+        let (origins, list) = index_logins(&logins, &personas);
+        *shared.login_origins.lock().unwrap() = origins;
         shared.ui(move |ui, _| {
             ui.settings.logins = Some(list);
             ui.sync_tabs();
         });
     });
+}
+
+/// What the window knows of the saved logins (no passwords): the personas with a login at each
+/// origin, and the list Settings shows. A login of a persona that no longer exists (its deletion
+/// still on its way out of the Keychain, or refused there) belongs to nobody: it's left out.
+fn index_logins(logins: &[chrome::Login], personas: &[String]) -> (HashMap<String, Vec<String>>, Vec<settings::SavedLogin>) {
+    let mut origins: HashMap<String, Vec<String>> = HashMap::new();
+    let mut list = Vec::new();
+    for l in logins.iter().filter(|l| personas.iter().any(|p| p == l.persona())) {
+        let at = origins.entry(l.origin.clone()).or_default();
+        if !at.iter().any(|p| p == l.persona()) {
+            at.push(l.persona().to_owned());
+        }
+        list.push(settings::SavedLogin { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona().to_owned() });
+    }
+    (origins, list)
 }
 
 /// The agent's view of the window: every call hops to the UI thread.
@@ -221,9 +244,10 @@ impl Browser for PageHandle {
         self.0.ui(move |ui, _| ui.close(index.unwrap_or(ui.active)));
     }
 
-    fn fill_login(&self) -> String {
+    fn fill_login(&self, username: Option<&str>) -> String {
         let (tx, rx) = mpsc::channel();
-        self.0.ui(move |ui, _| ui.fill_login(tx));
+        let username = username.map(str::to_owned);
+        self.0.ui(move |ui, _| ui.fill_login(username, tx));
         self.ask_ui(rx, Duration::from_secs(30)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
@@ -438,11 +462,13 @@ fn simulate(files: Vec<String>, audio_tx: Sender<AudioEvent>, idle: Receiver<()>
     });
 }
 
-/// The `vb://start/` page: favorites and the most visited sites.
-pub fn start_page(shared: &Shared) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
-    let (mode, hotkey) = {
+/// The `vb://start/` page of a tab in `persona`: that persona's favorites and most visited sites,
+/// under its name when there are several.
+pub fn start_page(shared: &Shared, persona: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    let (mode, hotkey, name) = {
         let c = shared.config.lock().unwrap();
-        (c.mic_mode.clone(), hotkey_label(&c.hotkey))
+        let name = if c.personas.len() > 1 { c.persona(persona).map(persona::Persona::label).unwrap_or_default() } else { String::new() };
+        (c.mic_mode.clone(), hotkey_label(&c.hotkey), name)
     };
     let hint = match mode.as_str() {
         "push" => tr_with("start.hint_push", &[("hotkey", &hotkey)]),
@@ -458,8 +484,9 @@ pub fn start_page(shared: &Shared) -> wry::http::Response<std::borrow::Cow<'stat
         "skipper": tr("mascot.idle"),
     });
     let data = {
-        let lib = shared.library.lock().unwrap();
-        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint, "t": words})
+        let mut libs = shared.library.lock().unwrap();
+        let lib = libs.get(persona);
+        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint, "persona": name, "t": words})
     };
     let html = include_str!("start.html")
         .replace("__LANG__", i18n::current().tag())
@@ -677,7 +704,7 @@ fn main() {
     apply_language(&config.language);
     rune::set_labels(rune_label);
     let scheme = color_scheme(&config.theme);
-    let library = Arc::new(Mutex::new(Library::load()));
+    let library = Arc::new(Mutex::new(Libraries::on_disk()));
     {
         // Save history every half minute; it's also saved on quit.
         let library = library.clone();
@@ -776,11 +803,20 @@ fn main() {
                 }
                 ui.mic_error = mic_error;
                 let saved = (!ui.simulating && ui.prefs.restore_tabs).then(session::Session::load).flatten();
+                // Restored tabs come first, in order: each reopens in the persona it was in.
+                let restored = saved.clone().filter(|s| !s.tabs.is_empty());
                 let (startup, active) = session::startup_tabs(urls, std::mem::take(&mut ui.launch_urls), ui.prefs.restore_tabs, ui.simulating, saved);
-                for u in startup {
-                    ui.open_tab(Some(u), false, tx);
+                let first = ui.active_persona();
+                let mut active_id = None;
+                for (i, u) in startup.into_iter().enumerate() {
+                    let persona = restored.as_ref().and_then(|s| s.persona(i)).map_or(first.clone(), str::to_owned);
+                    if ui.open_tab_in(Some(u), &persona, false, tx) && i == active {
+                        active_id = Some(ui.active_id());
+                    }
                 }
-                ui.select(active.min(ui.tabs.len().saturating_sub(1)));
+                // Tabs sit in their persona's section, so the one to show is found by id, not slot.
+                let at = active_id.and_then(|id| ui.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
+                ui.select(at.min(ui.tabs.len().saturating_sub(1)));
                 ui.session_ready = true;
                 ui.save_session();
                 ui.set_mode();
@@ -812,6 +848,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_deleted_personas_logins_belong_to_nobody_until_they_are_gone() {
+        let login = |user: &str, persona: Option<&str>| crate::chrome::Login { origin: "https://mail.example.com".into(), username: user.into(), password: "pw".into(), persona: persona.map(str::to_owned) };
+        let work = "0123456789abcdef4123456789abcdef".to_owned();
+        // Personal was deleted, so Work is first now; its logins (saved before personas, so with no
+        // persona) haven't left the Keychain yet.
+        let logins = [login("you@gmail.com", None), login("ana@acme.com", Some(&work))];
+        let (origins, list) = super::index_logins(&logins, &[work.clone()]);
+        assert_eq!(origins["https://mail.example.com"], [work.clone()], "Personal's login doesn't become Work's");
+        assert_eq!(list.iter().map(|l| l.username.as_str()).collect::<Vec<_>>(), ["ana@acme.com"]);
+        let (origins, _) = super::index_logins(&logins, &[crate::persona::DEFAULT_ID.into(), work.clone()]);
+        assert_eq!(origins["https://mail.example.com"], [crate::persona::DEFAULT_ID.to_owned(), work]);
+    }
+
     #[test]
     fn shortcuts_are_written_the_mac_way() {
         assert_eq!(super::hotkey_label("alt+Space"), "⌥Space");
@@ -858,7 +908,7 @@ mod tests {
         let page = |lang: &str| {
             crate::i18n::apply(lang);
             let ui = crate::ui::Ui::headless();
-            String::from_utf8(super::start_page(&ui.shared).into_body().into_owned()).unwrap()
+            String::from_utf8(super::start_page(&ui.shared, crate::persona::DEFAULT_ID).into_body().into_owned()).unwrap()
         };
         let en = page("en");
         assert!(en.contains("<html lang=\"en\">") && en.contains("<title>Start Page</title>") && en.contains("Where to?") && en.contains("Open YouTube"), "{en}");
