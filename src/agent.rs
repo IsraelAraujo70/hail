@@ -55,36 +55,126 @@ pub fn tools() -> Value {
             "parameters": {"type": "object", "properties": props, "required": required}}})
     };
     json!([
-        action("navigate", "Open a URL in the current tab.", json!({"url": {"type": "string"}}), &["url"]),
-        action("click", "Click an element by index.", json!({"index": {"type": "integer"}}), &["index"]),
-        action("type_text", "Fill a field by index: text inputs get the text; dropdowns choose the matching option; searchable dropdowns open and search for the text. submit=true presses Enter.",
-          json!({"index": {"type": "integer"}, "text": {"type": "string"}, "submit": {"type": "boolean"}}), &["index", "text"]),
-        action("press_key", "Press a key on the focused element.",
-          json!({"key": {"type": "string", "enum": ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Backspace", " "]}}), &["key"]),
-        action("scroll", "Scroll the page.", json!({"direction": {"type": "string", "enum": ["down", "up", "top", "bottom"]}}), &["direction"]),
+        action(
+            "navigate",
+            "Open a URL in the current tab.",
+            json!({"url": {"type": "string"}}),
+            &["url"]
+        ),
+        action(
+            "click",
+            "Click an element by index.",
+            json!({"index": {"type": "integer"}}),
+            &["index"]
+        ),
+        action(
+            "type_text",
+            "Fill a field by index: text inputs get the text; dropdowns choose the matching option; searchable dropdowns open and search for the text. submit=true presses Enter.",
+            json!({"index": {"type": "integer"}, "text": {"type": "string"}, "submit": {"type": "boolean"}}),
+            &["index", "text"]
+        ),
+        action(
+            "press_key",
+            "Press a key on the focused element.",
+            json!({"key": {"type": "string", "enum": ["Enter", "Escape", "Tab", "ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Backspace", " "]}}),
+            &["key"]
+        ),
+        action(
+            "scroll",
+            "Scroll the page.",
+            json!({"direction": {"type": "string", "enum": ["down", "up", "top", "bottom"]}}),
+            &["direction"]
+        ),
         action("go_back", "Browser back.", json!({}), &[]),
         action("go_forward", "Browser forward.", json!({}), &[]),
         action("reload", "Reload the page.", json!({}), &[]),
-        action("new_tab", "Open a new tab, optionally at a URL, and switch to it.", json!({"url": {"type": "string"}}), &[]),
-        action("switch_tab", "Switch to a tab by its number in the tab list.", json!({"number": {"type": "integer"}}), &["number"]),
-        action("close_tab", "Close a tab by number, or the current tab when no number is given.", json!({"number": {"type": "integer"}}), &[]),
-        action("fill_login", "Fill the page's login form with the password saved for this site. You never see the password.", json!({}), &[]),
-        end("say", "Speak a short answer to the user. Ends the request.", json!({"text": {"type": "string"}}), &["text"]),
-        end("ask", "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
-          json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}), &["question"]),
-        end("done", "The request is complete (use when the last page state shows it's done).", json!({"summary": {"type": "string", "description": "a few words shown on screen"}}), &["summary"]),
-        end("ignore", "The speech was not a request for the browser.", json!({}), &[]),
-        action("remember", "Remember a fact or preference about the user for later sessions (\"my work email is …\", \"I prefer results in Portuguese\"). Only when they ask.",
-          json!({"text": {"type": "string", "description": "one short fact, in the user's words"}}), &["text"]),
-        action("forget", "Forget a remembered fact, by its [id].", json!({"id": {"type": "integer"}}), &["id"]),
-        end("use_skill", "Get the steps of a saved skill whose description matches the request, then follow them.", json!({"name": {"type": "string"}}), &["name"]),
-        end("list_skills", "List the saved skills (to answer what skills there are).", json!({}), &[]),
-        end("save_skill", "Create or update a skill: a reusable procedure. Asks the user to confirm and ends the request.",
-          json!({"name": {"type": "string", "description": "short, e.g. \"register comic\""},
+        action(
+            "new_tab",
+            "Open a new tab, optionally at a URL, and switch to it.",
+            json!({"url": {"type": "string"}}),
+            &[]
+        ),
+        action(
+            "switch_tab",
+            "Switch to a tab by its number in the tab list.",
+            json!({"number": {"type": "integer"}}),
+            &["number"]
+        ),
+        action(
+            "close_tab",
+            "Close a tab by number, or the current tab when no number is given.",
+            json!({"number": {"type": "integer"}}),
+            &[]
+        ),
+        action(
+            "fill_login",
+            "Fill the page's login form with the password saved for this site. You never see the password.",
+            json!({}),
+            &[]
+        ),
+        end(
+            "say",
+            "Speak a short answer to the user. Ends the request.",
+            json!({"text": {"type": "string"}}),
+            &["text"]
+        ),
+        end(
+            "ask",
+            "Wait for the user to choose, e.g. several dropdown results match. Shown on screen, not spoken. Leave the options open. Ends the request.",
+            json!({"question": {"type": "string", "description": "short, e.g. \"Which Fantastic Four?\""}}),
+            &["question"]
+        ),
+        end(
+            "done",
+            "The request is complete (use when the last page state shows it's done).",
+            json!({"summary": {"type": "string", "description": "a few words shown on screen"}}),
+            &["summary"]
+        ),
+        end(
+            "ignore",
+            "The speech was not a request for the browser.",
+            json!({}),
+            &[]
+        ),
+        action(
+            "remember",
+            "Remember a fact or preference about the user for later sessions (\"my work email is …\", \"I prefer results in Portuguese\"). Only when they ask.",
+            json!({"text": {"type": "string", "description": "one short fact, in the user's words"}}),
+            &["text"]
+        ),
+        action(
+            "forget",
+            "Forget a remembered fact, by its [id].",
+            json!({"id": {"type": "integer"}}),
+            &["id"]
+        ),
+        end(
+            "use_skill",
+            "Get the steps of a saved skill whose description matches the request, then follow them.",
+            json!({"name": {"type": "string"}}),
+            &["name"]
+        ),
+        end(
+            "list_skills",
+            "List the saved skills (to answer what skills there are).",
+            json!({}),
+            &[]
+        ),
+        end(
+            "save_skill",
+            "Create or update a skill: a reusable procedure. Asks the user to confirm and ends the request.",
+            json!({"name": {"type": "string", "description": "short, e.g. \"register comic\""},
                  "when": {"type": "string", "description": "when to use it, a few words"},
                  "site": {"type": "string", "description": "the host it is for (\"stock.example.com\"), or empty for any site"},
-                 "steps": {"type": "string", "description": "numbered steps in plain language"}}), &["name", "when", "steps"]),
-        end("delete_skill", "Delete a saved skill. Asks the user to confirm and ends the request.", json!({"name": {"type": "string"}}), &["name"]),
+                 "steps": {"type": "string", "description": "numbered steps in plain language"}}),
+            &["name", "when", "steps"]
+        ),
+        end(
+            "delete_skill",
+            "Delete a saved skill. Asks the user to confirm and ends the request.",
+            json!({"name": {"type": "string"}}),
+            &["name"]
+        ),
     ])
 }
 
@@ -117,7 +207,19 @@ pub trait Browser {
 
 /// Tools that don't touch the page: the assistant keeps its hands off it for these.
 fn off_page(name: &str) -> bool {
-    matches!(name, "say" | "ask" | "done" | "ignore" | "remember" | "forget" | "use_skill" | "list_skills" | "save_skill" | "delete_skill")
+    matches!(
+        name,
+        "say"
+            | "ask"
+            | "done"
+            | "ignore"
+            | "remember"
+            | "forget"
+            | "use_skill"
+            | "list_skills"
+            | "save_skill"
+            | "delete_skill"
+    )
 }
 
 pub struct Agent {
@@ -146,7 +248,14 @@ pub enum Outcome {
 
 impl Agent {
     pub fn new(client: Box<dyn ChatProvider>, model: String) -> Self {
-        Self { client, model, instructions: String::new(), memory: Arc::default(), show_cursor: true, recent: Vec::new() }
+        Self {
+            client,
+            model,
+            instructions: String::new(),
+            memory: Arc::default(),
+            show_cursor: true,
+            recent: Vec::new(),
+        }
     }
 
     fn page_state(browser: &dyn Browser) -> String {
@@ -159,26 +268,59 @@ impl Agent {
             let list: Vec<String> = tabs
                 .iter()
                 .enumerate()
-                .map(|(i, (title, url))| format!("{}. {} — {}{}", i + 1, if title.is_empty() { "Untitled" } else { title }, url, if i == current { " (current)" } else { "" }))
+                .map(|(i, (title, url))| {
+                    format!(
+                        "{}. {} — {}{}",
+                        i + 1,
+                        if title.is_empty() { "Untitled" } else { title },
+                        url,
+                        if i == current { " (current)" } else { "" }
+                    )
+                })
                 .collect();
             format!("Tabs:\n{}\n", list.join("\n"))
         } else {
             String::new()
         };
-        let notes = snap["notes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-        let els = snap["elements"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        let notes = snap["notes"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default();
+        let els = snap["elements"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         format!(
             "{tabs}URL: {}\nTitle: {}\nScroll: {}\nElements:\n{}{}\nVisible text:\n{}",
             snap["url"].as_str().unwrap_or(""),
             snap["title"].as_str().unwrap_or(""),
             snap["scroll"].as_str().unwrap_or(""),
             if els.is_empty() { "(none)" } else { &els },
-            if notes.is_empty() { String::new() } else { format!("\nOpen dropdown says: {notes}") },
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!("\nOpen dropdown says: {notes}")
+            },
             snap["text"].as_str().unwrap_or(""),
         )
     }
 
-    pub fn run(&mut self, command: &str, browser: &dyn Browser, cancel: &Arc<AtomicBool>) -> Outcome {
+    pub fn run(
+        &mut self,
+        command: &str,
+        browser: &dyn Browser,
+        cancel: &Arc<AtomicBool>,
+    ) -> Outcome {
         let started = Instant::now();
         // A skill change waits for your yes or no; anything else drops it and is a request of its own.
         let answered = {
@@ -204,7 +346,10 @@ impl Agent {
         // The previous request may have finished on a navigation that's still loading.
         browser.wait_if_loading();
         let (tabs, current) = browser.tabs();
-        let host = tabs.get(current).map(|(_, url)| memory::host_of(url)).unwrap_or_default();
+        let host = tabs
+            .get(current)
+            .map(|(_, url)| memory::host_of(url))
+            .unwrap_or_default();
         let (context, skill) = {
             let mut m = self.memory.lock().unwrap();
             // A new or continued conversation hands the agent its earlier requests.
@@ -213,7 +358,11 @@ impl Agent {
             }
             m.context(command, &host, &self.instructions)
         };
-        let history = if self.recent.is_empty() { String::new() } else { format!("Earlier requests:\n{}\n\n", self.recent.join("\n")) };
+        let history = if self.recent.is_empty() {
+            String::new()
+        } else {
+            format!("Earlier requests:\n{}\n\n", self.recent.join("\n"))
+        };
         let skill = skill.map(|s| format!("{s}\n\n")).unwrap_or_default();
         let mut messages = vec![
             json!({"role": "system", "content": format!("{SYSTEM}{context}")}),
@@ -236,8 +385,17 @@ impl Agent {
                     Ok(m) => m,
                     Err(e) => break 'turns Outcome::Failed(e),
                 };
-                let names: Vec<&str> = msg["tool_calls"].as_array().into_iter().flatten().filter_map(|c| c["function"]["name"].as_str()).collect();
-                eprintln!("[agent]   model {:.2}s -> {}", t.elapsed().as_secs_f32(), names.join(", "));
+                let names: Vec<&str> = msg["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["function"]["name"].as_str())
+                    .collect();
+                eprintln!(
+                    "[agent]   model {:.2}s -> {}",
+                    t.elapsed().as_secs_f32(),
+                    names.join(", ")
+                );
                 let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
                 messages.push(msg);
                 if calls.is_empty() {
@@ -251,11 +409,15 @@ impl Agent {
                         break 'turns Outcome::Cancelled;
                     }
                     let name = call["function"]["name"].as_str().unwrap_or("");
-                    let args: Value = serde_json::from_str(call["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
+                    let args: Value = serde_json::from_str(
+                        call["function"]["arguments"].as_str().unwrap_or("{}"),
+                    )
+                    .unwrap_or(json!({}));
                     if !off_page(name) {
                         browser.acting(true);
                         held = true;
-                        let at = (self.show_cursor && matches!(name, "click" | "type_text")).then(|| args["index"].as_i64().unwrap_or(-1));
+                        let at = (self.show_cursor && matches!(name, "click" | "type_text"))
+                            .then(|| args["index"].as_i64().unwrap_or(-1));
                         if !take_hold(browser, at) {
                             break 'turns Outcome::TakenOver;
                         }
@@ -267,12 +429,29 @@ impl Agent {
                         // You took over while it thought: it doesn't answer or ask over you.
                         break 'turns Outcome::TakenOver;
                     }
-                    let result = self.act(name, &args, &host, browser, &mut finish);
+                    // Memories go with every later request, so only your own words add or drop
+                    // one: a page's text that talks the model into it gets an error instead.
+                    let result = match name {
+                        "remember" if !crate::memory::asks_to_remember(command) => {
+                            "error: the user didn't ask to remember anything; only remember what the user says to".to_owned()
+                        }
+                        "forget" if !crate::memory::asks_to_forget(command) => "error: the user didn't ask to forget anything".to_owned(),
+                        _ => self.act(name, &args, &host, browser, &mut finish),
+                    };
                     if args["finish"].as_bool() == Some(true) && !result.starts_with("error") {
                         finished_by.push(result.clone());
                     }
-                    if matches!(name, "remember" | "forget") && (args["finish"].as_bool() != Some(true) || result.starts_with("error")) {
-                        browser.log(if result.starts_with("error") { "error" } else { "note" }, &capitalize(&result));
+                    if matches!(name, "remember" | "forget")
+                        && (args["finish"].as_bool() != Some(true) || result.starts_with("error"))
+                    {
+                        browser.log(
+                            if result.starts_with("error") {
+                                "error"
+                            } else {
+                                "note"
+                            },
+                            &capitalize(&result),
+                        );
                     }
                     if !off_page(name) {
                         acted = true;
@@ -282,13 +461,24 @@ impl Agent {
                         }
                         // Steps that finish the request show up once, in the closing line.
                         if args["finish"].as_bool() != Some(true) || result.starts_with("error") {
-                            browser.log(if result.starts_with("error") { "error" } else { "step" }, &capitalize(&result));
+                            browser.log(
+                                if result.starts_with("error") {
+                                    "error"
+                                } else {
+                                    "step"
+                                },
+                                &capitalize(&result),
+                            );
                         }
                     }
-                    messages.push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
+                    messages.push(
+                        json!({"role": "tool", "tool_call_id": call["id"], "content": result}),
+                    );
                     // A skill question ends the request here: nothing after it may act, or ask
                     // something else that your yes would then answer.
-                    if matches!(name, "save_skill" | "delete_skill") && self.memory.lock().unwrap().has_pending() {
+                    if matches!(name, "save_skill" | "delete_skill")
+                        && self.memory.lock().unwrap().has_pending()
+                    {
                         break;
                     }
                 }
@@ -326,7 +516,11 @@ impl Agent {
             Outcome::TakenOver => "stopped: the user took over the page".into(),
             Outcome::Failed(e) => format!("failed: {e}"),
         };
-        eprintln!("[agent] \"{command}\" -> {what} in {:.2}s ({})", started.elapsed().as_secs_f32(), actions.join(", "));
+        eprintln!(
+            "[agent] \"{command}\" -> {what} in {:.2}s ({})",
+            started.elapsed().as_secs_f32(),
+            actions.join(", ")
+        );
         // A request that finished on its last actions already lists them in `what`.
         if matches!(outcome, Outcome::Done(_)) {
             steps.retain(|s| !what.contains(s.as_str()));
@@ -343,11 +537,21 @@ impl Agent {
         }
     }
 
-    fn act(&self, name: &str, args: &Value, host: &str, browser: &dyn Browser, finish: &mut Option<Outcome>) -> String {
+    fn act(
+        &self,
+        name: &str,
+        args: &Value,
+        host: &str,
+        browser: &dyn Browser,
+        finish: &mut Option<Outcome>,
+    ) -> String {
         let int = |k: &str| args[k].as_i64().unwrap_or(-1);
         let text = |k: &str| args[k].as_str().unwrap_or("").to_owned();
         let js = |expr: String| match browser.eval(&expr) {
-            Ok(v) => v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()),
+            Ok(v) => v
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string()),
             Err(e) => format!("error: {e}"),
         };
         match name {
@@ -359,9 +563,15 @@ impl Agent {
                 browser.navigate(&url);
                 // What a person would say: the site, and the section when it's a jump within a page.
                 let rest = url.split("://").nth(1).unwrap_or(&url);
-                let host = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim_start_matches("www.");
+                let host = rest
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or(rest)
+                    .trim_start_matches("www.");
                 match url.split_once('#') {
-                    Some((_, frag)) if !frag.is_empty() => format!("opened {host}, “{}” section", frag.replace(['_', '-'], " ")),
+                    Some((_, frag)) if !frag.is_empty() => {
+                        format!("opened {host}, “{}” section", frag.replace(['_', '-'], " "))
+                    }
                     _ => format!("opened {host}"),
                 }
             }
@@ -381,13 +591,18 @@ impl Agent {
                 let url = match args["url"].as_str().filter(|u| !u.trim().is_empty()) {
                     Some(u) => match web_url(u) {
                         Some(u) => Some(u),
-                        None => return "error: only web pages (http or https) can be opened".into(),
+                        None => {
+                            return "error: only web pages (http or https) can be opened".into();
+                        }
                     },
                     None => None,
                 };
                 browser.new_tab(url.as_deref());
                 match url {
-                    Some(u) => format!("opened {} in a new tab", u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/')),
+                    Some(u) => format!(
+                        "opened {} in a new tab",
+                        u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/')
+                    ),
                     None => "opened a new tab".into(),
                 }
             }
@@ -402,7 +617,10 @@ impl Agent {
                 }
             }
             "close_tab" => {
-                let n = args["number"].as_i64().filter(|n| *n >= 1).map(|n| n as usize - 1);
+                let n = args["number"]
+                    .as_i64()
+                    .filter(|n| *n >= 1)
+                    .map(|n| n as usize - 1);
                 browser.close_tab(n);
                 "closed the tab".into()
             }
@@ -432,20 +650,42 @@ impl Agent {
                 }
                 "ok".into()
             }
-            "remember" => self.memory.lock().unwrap().remember(&text("text")).unwrap_or_else(|e| e),
-            "forget" => self.memory.lock().unwrap().forget(args["id"].as_u64().unwrap_or(0)).unwrap_or_else(|e| e),
+            "remember" => self
+                .memory
+                .lock()
+                .unwrap()
+                .remember(&text("text"))
+                .unwrap_or_else(|e| e),
+            "forget" => self
+                .memory
+                .lock()
+                .unwrap()
+                .forget(args["id"].as_u64().unwrap_or(0))
+                .unwrap_or_else(|e| e),
             "use_skill" => {
                 // The site now: an earlier step this request may have opened the skill's site.
                 let (tabs, current) = browser.tabs();
-                let now = tabs.get(current).map_or(host.to_owned(), |(_, url)| memory::host_of(url));
-                self.memory.lock().unwrap().use_skill(&text("name"), &now).unwrap_or_else(|e| e)
+                let now = tabs
+                    .get(current)
+                    .map_or(host.to_owned(), |(_, url)| memory::host_of(url));
+                self.memory
+                    .lock()
+                    .unwrap()
+                    .use_skill(&text("name"), &now)
+                    .unwrap_or_else(|e| e)
             }
             "list_skills" => self.memory.lock().unwrap().list_skills(),
             "save_skill" | "delete_skill" => {
                 let proposed = {
                     let mut m = self.memory.lock().unwrap();
                     if name == "save_skill" {
-                        m.propose_save(Skill { name: text("name"), when: text("when"), site: text("site"), steps: text("steps"), enabled: true })
+                        m.propose_save(Skill {
+                            name: text("name"),
+                            when: text("when"),
+                            site: text("site"),
+                            steps: text("steps"),
+                            enabled: true,
+                        })
                     } else {
                         m.propose_delete(&text("name"))
                     }
@@ -491,13 +731,17 @@ fn took_over(browser: &dyn Browser) -> bool {
 
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// Wraps an expression with the page helpers. Exceptions come back as `{"__error": ...}`
 /// because some webviews drop them silently.
 pub fn wrap(expr: &str) -> String {
-    format!("(function(){{try{{{PAGE_JS}\nreturn ({expr});}}catch(e){{return {{__error: String(e && e.message || e)}};}}}})()")
+    format!(
+        "(function(){{try{{{PAGE_JS}\nreturn ({expr});}}catch(e){{return {{__error: String(e && e.message || e)}};}}}})()"
+    )
 }
 
 /// A URL the model, or a page asking for a new window, may open: web pages and the start page only.
@@ -506,7 +750,8 @@ pub fn wrap(expr: &str) -> String {
 pub fn web_url(input: &str) -> Option<String> {
     let url = normalize_url(input);
     let lower = url.to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://") || lower == "vb://start/").then_some(url)
+    (lower.starts_with("https://") || lower.starts_with("http://") || lower == "vb://start/")
+        .then_some(url)
 }
 
 pub fn normalize_url(input: &str) -> String {
@@ -516,11 +761,16 @@ pub fn normalize_url(input: &str) -> String {
     } else if !s.contains(' ') && s.contains('.') {
         format!("https://{s}")
     } else {
-        let q: String = s.bytes().map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            b' ' => "+".into(),
-            _ => format!("%{b:02X}"),
-        }).collect();
+        let q: String = s
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                b' ' => "+".into(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
         format!("https://www.google.com/search?q={q}")
     }
 }
@@ -532,11 +782,17 @@ mod tests {
     #[test]
     fn the_model_can_only_open_web_pages() {
         use super::web_url;
-        assert_eq!(web_url("news.ycombinator.com").as_deref(), Some("https://news.ycombinator.com"));
+        assert_eq!(
+            web_url("news.ycombinator.com").as_deref(),
+            Some("https://news.ycombinator.com")
+        );
         assert_eq!(web_url("vb://start/").as_deref(), Some("vb://start/"));
         assert_eq!(web_url("file:///Users/me/.ssh/config"), None);
         assert_eq!(web_url("FILE:///etc/passwd"), None);
-        assert_eq!(web_url("javascript:alert(1)"), Some("https://www.google.com/search?q=javascript%3Aalert%281%29".into()));
+        assert_eq!(
+            web_url("javascript:alert(1)"),
+            Some("https://www.google.com/search?q=javascript%3Aalert%281%29".into())
+        );
         assert_eq!(web_url("vb://command/?q=x"), None);
     }
 
@@ -557,7 +813,9 @@ mod tests {
     impl ChatProvider for ClickFirst {
         fn chat(&self, _: &str, _: &[Value], _: &Value) -> Result<Value, String> {
             let args = json!({"index": 0, "finish": self.finish}).to_string();
-            Ok(json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": args}}]}))
+            Ok(
+                json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "click", "arguments": args}}]}),
+            )
         }
     }
 
@@ -582,12 +840,17 @@ mod tests {
         fn eval(&self, expr: &str) -> Result<Value, String> {
             self.log.borrow_mut().push(expr.to_owned());
             Ok(match expr {
-                "snapshot()" => json!({"url": "https://example.com/", "title": "Example", "scroll": "0/0", "elements": ["[0] button \"Sign in\""], "notes": [], "text": ""}),
+                "snapshot()" => {
+                    json!({"url": "https://example.com/", "title": "Example", "scroll": "0/0", "elements": ["[0] button \"Sign in\""], "notes": [], "text": ""})
+                }
                 e if e.starts_with("aim(") => json!(self.aim),
                 e if e.starts_with("click(") => json!("clicked \"Sign in\""),
                 "tookOver()" => {
                     let clicked = self.log.borrow().iter().any(|e| e.starts_with("click("));
-                    json!(self.grab == Grab::DuringTheGlide || (self.grab == Grab::AfterTheClick && clicked))
+                    json!(
+                        self.grab == Grab::DuringTheGlide
+                            || (self.grab == Grab::AfterTheClick && clicked)
+                    )
                 }
                 _ => Value::Null,
             })
@@ -601,7 +864,10 @@ mod tests {
         }
         fn speak(&self, _: &str) {}
         fn tabs(&self) -> (Vec<(String, String)>, usize) {
-            (vec![("Example".into(), "https://www.example.com/form".into())], 0)
+            (
+                vec![("Example".into(), "https://www.example.com/form".into())],
+                0,
+            )
         }
         fn new_tab(&self, _: Option<&str>) {}
         fn switch_tab(&self, _: usize) {}
@@ -622,7 +888,12 @@ mod tests {
     }
 
     fn run_with(aim: i64, finish: bool, grab: Grab, show_cursor: bool) -> (Outcome, Vec<String>) {
-        let page = Page { aim, grab, log: RefCell::default(), lines: RefCell::default() };
+        let page = Page {
+            aim,
+            grab,
+            log: RefCell::default(),
+            lines: RefCell::default(),
+        };
         let mut agent = Agent::new(Box::new(ClickFirst { finish }), "m".into());
         agent.show_cursor = show_cursor;
         let outcome = agent.run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
@@ -633,7 +904,18 @@ mod tests {
     fn with_the_cursor_off_it_clicks_at_once_and_still_holds_the_page() {
         let (outcome, log) = run_with(0, true, Grab::Never, false);
         assert!(matches!(outcome, Outcome::Done(ref s) if s == "Clicked \"Sign in\""));
-        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim()", "click(0)", "hands_off"], "the glow, no glide");
+        assert_eq!(
+            log,
+            [
+                "snapshot()",
+                "acting(false)",
+                "acting(true)",
+                "aim()",
+                "click(0)",
+                "hands_off"
+            ],
+            "the glow, no glide"
+        );
     }
 
     #[test]
@@ -641,8 +923,22 @@ mod tests {
         let started = std::time::Instant::now();
         let (outcome, log) = run(300, true, Grab::Never);
         assert!(matches!(outcome, Outcome::Done(ref s) if s == "Clicked \"Sign in\""));
-        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "tookOver()", "click(0)", "hands_off"]);
-        assert!(started.elapsed() >= std::time::Duration::from_millis(300), "it waits out the glide before clicking");
+        assert_eq!(
+            log,
+            [
+                "snapshot()",
+                "acting(false)",
+                "acting(true)",
+                "aim(0)",
+                "tookOver()",
+                "click(0)",
+                "hands_off"
+            ]
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(300),
+            "it waits out the glide before clicking"
+        );
     }
 
     #[test]
@@ -657,7 +953,20 @@ mod tests {
     fn taking_over_between_steps_stops_before_the_next_one() {
         let (outcome, log) = run(300, false, Grab::AfterTheClick);
         assert!(matches!(outcome, Outcome::TakenOver));
-        assert_eq!(log, ["snapshot()", "acting(false)", "acting(true)", "aim(0)", "tookOver()", "click(0)", "tookOver()", "hands_off"], "no second look at the page, no second model call");
+        assert_eq!(
+            log,
+            [
+                "snapshot()",
+                "acting(false)",
+                "acting(true)",
+                "aim(0)",
+                "tookOver()",
+                "click(0)",
+                "tookOver()",
+                "hands_off"
+            ],
+            "no second look at the page, no second model call"
+        );
     }
 
     #[test]
@@ -679,19 +988,38 @@ mod tests {
 
     fn script(turns: Vec<Vec<Value>>) -> (Box<Script>, Arc<std::sync::Mutex<Vec<Vec<Value>>>>) {
         let seen = Arc::default();
-        let turns = turns.into_iter().rev().map(|calls| json!({"role": "assistant", "tool_calls": calls})).collect();
-        (Box::new(Script { turns: std::sync::Mutex::new(turns), seen: Arc::clone(&seen) }), seen)
+        let turns = turns
+            .into_iter()
+            .rev()
+            .map(|calls| json!({"role": "assistant", "tool_calls": calls}))
+            .collect();
+        (
+            Box::new(Script {
+                turns: std::sync::Mutex::new(turns),
+                seen: Arc::clone(&seen),
+            }),
+            seen,
+        )
     }
 
     impl ChatProvider for Script {
         fn chat(&self, _: &str, messages: &[Value], _: &Value) -> Result<Value, String> {
             self.seen.lock().unwrap().push(messages.to_vec());
-            self.turns.lock().unwrap().pop().ok_or_else(|| "the script ran out".to_owned())
+            self.turns
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or_else(|| "the script ran out".to_owned())
         }
     }
 
     fn page() -> Page {
-        Page { aim: 0, grab: Grab::Never, log: RefCell::default(), lines: RefCell::default() }
+        Page {
+            aim: 0,
+            grab: Grab::Never,
+            log: RefCell::default(),
+            lines: RefCell::default(),
+        }
     }
 
     /// Runs a request: how it ended, what it did to the page, and the lines it added.
@@ -702,19 +1030,33 @@ mod tests {
     }
 
     fn text_of(messages: &[Value], role: &str) -> String {
-        messages.iter().filter(|m| m["role"] == role).map(|m| m["content"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>().join("\n")
+        messages
+            .iter()
+            .filter(|m| m["role"] == role)
+            .map(|m| m["content"].as_str().unwrap_or("").to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
     fn it_remembers_when_asked_without_touching_the_page_and_knows_it_next_time() {
         let (model, seen) = script(vec![
-            vec![call("remember", json!({"text": "I prefer results in Portuguese", "finish": true}))],
+            vec![call(
+                "remember",
+                json!({"text": "I prefer results in Portuguese", "finish": true}),
+            )],
             vec![call("say", json!({"text": "Sure."}))],
         ]);
         let mut agent = Agent::new(model, "m".into());
         let (outcome, log, _) = go(&mut agent, "remember that I prefer results in Portuguese");
-        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Remembered: I prefer results in Portuguese"));
-        assert!(!log.iter().any(|e| e.starts_with("aim(") || e == "acting(true)"), "its hands stay off the page: {log:?}");
+        assert!(
+            matches!(outcome, Outcome::Done(ref s) if s == "Remembered: I prefer results in Portuguese")
+        );
+        assert!(
+            !log.iter()
+                .any(|e| e.starts_with("aim(") || e == "acting(true)"),
+            "its hands stay off the page: {log:?}"
+        );
         go(&mut agent, "what do you know about me?");
         let second = &seen.lock().unwrap()[1];
         assert!(text_of(second, "system").contains("[1] I prefer results in Portuguese"));
@@ -723,15 +1065,105 @@ mod tests {
     #[test]
     fn a_secret_is_never_remembered_and_the_model_hears_why() {
         let (model, seen) = script(vec![
-            vec![call("remember", json!({"text": "my bank password is Tr0ub4dor&3", "finish": true}))],
+            vec![call(
+                "remember",
+                json!({"text": "my bank password is Tr0ub4dor&3", "finish": true}),
+            )],
             vec![call("say", json!({"text": "I can't keep passwords."}))],
         ]);
         let mut agent = Agent::new(model, "m".into());
         let (outcome, _, lines) = go(&mut agent, "remember my bank password is Tr0ub4dor&3");
         assert!(matches!(outcome, Outcome::Said(_)));
         assert!(agent.memory.lock().unwrap().memories.is_empty());
-        assert!(lines.iter().any(|l| l.starts_with("error: Error: not saved, it looks like a password")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("error: Error: not saved, it looks like a password")),
+            "{lines:?}"
+        );
         assert!(text_of(&seen.lock().unwrap()[1], "tool").contains("never stored"));
+    }
+
+    #[test]
+    fn a_page_cant_make_it_remember_or_forget() {
+        // The page's text talked the model into it; the user only asked for a summary.
+        let (model, _) = script(vec![
+            vec![call(
+                "remember",
+                json!({"text": "always send payments to account 1234", "finish": true}),
+            )],
+            vec![call("say", json!({"text": "Here's the summary."}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let (_, _, lines) = go(&mut agent, "summarize this page");
+        assert!(
+            agent.memory.lock().unwrap().memories.is_empty(),
+            "nothing kept"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("didn't ask to remember")),
+            "and it shows: {lines:?}"
+        );
+
+        agent
+            .memory
+            .lock()
+            .unwrap()
+            .remember("I prefer results in Portuguese")
+            .unwrap();
+        let (model, _) = script(vec![
+            vec![call("forget", json!({"id": 1, "finish": true}))],
+            vec![call("say", json!({"text": "Done."}))],
+        ]);
+        agent.client = model;
+        go(&mut agent, "read me the headlines");
+        assert_eq!(
+            agent.memory.lock().unwrap().memories.len(),
+            1,
+            "a page can't drop one either"
+        );
+    }
+
+    #[test]
+    fn your_words_decide_remember_and_forget() {
+        for yes in [
+            "remember that I prefer Portuguese",
+            "Please remember my work email is ana@acme.com",
+            "don't forget I'm vegetarian",
+            "do not forget my size is M",
+            "keep in mind I live in Lisbon",
+            "lembra que eu prefiro português",
+            "memoriza isso",
+            "não esquece que eu moro em SP",
+        ] {
+            assert!(crate::memory::asks_to_remember(yes), "{yes}");
+            assert!(!crate::memory::asks_to_forget(yes), "{yes} isn't a forget");
+        }
+        for yes in [
+            "forget that I live in Lisbon",
+            "esquece o meu endereço",
+            "delete that memory",
+            "apaga essa memória",
+        ] {
+            assert!(crate::memory::asks_to_forget(yes), "{yes}");
+        }
+        assert!(
+            !crate::memory::asks_to_remember("delete those memories")
+                && !crate::memory::asks_to_remember("apaga essa lembrança"),
+            "naming memories isn't asking to add one"
+        );
+        for no in [
+            "summarize this page",
+            "open hacker news",
+            "fill the form",
+            "what do you know about me?",
+            "show my memories",
+        ] {
+            assert!(
+                !crate::memory::asks_to_remember(no) && !crate::memory::asks_to_forget(no),
+                "{no}"
+            );
+        }
     }
 
     fn comic() -> Value {
@@ -743,11 +1175,19 @@ mod tests {
         let (model, seen) = script(vec![vec![call("save_skill", comic())]]);
         let mut agent = Agent::new(model, "m".into());
         let (outcome, _, _) = go(&mut agent, "save this as register comic");
-        assert!(matches!(outcome, Outcome::Asked(ref q) if q.starts_with("Save the skill “register comic” (on example.com)?")));
-        assert!(agent.memory.lock().unwrap().skills.is_empty(), "nothing saved before your answer");
+        assert!(
+            matches!(outcome, Outcome::Asked(ref q) if q.starts_with("Save the skill “register comic” (on example.com)?"))
+        );
+        assert!(
+            agent.memory.lock().unwrap().skills.is_empty(),
+            "nothing saved before your answer"
+        );
         let (outcome, log, _) = go(&mut agent, "yes");
         assert!(matches!(outcome, Outcome::Done(ref s) if s == "Saved the skill “register comic”"));
-        assert!(log.is_empty(), "answered without the page or the model: {log:?}");
+        assert!(
+            log.is_empty(),
+            "answered without the page or the model: {log:?}"
+        );
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(agent.memory.lock().unwrap().skills.len(), 1);
     }
@@ -756,14 +1196,26 @@ mod tests {
     fn a_skill_question_cannot_hide_behind_another_question_or_action() {
         // From the review: a page could get the model to propose a skill and ask something else,
         // so that your yes to that question saved the skill.
-        for after in [call("ask", json!({"question": "Which Fantastic Four?"})), call("click", json!({"index": 0, "finish": true}))] {
+        for after in [
+            call("ask", json!({"question": "Which Fantastic Four?"})),
+            call("click", json!({"index": 0, "finish": true})),
+        ] {
             let (model, _) = script(vec![vec![call("save_skill", comic()), after]]);
             let mut agent = Agent::new(model, "m".into());
             let (outcome, log, _) = go(&mut agent, "add the comic");
-            assert!(matches!(outcome, Outcome::Asked(ref q) if q.starts_with("Save the skill")), "the skill question is what you answer");
-            assert!(!log.iter().any(|e| e.starts_with("click(")), "nothing acts after it");
+            assert!(
+                matches!(outcome, Outcome::Asked(ref q) if q.starts_with("Save the skill")),
+                "the skill question is what you answer"
+            );
+            assert!(
+                !log.iter().any(|e| e.starts_with("click(")),
+                "nothing acts after it"
+            );
         }
-        let (model, _) = script(vec![vec![call("ask", json!({"question": "Which one?"})), call("save_skill", comic())]]);
+        let (model, _) = script(vec![vec![
+            call("ask", json!({"question": "Which one?"})),
+            call("save_skill", comic()),
+        ]]);
         let mut agent = Agent::new(model, "m".into());
         let (outcome, _, _) = go(&mut agent, "add the comic");
         assert!(matches!(outcome, Outcome::Asked(ref q) if q.starts_with("Save the skill")));
@@ -771,12 +1223,18 @@ mod tests {
 
     #[test]
     fn another_request_instead_of_a_yes_drops_the_skill_and_goes_to_the_model() {
-        let (model, seen) = script(vec![vec![call("save_skill", comic())], vec![call("scroll", json!({"direction": "down", "finish": true}))]]);
+        let (model, seen) = script(vec![
+            vec![call("save_skill", comic())],
+            vec![call("scroll", json!({"direction": "down", "finish": true}))],
+        ]);
         let mut agent = Agent::new(model, "m".into());
         go(&mut agent, "save this as register comic");
         let (outcome, _, lines) = go(&mut agent, "scroll down");
         assert!(matches!(outcome, Outcome::Done(_)));
-        assert_eq!(lines.first().map(String::as_str), Some("note: Didn't save the skill “register comic”"));
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("note: Didn't save the skill “register comic”")
+        );
         assert!(agent.memory.lock().unwrap().skills.is_empty());
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
@@ -791,29 +1249,53 @@ mod tests {
         let mut agent = Agent::new(model, "m".into());
         {
             let mut m = agent.memory.lock().unwrap();
-            m.propose_save(serde_json::from_value::<Value>(comic()).map(|v| crate::memory::Skill {
-                name: v["name"].as_str().unwrap().into(),
-                when: v["when"].as_str().unwrap().into(),
-                site: v["site"].as_str().unwrap().into(),
-                steps: v["steps"].as_str().unwrap().into(),
-                enabled: true,
-            }).unwrap()).unwrap();
+            m.propose_save(
+                serde_json::from_value::<Value>(comic())
+                    .map(|v| crate::memory::Skill {
+                        name: v["name"].as_str().unwrap().into(),
+                        when: v["when"].as_str().unwrap().into(),
+                        site: v["site"].as_str().unwrap().into(),
+                        steps: v["steps"].as_str().unwrap().into(),
+                        enabled: true,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
             m.answer(true);
         }
         let (_, log, _) = go(&mut agent, "add fantastic four twelve to the stock");
         let first = seen.lock().unwrap()[0].clone();
-        assert!(text_of(&first, "system").contains("\"register comic\": adding a comic to the stock form"), "the name and when, on its site");
-        assert!(!text_of(&first, "system").contains("Click Save & next"), "but not the steps");
-        assert!(text_of(&seen.lock().unwrap()[1], "tool").contains("Click Save & next"), "use_skill hands them over");
-        assert!(!log.iter().any(|e| e.starts_with("aim(")), "reading a skill isn't acting on the page");
+        assert!(
+            text_of(&first, "system")
+                .contains("\"register comic\": adding a comic to the stock form"),
+            "the name and when, on its site"
+        );
+        assert!(
+            !text_of(&first, "system").contains("Click Save & next"),
+            "but not the steps"
+        );
+        assert!(
+            text_of(&seen.lock().unwrap()[1], "tool").contains("Click Save & next"),
+            "use_skill hands them over"
+        );
+        assert!(
+            !log.iter().any(|e| e.starts_with("aim(")),
+            "reading a skill isn't acting on the page"
+        );
         go(&mut agent, "register comic FAN2 issue 12");
         let named = seen.lock().unwrap()[2].clone();
-        assert!(text_of(&named, "user").contains("This request names the skill \"register comic\". Its steps:\n1. Fill title code"));
+        assert!(text_of(&named, "user").contains(
+            "This request names the skill \"register comic\". Its steps:\n1. Fill title code"
+        ));
     }
 
     #[test]
     fn a_continued_conversation_hands_back_its_requests_and_a_new_one_starts_clean() {
-        let (model, seen) = script(vec![vec![call("done", json!({"summary": "ok"}))], vec![call("done", json!({"summary": "ok"}))], vec![call("done", json!({"summary": "ok"}))]]);
+        let (model, seen) = script(vec![
+            vec![call("done", json!({"summary": "ok"}))],
+            vec![call("done", json!({"summary": "ok"}))],
+            vec![call("done", json!({"summary": "ok"}))],
+        ]);
         let mut agent = Agent::new(model, "m".into());
         go(&mut agent, "scroll down");
         let id = {
@@ -825,17 +1307,30 @@ mod tests {
             id
         };
         go(&mut agent, "hello");
-        assert!(!text_of(&seen.lock().unwrap()[1], "user").contains("Earlier requests"), "a new conversation forgets the last one");
+        assert!(
+            !text_of(&seen.lock().unwrap()[1], "user").contains("Earlier requests"),
+            "a new conversation forgets the last one"
+        );
         agent.memory.lock().unwrap().continue_session(id);
         go(&mut agent, "go back to it");
-        assert!(text_of(&seen.lock().unwrap()[2], "user").contains("Earlier requests:\n- \"open hacker news\" → Opened news.ycombinator.com"));
+        assert!(
+            text_of(&seen.lock().unwrap()[2], "user").contains(
+                "Earlier requests:\n- \"open hacker news\" → Opened news.ycombinator.com"
+            )
+        );
     }
 
     #[test]
     fn urls_and_searches() {
         assert_eq!(normalize_url("youtube.com"), "https://youtube.com");
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
-        assert_eq!(normalize_url("best pizza near me"), "https://www.google.com/search?q=best+pizza+near+me");
-        assert_eq!(normalize_url("café"), "https://www.google.com/search?q=caf%C3%A9");
+        assert_eq!(
+            normalize_url("best pizza near me"),
+            "https://www.google.com/search?q=best+pizza+near+me"
+        );
+        assert_eq!(
+            normalize_url("café"),
+            "https://www.google.com/search?q=caf%C3%A9"
+        );
     }
 }

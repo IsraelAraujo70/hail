@@ -29,7 +29,10 @@ const SESSION_LINES: usize = 500;
 pub const STEPS_CHARS: usize = 400;
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -59,7 +62,10 @@ pub struct Session {
 impl Session {
     /// Its first request.
     pub fn title(&self) -> &str {
-        self.lines.iter().find(|l| l.role == "user").map_or("Conversation", |l| l.text.as_str())
+        self.lines
+            .iter()
+            .find(|l| l.role == "user")
+            .map_or("Conversation", |l| l.text.as_str())
     }
 
     pub fn updated(&self) -> i64 {
@@ -67,24 +73,48 @@ impl Session {
     }
 
     pub fn site(&self) -> &str {
-        self.lines.iter().find(|l| !l.site.is_empty()).map_or("", |l| l.site.as_str())
+        self.lines
+            .iter()
+            .find(|l| !l.site.is_empty())
+            .map_or("", |l| l.site.as_str())
     }
 
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();
-        q.is_empty() || self.lines.iter().any(|l| l.text.to_lowercase().contains(&q) || l.site.contains(&q))
+        q.is_empty()
+            || self
+                .lines
+                .iter()
+                .any(|l| l.text.to_lowercase().contains(&q) || l.site.contains(&q))
     }
 
     /// Its requests and how each ended, in the agent's "Earlier requests" form.
     pub fn recent(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for (i, l) in self.lines.iter().enumerate().filter(|(_, l)| l.role == "user") {
-            let answer: Vec<&Line> = self.lines[i + 1..].iter().take_while(|r| r.role != "user").collect();
-            let steps: Vec<&str> = answer.iter().filter(|r| r.role == "step").map(|r| r.text.as_str()).collect();
-            let closing = answer.iter().find(|r| matches!(r.role.as_str(), "done" | "said" | "ask" | "error")).or_else(|| answer.iter().find(|r| r.role != "step"));
+        for (i, l) in self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.role == "user")
+        {
+            let answer: Vec<&Line> = self.lines[i + 1..]
+                .iter()
+                .take_while(|r| r.role != "user")
+                .collect();
+            let steps: Vec<&str> = answer
+                .iter()
+                .filter(|r| r.role == "step")
+                .map(|r| r.text.as_str())
+                .collect();
+            let closing = answer
+                .iter()
+                .find(|r| matches!(r.role.as_str(), "done" | "said" | "ask" | "error"))
+                .or_else(|| answer.iter().find(|r| r.role != "step"));
             let what = match closing {
                 Some(r) if r.role == "said" => format!("said: {}", r.text),
-                Some(r) if r.role == "ask" => format!("asked the user: {} (waiting for their answer)", r.text),
+                Some(r) if r.role == "ask" => {
+                    format!("asked the user: {} (waiting for their answer)", r.text)
+                }
                 Some(r) if r.role == "error" => format!("failed: {}", r.text),
                 Some(r) => r.text.clone(),
                 None => "no answer".into(),
@@ -103,7 +133,11 @@ pub fn steps_prefix(steps: &[&str]) -> String {
     }
     let all = steps.join(" · ");
     let short: String = all.chars().take(STEPS_CHARS).collect();
-    format!("{}{} → ", short, if short.len() < all.len() { "…" } else { "" })
+    format!(
+        "{}{} → ",
+        short,
+        if short.len() < all.len() { "…" } else { "" }
+    )
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -127,15 +161,28 @@ pub struct Skill {
 
 impl Skill {
     fn file_name(&self) -> String {
-        let slug: String = self.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-        let slug = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+        let slug: String = self
+            .name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        let slug = slug
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
         format!("{}.md", if slug.is_empty() { "skill" } else { &slug })
     }
 
     /// The file: front matter, then the steps.
     pub fn to_markdown(&self) -> String {
         let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut out = format!("---\nname: {}\nwhen: {}\n", one(&self.name), one(&self.when));
+        let mut out = format!(
+            "---\nname: {}\nwhen: {}\n",
+            one(&self.name),
+            one(&self.when)
+        );
         if !self.site.is_empty() {
             out.push_str(&format!("site: {}\n", one(&self.site)));
         }
@@ -150,9 +197,17 @@ impl Skill {
         let s = s.replace("\r\n", "\n");
         let rest = s.strip_prefix("---\n")?;
         let (head, steps) = rest.split_once("\n---")?;
-        let mut skill = Skill { name: String::new(), when: String::new(), site: String::new(), steps: steps.trim().to_owned(), enabled: true };
+        let mut skill = Skill {
+            name: String::new(),
+            when: String::new(),
+            site: String::new(),
+            steps: steps.trim().to_owned(),
+            enabled: true,
+        };
         for line in head.lines() {
-            let Some((k, v)) = line.split_once(':') else { continue };
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
             let v = v.trim().to_owned();
             match k.trim() {
                 "name" => skill.name = v,
@@ -167,7 +222,13 @@ impl Skill {
 
     /// Name, when and steps trimmed and checked for secrets and length; the site cut down to its host.
     fn checked(self) -> Result<Skill, String> {
-        Ok(Skill { name: checked(&self.name, 60)?, when: checked(&self.when, 300)?, site: host_of(&self.site), steps: checked(&self.steps, 4000)?, enabled: self.enabled })
+        Ok(Skill {
+            name: checked(&self.name, 60)?,
+            when: checked(&self.when, 300)?,
+            site: host_of(&self.site),
+            steps: checked(&self.steps, 4000)?,
+            enabled: self.enabled,
+        })
     }
 
     /// For this site: unscoped, or scoped to this host or a parent domain of it.
@@ -198,10 +259,16 @@ pub fn confirmation(text: &str) -> Option<bool> {
     // A short answer made only of these words. "Save it" or "delete it" isn't one: said to the
     // other question it would do the opposite.
     const YES: [&str; 8] = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm"];
-    const NO: [&str; 9] = ["no", "nope", "nah", "don", "dont", "cancel", "not", "never", "mind"];
-    const FILLER: [&str; 9] = ["it", "that", "please", "do", "go", "ahead", "t", "thanks", "keep"];
+    const NO: [&str; 9] = [
+        "no", "nope", "nah", "don", "dont", "cancel", "not", "never", "mind",
+    ];
+    const FILLER: [&str; 9] = [
+        "it", "that", "please", "do", "go", "ahead", "t", "thanks", "keep",
+    ];
     let w = words(text);
-    let known = |x: &String| YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str());
+    let known = |x: &String| {
+        YES.contains(&x.as_str()) || NO.contains(&x.as_str()) || FILLER.contains(&x.as_str())
+    };
     if w.is_empty() || w.len() > 5 || !w.iter().all(known) {
         return None;
     }
@@ -214,8 +281,54 @@ pub fn confirmation(text: &str) -> Option<bool> {
     }
 }
 
+/// Whether your own words ask it to remember something ("remember that…", "don't forget…",
+/// "lembra que…"). Decided here, never by the model: a page's text can steer the model, and a
+/// memory rides along with every later request, so only you can add one.
+pub fn asks_to_remember(command: &str) -> bool {
+    let w = words(command);
+    let has = |x: &str| w.iter().any(|v| v == x);
+    let stem = |p: &str| w.iter().any(|v| v.starts_with(p));
+    let negated_forget = w.windows(2).any(|p| {
+        matches!(
+            p[0].as_str(),
+            "don" | "dont" | "never" | "não" | "nao" | "nunca"
+        ) && (p[1].starts_with("forget") || p[1].starts_with("esque"))
+    }) || w.windows(3).any(|p| {
+        matches!(p[0].as_str(), "don" | "do")
+            && matches!(p[1].as_str(), "t" | "not")
+            && p[2].starts_with("forget")
+    });
+    let lembrar = ["lembra", "lembre", "lembrar", "lembrem", "lembrando"]
+        .iter()
+        .any(|x| has(x));
+    stem("remember")
+        || stem("memoriz")
+        || stem("memoris")
+        || lembrar
+        || has("anota")
+        || has("anote")
+        || negated_forget
+        || w.windows(3)
+            .any(|p| p[0] == "keep" && p[1] == "in" && p[2] == "mind")
+}
+
+/// Whether your own words ask it to forget something ("forget that…", "esquece…", "delete that
+/// memory"). Same rule as [`asks_to_remember`]: a page can't make it drop what you told it.
+pub fn asks_to_forget(command: &str) -> bool {
+    let w = words(command);
+    let stem = |p: &str| w.iter().any(|v| v.starts_with(p));
+    let about_memory = stem("memor") || stem("memó") || stem("lembran");
+    let erase = stem("delet") || stem("remov") || stem("apag") || stem("tir") || stem("clear");
+    (stem("forget") || stem("forgot") || stem("esque")) && !asks_to_remember(command)
+        || about_memory && erase
+}
+
 fn words(s: &str) -> Vec<String> {
-    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A skill change waiting for your yes: the agent proposes it, only your answer applies it.
@@ -245,13 +358,36 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> Store {
         let read = |p: PathBuf| std::fs::read_to_string(p).ok();
-        let files = |sub: &str| std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
-        let mut sessions: Vec<Session> = files("sessions").into_iter().filter(|p| p.extension().is_some_and(|e| e == "json")).filter_map(|p| serde_json::from_str(&read(p)?).ok()).collect();
+        let files = |sub: &str| {
+            std::fs::read_dir(dir.join(sub))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect::<Vec<_>>()
+        };
+        let mut sessions: Vec<Session> = files("sessions")
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .filter_map(|p| serde_json::from_str(&read(p)?).ok())
+            .collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated()));
-        let mut skills: Vec<Skill> = files("skills").into_iter().filter(|p| p.extension().is_some_and(|e| e == "md")).filter_map(|p| Skill::from_markdown(&read(p)?)).collect();
+        let mut skills: Vec<Skill> = files("skills")
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "md"))
+            .filter_map(|p| Skill::from_markdown(&read(p)?))
+            .collect();
         skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        let memories = read(dir.join("memories.json")).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Store { dir: Some(dir.to_owned()), sessions, memories, skills, ..Store::default() }
+        let memories = read(dir.join("memories.json"))
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Store {
+            dir: Some(dir.to_owned()),
+            sessions,
+            memories,
+            skills,
+            ..Store::default()
+        }
     }
 
     /// The folder it keeps its files in (None in memory only).
@@ -284,18 +420,34 @@ impl Store {
         let id = match self.current {
             Some(id) if self.sessions.iter().any(|s| s.id == id) => id,
             _ => {
-                let id = (now() as u64 * 1000).max(self.sessions.iter().map(|s| s.id + 1).max().unwrap_or(0));
-                self.sessions.insert(0, Session { id, lines: Vec::new() });
+                let id = (now() as u64 * 1000)
+                    .max(self.sessions.iter().map(|s| s.id + 1).max().unwrap_or(0));
+                self.sessions.insert(
+                    0,
+                    Session {
+                        id,
+                        lines: Vec::new(),
+                    },
+                );
                 self.current = Some(id);
                 id
             }
         };
         let i = self.sessions.iter().position(|s| s.id == id).unwrap();
         let mut s = self.sessions.remove(i);
-        s.lines.push(Line { at: now(), role: role.into(), text: redact(text), voice, site: site.into() });
+        s.lines.push(Line {
+            at: now(),
+            role: role.into(),
+            text: redact(text),
+            voice,
+            site: site.into(),
+        });
         let extra = s.lines.len().saturating_sub(SESSION_LINES);
         s.lines.drain(..extra);
-        self.write(&format!("sessions/{id}.json"), &serde_json::to_string(&s).unwrap_or_default());
+        self.write(
+            &format!("sessions/{id}.json"),
+            &serde_json::to_string(&s).unwrap_or_default(),
+        );
         // Newest activity first.
         self.sessions.insert(0, s);
     }
@@ -343,23 +495,38 @@ impl Store {
     // Memories.
 
     fn save_memories(&self) {
-        self.write("memories.json", &serde_json::to_string_pretty(&self.memories).unwrap_or_default());
+        self.write(
+            "memories.json",
+            &serde_json::to_string_pretty(&self.memories).unwrap_or_default(),
+        );
     }
 
     /// Keeps a fact; refuses secrets and duplicates.
     pub fn remember(&mut self, text: &str) -> Result<String, String> {
         let text = checked(text, MEMORY_CHARS)?;
-        if self.memories.iter().any(|m| m.text.eq_ignore_ascii_case(&text)) {
+        if self
+            .memories
+            .iter()
+            .any(|m| m.text.eq_ignore_ascii_case(&text))
+        {
             return Ok(format!("already remembered: {text}"));
         }
         let id = self.memories.iter().map(|m| m.id).max().unwrap_or(0) + 1;
-        self.memories.push(Memory { id, text: text.clone(), at: now() });
+        self.memories.push(Memory {
+            id,
+            text: text.clone(),
+            at: now(),
+        });
         self.save_memories();
         Ok(format!("remembered: {text}"))
     }
 
     pub fn forget(&mut self, id: u64) -> Result<String, String> {
-        let i = self.memories.iter().position(|m| m.id == id).ok_or(format!("error: there is no memory {id}"))?;
+        let i = self
+            .memories
+            .iter()
+            .position(|m| m.id == id)
+            .ok_or(format!("error: there is no memory {id}"))?;
         let m = self.memories.remove(i);
         self.save_memories();
         Ok(format!("forgot: {}", m.text))
@@ -371,7 +538,11 @@ impl Store {
             return self.forget(id).map(|_| ());
         }
         let text = checked(text, MEMORY_CHARS)?;
-        let m = self.memories.iter_mut().find(|m| m.id == id).ok_or("error: that memory is gone")?;
+        let m = self
+            .memories
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or("error: that memory is gone")?;
         m.text = text;
         self.save_memories();
         Ok(())
@@ -380,23 +551,47 @@ impl Store {
     // Skills.
 
     pub fn skill(&self, name: &str) -> Option<&Skill> {
-        self.skills.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+        self.skills
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
     }
 
     /// Checks a skill from the model and holds it until you say yes; returns the question to ask.
     pub fn propose_save(&mut self, skill: Skill) -> Result<String, String> {
-        let skill = Skill { enabled: true, ..skill }.checked()?;
+        let skill = Skill {
+            enabled: true,
+            ..skill
+        }
+        .checked()?;
         self.same_file(&skill.name, &skill.name)?;
-        let verb = if self.skill(&skill.name).is_some() { "Update" } else { "Save" };
-        let site = if skill.site.is_empty() { String::new() } else { format!(" (on {})", skill.site) };
-        let q = format!("{verb} the skill “{}”{site}? Use it for: {}. Steps: {} — say yes to save it, or no.", skill.name, skill.when, skill.steps.split_whitespace().collect::<Vec<_>>().join(" "));
+        let verb = if self.skill(&skill.name).is_some() {
+            "Update"
+        } else {
+            "Save"
+        };
+        let site = if skill.site.is_empty() {
+            String::new()
+        } else {
+            format!(" (on {})", skill.site)
+        };
+        let q = format!(
+            "{verb} the skill “{}”{site}? Use it for: {}. Steps: {} — say yes to save it, or no.",
+            skill.name,
+            skill.when,
+            skill.steps.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
         self.pending = Some(Pending::Save(skill));
         Ok(q)
     }
 
     pub fn propose_delete(&mut self, name: &str) -> Result<String, String> {
-        let skill = self.skill(name).ok_or(format!("error: there is no skill “{name}”"))?;
-        let q = format!("Delete the skill “{}”? Say yes to delete it, or no.", skill.name);
+        let skill = self
+            .skill(name)
+            .ok_or(format!("error: there is no skill “{name}”"))?;
+        let q = format!(
+            "Delete the skill “{}”? Say yes to delete it, or no.",
+            skill.name
+        );
         self.pending = Some(Pending::Delete(skill.name.clone()));
         Ok(q)
     }
@@ -412,7 +607,10 @@ impl Store {
             (Pending::Save(s), true) => {
                 let name = s.name.clone();
                 let updated = self.put_skill(None, s);
-                format!("{} the skill “{name}”", if updated { "Updated" } else { "Saved" })
+                format!(
+                    "{} the skill “{name}”",
+                    if updated { "Updated" } else { "Saved" }
+                )
             }
             (Pending::Delete(name), true) => {
                 self.delete_skill(&name);
@@ -428,8 +626,15 @@ impl Store {
     fn put_skill(&mut self, old: Option<&str>, skill: Skill) -> bool {
         let old = old.unwrap_or(&skill.name).to_owned();
         // The new file first: a failed write never costs you the old skill.
-        let written = self.write(&format!("skills/{}", skill.file_name()), &skill.to_markdown());
-        let replaced = match self.skills.iter().position(|s| s.name.eq_ignore_ascii_case(&old)) {
+        let written = self.write(
+            &format!("skills/{}", skill.file_name()),
+            &skill.to_markdown(),
+        );
+        let replaced = match self
+            .skills
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(&old))
+        {
             Some(i) => {
                 let gone = self.skills.remove(i);
                 if written && gone.file_name() != skill.file_name() {
@@ -440,7 +645,8 @@ impl Store {
             None => false,
         };
         self.skills.push(skill);
-        self.skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.skills
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         replaced
     }
 
@@ -458,9 +664,23 @@ impl Store {
     /// Two names that make the same file ("Register comic", "register-comic") would overwrite
     /// each other's file; `replacing` is the skill this one takes the place of.
     fn same_file(&self, name: &str, replacing: &str) -> Result<(), String> {
-        let file = Skill { name: name.into(), when: String::new(), site: String::new(), steps: String::new(), enabled: true }.file_name();
-        match self.skills.iter().find(|s| s.file_name() == file && !s.name.eq_ignore_ascii_case(replacing)) {
-            Some(s) => Err(format!("error: that name is too close to the skill “{}”; pick another", s.name)),
+        let file = Skill {
+            name: name.into(),
+            when: String::new(),
+            site: String::new(),
+            steps: String::new(),
+            enabled: true,
+        }
+        .file_name();
+        match self
+            .skills
+            .iter()
+            .find(|s| s.file_name() == file && !s.name.eq_ignore_ascii_case(replacing))
+        {
+            Some(s) => Err(format!(
+                "error: that name is too close to the skill “{}”; pick another",
+                s.name
+            )),
             None => Ok(()),
         }
     }
@@ -473,7 +693,11 @@ impl Store {
     }
 
     pub fn delete_skill(&mut self, name: &str) {
-        if let Some(i) = self.skills.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
+        if let Some(i) = self
+            .skills
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name))
+        {
             let s = self.skills.remove(i);
             self.remove(&format!("skills/{}", s.file_name()));
         }
@@ -486,26 +710,61 @@ impl Store {
     pub fn context(&self, command: &str, host: &str, notes: &str) -> (String, Option<String>) {
         let mut out = String::new();
         if !self.memories.is_empty() {
-            out.push_str("\n\nWhat you remember about the user (from earlier sessions; [id] for forget):\n");
-            out.push_str(&self.memories.iter().map(|m| format!("[{}] {}", m.id, m.text)).collect::<Vec<_>>().join("\n"));
+            out.push_str(
+                "\n\nWhat you remember about the user (from earlier sessions; [id] for forget):\n",
+            );
+            out.push_str(
+                &self
+                    .memories
+                    .iter()
+                    .map(|m| format!("[{}] {}", m.id, m.text))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
         }
         if !notes.trim().is_empty() {
-            out.push_str(&format!("\n\nThe user's notes about their sites (follow them):\n{}", notes.trim()));
+            out.push_str(&format!(
+                "\n\nThe user's notes about their sites (follow them):\n{}",
+                notes.trim()
+            ));
         }
-        let here: Vec<&Skill> = self.skills.iter().filter(|s| s.enabled && s.for_site(host)).collect();
+        let here: Vec<&Skill> = self
+            .skills
+            .iter()
+            .filter(|s| s.enabled && s.for_site(host))
+            .collect();
         if !here.is_empty() {
             out.push_str("\n\nSkills (saved procedures; when a request matches one, call use_skill with its name and follow its steps):\n");
-            out.push_str(&here.iter().map(|s| format!("- \"{}\": {}", s.name, s.when)).collect::<Vec<_>>().join("\n"));
+            out.push_str(
+                &here
+                    .iter()
+                    .map(|s| format!("- \"{}\": {}", s.name, s.when))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
         }
-        let picked = here.iter().filter(|s| s.named_in(command)).max_by_key(|s| words(&s.name).len());
-        (out, picked.map(|s| format!("This request names the skill \"{}\". Its steps:\n{}", s.name, s.steps)))
+        let picked = here
+            .iter()
+            .filter(|s| s.named_in(command))
+            .max_by_key(|s| words(&s.name).len());
+        (
+            out,
+            picked.map(|s| {
+                format!(
+                    "This request names the skill \"{}\". Its steps:\n{}",
+                    s.name, s.steps
+                )
+            }),
+        )
     }
 
     /// `use_skill`: the steps of a skill the model picked.
     pub fn use_skill(&self, name: &str, host: &str) -> Result<String, String> {
         match self.skill(name) {
             Some(s) if !s.enabled => Err(format!("error: the skill “{}” is turned off", s.name)),
-            Some(s) if !s.for_site(host) => Err(format!("error: the skill “{}” is for {}", s.name, s.site)),
+            Some(s) if !s.for_site(host) => {
+                Err(format!("error: the skill “{}” is for {}", s.name, s.site))
+            }
             Some(s) => Ok(format!("Skill \"{}\" steps:\n{}", s.name, s.steps)),
             None => Err(format!("error: there is no skill “{name}”")),
         }
@@ -518,7 +777,19 @@ impl Store {
         }
         self.skills
             .iter()
-            .map(|s| format!("- \"{}\": {}{}{}", s.name, s.when, if s.site.is_empty() { String::new() } else { format!(" (on {})", s.site) }, if s.enabled { "" } else { " (turned off)" }))
+            .map(|s| {
+                format!(
+                    "- \"{}\": {}{}{}",
+                    s.name,
+                    s.when,
+                    if s.site.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (on {})", s.site)
+                    },
+                    if s.enabled { "" } else { " (turned off)" }
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -536,7 +807,10 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// Writes a file only you can read, whole or not at all: a crash mid-write leaves the old file.
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
-    private_dir(path.parent().ok_or_else(|| std::io::Error::other("no folder"))?)?;
+    private_dir(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("no folder"))?,
+    )?;
     let tmp = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new();
     file.write(true).create(true).truncate(true);
@@ -555,7 +829,9 @@ fn checked(text: &str, max: usize) -> Result<String, String> {
         return Err("error: nothing to save".into());
     }
     if let Some(what) = secret(text) {
-        return Err(format!("error: not saved, it looks like {what}. Passwords, card numbers, one-time codes and keys are never stored."));
+        return Err(format!(
+            "error: not saved, it looks like {what}. Passwords, card numbers, one-time codes and keys are never stored."
+        ));
     }
     if text.chars().count() > max {
         return Err(format!("error: too long (at most {max} characters)"));
@@ -565,19 +841,62 @@ fn checked(text: &str, max: usize) -> Result<String, String> {
 
 // ── Secrets ──────────────────────────────────────────────────────────────────
 
-const PASSWORD_WORDS: [&str; 6] = ["password", "passwd", "passcode", "passphrase", "senha", "contraseña"];
+const PASSWORD_WORDS: [&str; 6] = [
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "senha",
+    "contraseña",
+];
 /// "my password manager is …", "click the password field": the thing, not its value.
-const PASSWORD_THINGS: [&str; 10] = ["manager", "managers", "field", "box", "reset", "page", "form", "prompt", "hint", "autofill"];
+const PASSWORD_THINGS: [&str; 10] = [
+    "manager", "managers", "field", "box", "reset", "page", "form", "prompt", "hint", "autofill",
+];
 /// Words that make a nearby number a code ("PIN 4921", "CVV: 123", "verification code 482913").
 /// "pin" alone is also a verb ("pin the comic"), so it counts only right before the number, or as
 /// "pin number" / "pin code".
-const CODE_WORDS: [&str; 7] = ["otp", "2fa", "cvv", "cvc", "passcode", "verification", "authenticator"];
-const CODE_PHRASES: [&str; 10] = ["one time code", "one-time code", "one time password", "one-time password", "one time passcode", "one-time passcode", "two factor", "two-factor", "pin number", "pin code"];
+const CODE_WORDS: [&str; 7] = [
+    "otp",
+    "2fa",
+    "cvv",
+    "cvc",
+    "passcode",
+    "verification",
+    "authenticator",
+];
+const CODE_PHRASES: [&str; 10] = [
+    "one time code",
+    "one-time code",
+    "one time password",
+    "one-time password",
+    "one time passcode",
+    "one-time passcode",
+    "two factor",
+    "two-factor",
+    "pin number",
+    "pin code",
+];
 /// "change my password to …": the word before "to" that makes what follows the new password.
 const PASSWORD_CHANGES: [&str; 6] = ["change", "changed", "set", "reset", "update", "updated"];
 /// "… code is 123456", but not these codes, which are no secret.
-const PLAIN_CODES: [&str; 14] = ["zip", "postal", "area", "country", "title", "status", "promo", "coupon", "discount", "error", "product", "item", "sku", "issue"];
-const KEY_PREFIXES: [&str; 11] = ["sk-", "sk_live_", "sk_test_", "rk_live_", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AKIA", "eyJ"];
+const PLAIN_CODES: [&str; 14] = [
+    "zip", "postal", "area", "country", "title", "status", "promo", "coupon", "discount", "error",
+    "product", "item", "sku", "issue",
+];
+const KEY_PREFIXES: [&str; 11] = [
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "eyJ",
+];
 
 /// What kind of secret the text holds, if any.
 pub fn secret(text: &str) -> Option<&'static str> {
@@ -604,7 +923,10 @@ pub fn redact(text: &str) -> String {
 fn spans(text: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut start = None;
-    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+    for (i, c) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
         match (c.is_whitespace(), start) {
             (true, Some(s)) => {
                 let w: &str = &text[s..i];
@@ -623,10 +945,19 @@ fn spans(text: &str) -> Vec<(usize, usize, &str)> {
 }
 
 fn luhn(digits: &[u8]) -> bool {
-    let sum: u32 = digits.iter().rev().enumerate().map(|(i, d)| {
-        let d = (*d - b'0') as u32;
-        if i % 2 == 1 { if d * 2 > 9 { d * 2 - 9 } else { d * 2 } } else { d }
-    }).sum();
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, d)| {
+            let d = (*d - b'0') as u32;
+            if i % 2 == 1 {
+                if d * 2 > 9 { d * 2 - 9 } else { d * 2 }
+            } else {
+                d
+            }
+        })
+        .sum();
     sum % 10 == 0
 }
 
@@ -638,7 +969,10 @@ fn after_sign(w: &str) -> Option<usize> {
 
 /// Looks like a typed secret rather than a word: has a digit or a symbol, and some letter or digit.
 fn strong(w: &str) -> bool {
-    w.chars().count() >= 4 && w.chars().any(char::is_alphanumeric) && w.chars().any(|c| c.is_ascii_digit() || (!c.is_alphanumeric() && c != '-'))
+    w.chars().count() >= 4
+        && w.chars().any(char::is_alphanumeric)
+        && w.chars()
+            .any(|c| c.is_ascii_digit() || (!c.is_alphanumeric() && c != '-'))
 }
 
 /// Byte ranges of the secrets in `text`, and what each one is.
@@ -657,9 +991,14 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
                 if b[j].is_ascii_digit() {
                     digits.push((b[j], j + 1));
                     j += 1;
-                } else if matches!(b[j], b' ' | b'-') && b.get(j + 1).is_some_and(u8::is_ascii_digit) {
+                } else if matches!(b[j], b' ' | b'-')
+                    && b.get(j + 1).is_some_and(u8::is_ascii_digit)
+                {
                     j += 1;
-                } else if b[j] == b',' && b.get(j + 1) == Some(&b' ') && b.get(j + 2).is_some_and(u8::is_ascii_digit) {
+                } else if b[j] == b','
+                    && b.get(j + 1) == Some(&b' ')
+                    && b.get(j + 2).is_some_and(u8::is_ascii_digit)
+                {
                     j += 2;
                 } else {
                     break;
@@ -685,16 +1024,31 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     // secret-looking word right after it ("password hunter2"). "the saved password, then …" and
     // "my password manager is …" are no secret.
     for (k, w) in lower.iter().enumerate() {
-        let Some(at) = PASSWORD_WORDS.iter().find_map(|p| w.find(p).map(|i| i + p.len())) else { continue };
+        let Some(at) = PASSWORD_WORDS
+            .iter()
+            .find_map(|p| w.find(p).map(|i| i + p.len()))
+        else {
+            continue;
+        };
         let tail = &w[at..];
         let orig = ws[k].2;
         let next = lower.get(k + 1).map(String::as_str).unwrap_or("");
-        let changing = lower[k.saturating_sub(3)..k].iter().any(|x| PASSWORD_CHANGES.contains(&x.as_str()));
+        let changing = lower[k.saturating_sub(3)..k]
+            .iter()
+            .any(|x| PASSWORD_CHANGES.contains(&x.as_str()));
         // Words up to the end of this clause: "Fill in the password. The title is …" is no secret.
-        let rest = if ends(k) { k + 1 } else { clause(k + 1).min(ws.len() - 1) + 1 };
+        let rest = if ends(k) {
+            k + 1
+        } else {
+            clause(k + 1).min(ws.len() - 1) + 1
+        };
         let start = if tail.contains([':', '=']) {
             // The first sign: the value itself may hold more ("password=abc:def", "…base64==").
-            match orig.find([':', '=']).map(|i| i + 1).filter(|i| *i < orig.len()) {
+            match orig
+                .find([':', '='])
+                .map(|i| i + 1)
+                .filter(|i| *i < orig.len())
+            {
                 Some(off) => Some(ws[k].0 + off),
                 None => ws.get(k + 1).map(|n| n.0),
             }
@@ -702,7 +1056,11 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
             ws.get(k + 1).map(|n| n.0)
         } else if PASSWORD_THINGS.contains(&next) {
             None
-        } else if let Some(p) = lower[k + 1..rest.max(k + 1)].iter().take(3).position(|x| marker(x)) {
+        } else if let Some(p) = lower[k + 1..rest.max(k + 1)]
+            .iter()
+            .take(3)
+            .position(|x| marker(x))
+        {
             ws.get(k + p + 2).filter(|_| k + p + 2 < rest).map(|n| n.0)
         } else if next == "to" && k + 2 < rest && (changing || strong(&lower[k + 2])) {
             Some(ws[k + 2].0)
@@ -722,7 +1080,10 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
     // right after a code word, or after "code is" / "code:" unless it's a zip, title, … code.
     let code_digits = |w: &str| {
         let d: String = w.chars().filter(|c| *c != '-').collect();
-        (3..=8).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()) && !w.starts_with('-') && !w.ends_with('-')
+        (3..=8).contains(&d.len())
+            && d.bytes().all(|c| c.is_ascii_digit())
+            && !w.starts_with('-')
+            && !w.ends_with('-')
     };
     let plain = |k: usize| PLAIN_CODES.contains(&lower[k].as_str());
     let mut k = 0;
@@ -733,25 +1094,50 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
         let sign = after_sign(orig);
         let value = sign.map_or(orig, |i| &orig[i..]);
         // Spoken digits one by one: "4 9 2 1".
-        let run = (k..ws.len()).take_while(|&x| lower[x].len() == 1 && lower[x].bytes().all(|c| c.is_ascii_digit())).count();
-        let (is_code, mut last) = if run >= 4 { (true, k + run - 1) } else { (code_digits(value), k) };
+        let run = (k..ws.len())
+            .take_while(|&x| lower[x].len() == 1 && lower[x].bytes().all(|c| c.is_ascii_digit()))
+            .count();
+        let (is_code, mut last) = if run >= 4 {
+            (true, k + run - 1)
+        } else {
+            (code_digits(value), k)
+        };
         if is_code {
             // A code said in groups ("123 456") is one code.
-            while run < 4 && last + 1 < ws.len() && !ends(last) && (2..=4).contains(&lower[last + 1].len()) && lower[last + 1].bytes().all(|c| c.is_ascii_digit()) {
+            while run < 4
+                && last + 1 < ws.len()
+                && !ends(last)
+                && (2..=4).contains(&lower[last + 1].len())
+                && lower[last + 1].bytes().all(|c| c.is_ascii_digit())
+            {
                 last += 1;
             }
             // The words before it in the same clause, up to six ("verification code for github is").
-            let first = (k.saturating_sub(6)..k).rev().take_while(|&x| !ends(x)).last().unwrap_or(k);
+            let first = (k.saturating_sub(6)..k)
+                .rev()
+                .take_while(|&x| !ends(x))
+                .last()
+                .unwrap_or(k);
             let mut before: Vec<String> = lower[first..k].to_vec();
             if let Some(i) = sign {
                 before.push(orig[..i].to_lowercase());
             }
             let near = before.join(" ");
-            let pin_right_before = before.last().is_some_and(|w| words(w).last().is_some_and(|t| t == "pin"))
-                || (before.len() >= 2 && before[before.len() - 2] == "pin" && marker(&before[before.len() - 1]));
-            let about_codes = words(&near).iter().any(|t| CODE_WORDS.contains(&t.as_str())) || CODE_PHRASES.iter().any(|p| near.contains(p)) || pin_right_before;
+            let pin_right_before = before
+                .last()
+                .is_some_and(|w| words(w).last().is_some_and(|t| t == "pin"))
+                || (before.len() >= 2
+                    && before[before.len() - 2] == "pin"
+                    && marker(&before[before.len() - 1]));
+            let about_codes = words(&near)
+                .iter()
+                .any(|t| CODE_WORDS.contains(&t.as_str()))
+                || CODE_PHRASES.iter().any(|p| near.contains(p))
+                || pin_right_before;
             let prev = |n: usize| (k >= n).then(|| lower[k - n].as_str());
-            let code_is = (prev(1).is_some_and(marker) && prev(2).is_some_and(|c| c.starts_with("code")) && !(k >= 3 && plain(k - 3)))
+            let code_is = (prev(1).is_some_and(marker)
+                && prev(2).is_some_and(|c| c.starts_with("code"))
+                && !(k >= 3 && plain(k - 3)))
                 || (prev(1).is_some_and(|c| c == "code:") && !(k >= 2 && plain(k - 2)))
                 || (sign.is_some() && w.starts_with("code") && !(k >= 1 && plain(k - 1)));
             if about_codes || code_is {
@@ -767,8 +1153,13 @@ fn find_secrets(text: &str) -> Vec<(usize, usize, &'static str)> {
         let off = after_sign(w).unwrap_or(0);
         let v = &w[off..];
         let jwt = v.starts_with("eyJ") && v.matches('.').count() == 2;
-        let token = v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (jwt && c == '.'));
-        let mixed = v.len() >= 24 && v.chars().any(|c| c.is_ascii_digit()) && v.chars().any(|c| c.is_ascii_lowercase()) && v.chars().any(|c| c.is_ascii_uppercase());
+        let token = v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || (jwt && c == '.'));
+        let mixed = v.len() >= 24
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().any(|c| c.is_ascii_lowercase())
+            && v.chars().any(|c| c.is_ascii_uppercase());
         let prefixed = v.len() >= 16 && KEY_PREFIXES.iter().any(|p| v.starts_with(p));
         if token && (mixed || prefixed) {
             out.push((s + off, s + w.len(), "a key or token"));
@@ -786,12 +1177,30 @@ pub fn local_date(t: i64) -> (i32, u32, u32, i32) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r reads `tt` and writes only into `tm`, both valid for the call.
     unsafe { libc::localtime_r(&tt, &mut tm) };
-    (tm.tm_year + 1900, tm.tm_mon as u32 + 1, tm.tm_mday as u32, tm.tm_yday)
+    (
+        tm.tm_year + 1900,
+        tm.tm_mon as u32 + 1,
+        tm.tm_mday as u32,
+        tm.tm_yday,
+    )
 }
 
 /// "Today", "Yesterday", or "December 3" (with the year when it isn't this one).
 pub fn day_label(t: i64, now: i64) -> String {
-    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
     let d = local_date(t);
     if d == local_date(now) {
         "Today".into()
@@ -848,9 +1257,18 @@ mod tests {
         assert_eq!(again.sessions[0].site(), "en.wikipedia.org");
         assert_eq!(again.memories[0].text, "I prefer results in Portuguese");
         assert_eq!(again.skills, vec![comic()]);
-        assert!(dir.join("skills/register-comic.md").exists(), "one plain file per skill");
-        let mode = std::fs::metadata(dir.join("memories.json")).unwrap().permissions();
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600, "readable only by you");
+        assert!(
+            dir.join("skills/register-comic.md").exists(),
+            "one plain file per skill"
+        );
+        let mode = std::fs::metadata(dir.join("memories.json"))
+            .unwrap()
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600,
+            "readable only by you"
+        );
     }
 
     #[test]
@@ -863,8 +1281,18 @@ mod tests {
         assert_eq!(s.sessions.len(), 2);
         let b = s.sessions[0].id;
         s.delete_session(b);
-        assert_eq!(Store::open(&dir).sessions.iter().map(Session::title).collect::<Vec<_>>(), ["a"]);
-        assert_eq!(s.current, None, "deleting the current conversation starts a new one");
+        assert_eq!(
+            Store::open(&dir)
+                .sessions
+                .iter()
+                .map(Session::title)
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(
+            s.current, None,
+            "deleting the current conversation starts a new one"
+        );
         s.clear_sessions();
         assert!(Store::open(&dir).sessions.is_empty());
 
@@ -874,23 +1302,42 @@ mod tests {
         s.propose_save(comic()).unwrap();
         s.answer(true);
         s.propose_delete("Register Comic").unwrap();
-        assert_eq!(s.answer(true).as_deref(), Some("Deleted the skill “register comic”"));
-        assert!(Store::open(&dir).skills.is_empty() && !dir.join("skills/register-comic.md").exists());
+        assert_eq!(
+            s.answer(true).as_deref(),
+            Some("Deleted the skill “register comic”")
+        );
+        assert!(
+            Store::open(&dir).skills.is_empty() && !dir.join("skills/register-comic.md").exists()
+        );
     }
 
     #[test]
     fn a_skill_waits_for_your_yes() {
         let mut s = Store::default();
         let q = s.propose_save(comic()).unwrap();
-        assert!(q.starts_with("Save the skill “register comic” (on 127.0.0.1:8765)?"), "{q}");
+        assert!(
+            q.starts_with("Save the skill “register comic” (on 127.0.0.1:8765)?"),
+            "{q}"
+        );
         assert!(s.skills.is_empty(), "nothing saved before the answer");
-        assert_eq!(s.answer(false).as_deref(), Some("Didn't save the skill “register comic”"));
+        assert_eq!(
+            s.answer(false).as_deref(),
+            Some("Didn't save the skill “register comic”")
+        );
         assert!(s.skills.is_empty() && !s.has_pending());
         s.propose_save(comic()).unwrap();
         s.answer(true);
-        let q = s.propose_save(Skill { steps: "new steps".into(), ..comic() }).unwrap();
+        let q = s
+            .propose_save(Skill {
+                steps: "new steps".into(),
+                ..comic()
+            })
+            .unwrap();
         assert!(q.starts_with("Update the skill"), "{q}");
-        assert_eq!(s.answer(true).as_deref(), Some("Updated the skill “register comic”"));
+        assert_eq!(
+            s.answer(true).as_deref(),
+            Some("Updated the skill “register comic”")
+        );
         assert_eq!(s.skills.len(), 1);
         assert_eq!(s.skills[0].steps, "new steps");
     }
@@ -906,7 +1353,10 @@ mod tests {
             ("the verification code is 482913", "a one-time code"),
             ("my PIN is 4921", "a one-time code"),
             ("the code is 773311", "a one-time code"),
-            ("my key is sk-or-v1-abcdef0123456789abcdef", "a key or token"),
+            (
+                "my key is sk-or-v1-abcdef0123456789abcdef",
+                "a key or token",
+            ),
             ("CVV: 123", "a one-time code"),
             ("Security code: 4821", "a one-time code"),
             ("Password: correct horse", "a password"),
@@ -927,14 +1377,20 @@ mod tests {
             ("my verification code is 123-456", "a one-time code"),
             ("my PIN is 4 9 2 1", "a one-time code"),
             ("your one-time code: 552019", "a one-time code"),
-            ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGVzdHNpZ25hdHVyZQ", "a key or token"),
+            (
+                "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dGVzdHNpZ25hdHVyZQ",
+                "a key or token",
+            ),
             ("API_KEY=sk-or-v1-abcdef0123456789abcdef", "a key or token"),
             ("sk_live_abcdef0123456789abcdef", "a key or token"),
             // Round two of the review.
             ("password=hunter2=", "a password"),
             ("change my password to sunshine", "a password"),
             ("set my password to blue moon river", "a password"),
-            ("your verification code for github is 482913", "a one-time code"),
+            (
+                "your verification code for github is 482913",
+                "a one-time code",
+            ),
             ("my pin number for the card is 4921", "a one-time code"),
             ("PIN 4921", "a one-time code"),
         ];
@@ -975,18 +1431,61 @@ mod tests {
         ] {
             assert_eq!(secret(fine), None, "{fine}");
         }
-        assert_eq!(redact("type 4111111111111111 in the card field"), "type [removed] in the card field");
-        assert_eq!(redact("my password is hunter2, then sign in"), "my password is [removed], then sign in");
-        assert_eq!(redact("my password is hunter2 and my card is 4111 1111 1111 1111"), "my password is [removed]", "overlapping secrets go together");
-        assert_eq!(redact("Password: hunter2. CVV: 123"), "Password: [removed]. CVV: [removed]");
-        assert_eq!(redact("password=abc:def then sign in"), "password=[removed]", "the whole value, from the first sign");
-        assert_eq!(redact("my 2fa code is 123 456"), "my 2fa code is [removed]", "a code said in two groups");
-        assert_eq!(redact("Ünïcödé PASSWORD: ÄBC123"), "Ünïcödé PASSWORD: [removed]");
-        assert_eq!(host_of("https://user:hunter2@Example.com/login"), "example.com", "no credentials from a URL");
+        assert_eq!(
+            redact("type 4111111111111111 in the card field"),
+            "type [removed] in the card field"
+        );
+        assert_eq!(
+            redact("my password is hunter2, then sign in"),
+            "my password is [removed], then sign in"
+        );
+        assert_eq!(
+            redact("my password is hunter2 and my card is 4111 1111 1111 1111"),
+            "my password is [removed]",
+            "overlapping secrets go together"
+        );
+        assert_eq!(
+            redact("Password: hunter2. CVV: 123"),
+            "Password: [removed]. CVV: [removed]"
+        );
+        assert_eq!(
+            redact("password=abc:def then sign in"),
+            "password=[removed]",
+            "the whole value, from the first sign"
+        );
+        assert_eq!(
+            redact("my 2fa code is 123 456"),
+            "my 2fa code is [removed]",
+            "a code said in two groups"
+        );
+        assert_eq!(
+            redact("Ünïcödé PASSWORD: ÄBC123"),
+            "Ünïcödé PASSWORD: [removed]"
+        );
+        assert_eq!(
+            host_of("https://user:hunter2@Example.com/login"),
+            "example.com",
+            "no credentials from a URL"
+        );
         let mut s = Store::default();
-        s.record("user", "my code is 123456 for the one-time login", false, "");
-        assert_eq!(s.sessions[0].lines[0].text, "my code is [removed] for the one-time login", "conversations are redacted too");
-        assert!(s.propose_save(Skill { steps: "type the password hunter2".into(), ..comic() }).is_err(), "skills too");
+        s.record(
+            "user",
+            "my code is 123456 for the one-time login",
+            false,
+            "",
+        );
+        assert_eq!(
+            s.sessions[0].lines[0].text, "my code is [removed] for the one-time login",
+            "conversations are redacted too"
+        );
+        assert!(
+            s.propose_save(Skill {
+                steps: "type the password hunter2".into(),
+                ..comic()
+            })
+            .is_err(),
+            "skills too"
+        );
         assert!(s.edit_memory(99, "pin 1234").is_err(), "and your own edits");
     }
 
@@ -1003,7 +1502,11 @@ mod tests {
         s.record("ask", "Which Fantastic Four?", false, "");
         let id = s.sessions[0].id;
         s.new_conversation();
-        assert_eq!(s.take_resume(), Some(Vec::new()), "a new conversation starts the agent fresh");
+        assert_eq!(
+            s.take_resume(),
+            Some(Vec::new()),
+            "a new conversation starts the agent fresh"
+        );
         assert_eq!(s.take_resume(), None, "once");
         s.continue_session(id).unwrap();
         assert_eq!(
@@ -1015,7 +1518,11 @@ mod tests {
             ]
         );
         s.record("user", "fan two", false, "");
-        assert_eq!(s.sessions.len(), 1, "new lines go to the continued conversation");
+        assert_eq!(
+            s.sessions.len(),
+            1,
+            "new lines go to the continued conversation"
+        );
         assert!(s.sessions[0].matches("FANTASTIC") && !s.sessions[0].matches("lisbon"));
     }
 
@@ -1025,50 +1532,117 @@ mod tests {
         s.remember("I prefer results in Portuguese").unwrap();
         s.propose_save(comic()).unwrap();
         s.answer(true);
-        s.propose_save(Skill { name: "morning news".into(), when: "catching up".into(), site: String::new(), steps: "Open Hacker News.".into(), enabled: true }).unwrap();
+        s.propose_save(Skill {
+            name: "morning news".into(),
+            when: "catching up".into(),
+            site: String::new(),
+            steps: "Open Hacker News.".into(),
+            enabled: true,
+        })
+        .unwrap();
         s.answer(true);
 
         let (sys, body) = s.context("scroll down", "127.0.0.1:8765", "next means Save & next");
         assert!(sys.contains("[1] I prefer results in Portuguese"));
         assert!(sys.contains("next means Save & next"));
-        assert!(sys.contains("\"register comic\": adding a comic") && sys.contains("\"morning news\""));
-        assert!(!sys.contains("Title code, issue"), "the list carries no steps");
+        assert!(
+            sys.contains("\"register comic\": adding a comic") && sys.contains("\"morning news\"")
+        );
+        assert!(
+            !sys.contains("Title code, issue"),
+            "the list carries no steps"
+        );
         assert_eq!(body, None, "no skill named, no steps");
 
         let (_, body) = s.context("Register comic FAN2 12 9.8 25", "127.0.0.1:8765", "");
         assert!(body.unwrap().contains("Title code, issue, grade, price"));
 
         let (sys, body) = s.context("register comic FAN2", "news.ycombinator.com", "");
-        assert!(!sys.contains("register comic") && body.is_none(), "a skill for another site stays out");
-        assert!(s.use_skill("register comic", "news.ycombinator.com").is_err());
+        assert!(
+            !sys.contains("register comic") && body.is_none(),
+            "a skill for another site stays out"
+        );
+        assert!(
+            s.use_skill("register comic", "news.ycombinator.com")
+                .is_err()
+        );
 
-        s.edit_skill("register comic", Skill { enabled: false, ..comic() }).unwrap();
+        s.edit_skill(
+            "register comic",
+            Skill {
+                enabled: false,
+                ..comic()
+            },
+        )
+        .unwrap();
         let (sys, body) = s.context("register comic FAN2", "127.0.0.1:8765", "");
-        assert!(!sys.contains("register comic") && body.is_none(), "a turned-off skill stays out");
+        assert!(
+            !sys.contains("register comic") && body.is_none(),
+            "a turned-off skill stays out"
+        );
 
         let empty = Store::default();
-        assert_eq!(empty.context("hi", "", ""), (String::new(), None), "nothing stored, nothing added");
+        assert_eq!(
+            empty.context("hi", "", ""),
+            (String::new(), None),
+            "nothing stored, nothing added"
+        );
     }
 
     #[test]
     fn skill_files_are_plain_markdown() {
         let md = comic().to_markdown();
-        assert_eq!(md, "---\nname: register comic\nwhen: adding a comic to the stock form\nsite: 127.0.0.1:8765\n---\n1. Title code, issue, grade, price come in that order.\n2. Fill each field, then click Save & next.\n");
+        assert_eq!(
+            md,
+            "---\nname: register comic\nwhen: adding a comic to the stock form\nsite: 127.0.0.1:8765\n---\n1. Title code, issue, grade, price come in that order.\n2. Fill each field, then click Save & next.\n"
+        );
         assert_eq!(Skill::from_markdown(&md), Some(comic()));
         assert_eq!(Skill::from_markdown("no front matter"), None);
-        assert_eq!(Skill::from_markdown(&md.replace('\n', "\r\n")), Some(comic()), "Windows line ends");
+        assert_eq!(
+            Skill::from_markdown(&md.replace('\n', "\r\n")),
+            Some(comic()),
+            "Windows line ends"
+        );
     }
 
     #[test]
     fn only_a_short_yes_or_no_answers_a_skill_question() {
-        for yes in ["yes", "Yes.", "yeah, do it", "ok", "sure, go ahead", "confirm", "yes please"] {
+        for yes in [
+            "yes",
+            "Yes.",
+            "yeah, do it",
+            "ok",
+            "sure, go ahead",
+            "confirm",
+            "yes please",
+        ] {
             assert_eq!(confirmation(yes), Some(true), "{yes}");
         }
-        for no in ["no", "No thanks", "don't", "don't do it", "nope", "cancel", "no, keep it", "never mind"] {
+        for no in [
+            "no",
+            "No thanks",
+            "don't",
+            "don't do it",
+            "nope",
+            "cancel",
+            "no, keep it",
+            "never mind",
+        ] {
             assert_eq!(confirmation(no), Some(false), "{no}");
         }
         // "save it" to "Delete the skill?" would delete it: only yes and no words count.
-        for other in ["", "save it", "delete it", "yes, never mind", "open hacker news", "yes and open youtube", "save this as a skill", "register comic FAN2 12", "ok google search the weather in lisbon", "sure not"] {
+        for other in [
+            "",
+            "save it",
+            "delete it",
+            "yes, never mind",
+            "open hacker news",
+            "yes and open youtube",
+            "save this as a skill",
+            "register comic FAN2 12",
+            "ok google search the weather in lisbon",
+            "sure not",
+        ] {
             assert_eq!(confirmation(other), None, "{other}");
         }
     }
@@ -1076,14 +1650,39 @@ mod tests {
     #[test]
     fn a_skill_is_scoped_to_a_host_and_names_cannot_share_a_file() {
         let mut s = Store::default();
-        s.propose_save(Skill { site: "https://www.Stock.example.com/new?x=1".into(), ..comic() }).unwrap();
+        s.propose_save(Skill {
+            site: "https://www.Stock.example.com/new?x=1".into(),
+            ..comic()
+        })
+        .unwrap();
         s.answer(true);
         assert_eq!(s.skills[0].site, "stock.example.com");
         assert!(s.use_skill("register comic", "stock.example.com").is_ok());
-        assert!(s.use_skill("register comic", "eu.stock.example.com").is_ok(), "subdomains too");
+        assert!(
+            s.use_skill("register comic", "eu.stock.example.com")
+                .is_ok(),
+            "subdomains too"
+        );
         assert!(s.use_skill("register comic", "example.com").is_err());
-        assert!(s.propose_save(Skill { name: "Register-Comic!".into(), ..comic() }).is_err(), "same file as “register comic”");
-        assert!(s.edit_skill("register comic", Skill { name: "Register Comic".into(), ..comic() }).is_ok(), "renaming itself is fine");
+        assert!(
+            s.propose_save(Skill {
+                name: "Register-Comic!".into(),
+                ..comic()
+            })
+            .is_err(),
+            "same file as “register comic”"
+        );
+        assert!(
+            s.edit_skill(
+                "register comic",
+                Skill {
+                    name: "Register Comic".into(),
+                    ..comic()
+                }
+            )
+            .is_ok(),
+            "renaming itself is fine"
+        );
     }
 
     #[test]
@@ -1110,8 +1709,15 @@ mod tests {
         s.set_skill_enabled("Register Comic", false);
         let again = Store::open(&dir);
         assert!(!again.skills[0].enabled);
-        assert!(std::fs::read_to_string(dir.join("skills/register-comic.md")).unwrap().contains("enabled: false"));
-        assert!(!dir.join("skills/register-comic.tmp").exists(), "no half-written file left behind");
+        assert!(
+            std::fs::read_to_string(dir.join("skills/register-comic.md"))
+                .unwrap()
+                .contains("enabled: false")
+        );
+        assert!(
+            !dir.join("skills/register-comic.tmp").exists(),
+            "no half-written file left behind"
+        );
     }
 
     #[test]
@@ -1119,6 +1725,12 @@ mod tests {
         let now = now();
         assert_eq!(day_label(now, now), "Today");
         assert_eq!(day_label(now - 86_400, now), "Yesterday");
-        assert!(day_label(now - 40 * 86_400, now).chars().next().unwrap().is_alphabetic());
+        assert!(
+            day_label(now - 40 * 86_400, now)
+                .chars()
+                .next()
+                .unwrap()
+                .is_alphabetic()
+        );
     }
 }
