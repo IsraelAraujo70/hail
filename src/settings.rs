@@ -5,8 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use rune::{Align, Color, Cx, El, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, El, FileDialogOptions, Icon, KeyEvent, Pixels, PopupMenu, ScrollSpec, SharedWindowSpec, Spring, TextEdit, Titlebar, Tx, WindowOptions, col, el, row, text, text_input};
 use serde_json::json;
+
+use crate::bitwarden::{self, BwError, ConnectRequest, LockState, PersonaBitwarden, Scope, TwoStepMethod};
 
 use crate::theme::{ACCENTS, Theme, WindowFill, icons, size};
 use crate::ui::{UpdateState, Ui, font, glyph, label};
@@ -190,6 +192,25 @@ pub struct SettingsUi {
     pub skill: SkillForm,
     pub edit_error: Option<String>,
     pub clearing: bool,
+    /// Bitwarden connect & unlock state (Passwords pane).
+    pub bw_connecting: bool,
+    pub bw_for_persona: Option<String>,
+    pub bw_email: TextEdit,
+    pub bw_password: TextEdit,
+    pub bw_use_api_key: bool,
+    pub bw_client_id: TextEdit,
+    pub bw_client_secret: TextEdit,
+    pub bw_self_hosted: bool,
+    pub bw_server: TextEdit,
+    pub bw_need_2fa: bool,
+    pub bw_2fa_method: TwoStepMethod,
+    pub bw_2fa_code: TextEdit,
+    pub bw_pending_id: Option<String>,
+    pub bw_busy: bool,
+    pub bw_error: Option<String>,
+    pub bw_unlock_id: Option<String>,
+    pub bw_unlock_password: TextEdit,
+    pub bw_unlock_error: Option<String>,
 }
 
 /// A skill's fields while you edit it in Settings (`SettingsUi::skill_edit` names the skill).
@@ -229,12 +250,20 @@ impl SettingsUi {
         self.skill_edit = None;
         self.edit_error = None;
         self.clearing = false;
+        self.clear_bw_secrets();
         if self.icon.is_none() {
             self.icon = image::load_from_memory(include_bytes!("../packaging/AppIcon.png")).ok().map(|i| {
                 let i = image::imageops::resize(&i.into_rgba8(), 128, 128, image::imageops::FilterType::Lanczos3);
                 Pixels::from_rgba(128, 128, i.into_raw())
             });
         }
+    }
+
+    pub fn clear_bw_secrets(&mut self) {
+        self.bw_password = TextEdit::new("");
+        self.bw_client_secret = TextEdit::new("");
+        self.bw_2fa_code = TextEdit::new("");
+        self.bw_unlock_password = TextEdit::new("");
     }
 }
 
@@ -248,11 +277,18 @@ pub fn window(ui: &Ui) -> SharedWindowSpec<Ui> {
         .on_focus(|ui, focused, tx| {
             ui.settings.focused = focused;
             if !focused {
+                ui.set_secret_typing(false);
                 commit_pending(ui, tx);
             }
         })
         .on_close(|ui, tx| {
             commit_pending(ui, tx);
+            ui.set_secret_typing(false);
+            if let Some(pending) = ui.settings.bw_pending_id.take() {
+                bitwarden::manager().cleanup_pending(&pending);
+            }
+            ui.settings.bw_connecting = false;
+            ui.settings.clear_bw_secrets();
             ui.settings.focused = false;
             ui.settings.focused_search = None;
             ui.settings.open = false;
@@ -623,6 +659,7 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                     if ui.settings.pane != p {
                         ui.settings.focused_search = None;
                     }
+                    ui.set_secret_typing(false);
                     ui.settings.pane = p;
                     tx.set_title(name);
                 })
@@ -1301,8 +1338,653 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
             g
         }
     };
-    out.child(col().key("g-logins").w_full().max_h(380.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
+    out.child(col().key("g-logins").w_full().max_h(320.0).radius(10.0).fill(t.group).border(0.5, t.glass_edge).clip_rounded(10.0).scroll(ScrollSpec::default()).child(list))
         .child(note(t, tr("settings.passwords.note")))
+        .child(bitwarden_section(ui, t))
+}
+
+// ── Bitwarden (Settings → Passwords) ─────────────────────────────────────────
+
+fn bitwarden_section(ui: &Ui, t: &Theme) -> El {
+    let s = &ui.settings;
+    let mgr = bitwarden::manager();
+    let bw_found = bitwarden::find_bw(&ui.prefs.bw_path).is_some();
+    let accounts = &ui.prefs.bitwarden_accounts;
+
+    let out = col().key("bw-section").w_full().child(heading(t, tr("bw.heading")));
+
+    if s.bw_connecting {
+        if !bw_found {
+            let install_rows = vec![
+                col()
+                    .key("bw-install")
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .child(text(tr("bw.err.not_installed")).font(font(size::BODY, 600.0)).color(t.text))
+                    .child(label(tr("bw.install.steps"), size::CAPTION, t.text2).wrap())
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .pt(4.0)
+                            .child(push_button(t, "bw-choose-bin", tr("bw.install.choose"), true, choose_bw_binary))
+                            .child(push_button(t, "bw-recheck", tr("bw.install.recheck"), false, |ui, _| {
+                                bitwarden::sync_config(&ui.prefs);
+                            }))
+                            .child(el().grow(1.0))
+                            .child(push_button(t, "bw-cancel", tr("fill.cancel"), false, cancel_bw_connect)),
+                    ),
+            ];
+            return out.child(group(t, "g-bw-install", install_rows));
+        }
+        return out.child(bitwarden_connect_form(ui, t));
+    }
+
+    if accounts.is_empty() {
+        let rows = vec![setting(
+            t,
+            "bw-connect-row",
+            tr("bw.connect.title"),
+            Some(tr("bw.connect.caption")),
+            push_button(t, "bw-connect", tr("bw.connect.button"), false, |ui, tx| {
+                ui.settings.bw_connecting = true;
+                ui.settings.bw_error = None;
+                ui.settings.bw_need_2fa = false;
+                ui.settings.bw_pending_id = None;
+                if ui.settings.bw_for_persona.is_none() {
+                    ui.settings.bw_for_persona = ui.settings.login_persona.clone().or_else(|| Some(ui.active_persona()));
+                }
+                if bitwarden::find_bw(&ui.prefs.bw_path).is_some() {
+                    tx.focus_when_shown("bw-email", true);
+                }
+            }),
+        )];
+        return out.child(group(t, "g-bw-empty", rows));
+    }
+
+    // Connected Bitwarden account(s).
+    let shake = ui.bw_shake_offset();
+    let mut rows: Vec<El> = Vec::new();
+    for (idx, acct) in accounts.iter().enumerate() {
+        let lock = mgr.lock_state(&acct.id);
+        let status_text = match lock {
+            LockState::Unlocked => tr("bw.state.unlocked"),
+            LockState::Locked => tr("bw.state.locked"),
+            LockState::NeedsMasterPassword => tr("bw.err.session_expired"),
+        };
+        let status_color = match lock {
+            LockState::Unlocked => t.green,
+            LockState::Locked => t.text2,
+            LockState::NeedsMasterPassword => t.orange,
+        };
+        let sub = if acct.server.is_empty() {
+            status_text.to_owned()
+        } else {
+            format!("{} · {status_text}", acct.server)
+        };
+        let (id_unlock, id_sync, id_disc) = (acct.id.clone(), acct.id.clone(), acct.id.clone());
+        let mut actions = row().gap(8.0).center_y();
+        match lock {
+            LockState::Unlocked => {
+                actions = actions
+                    .child(push_button(t, &format!("bw-sync-{idx}"), tr("bw.action.sync"), false, move |ui, _| sync_bw_account(ui, id_sync.clone())))
+                    .child(push_button(t, &format!("bw-lock-{idx}"), tr("bw.action.lock"), false, |ui, tx| ui.lock_passwords(tx)));
+            }
+            LockState::Locked => {
+                actions = actions.child(push_button(t, &format!("bw-unlock-{idx}"), tr("bw.action.unlock"), true, move |ui, _| unlock_bw_touch_id(ui, id_unlock.clone())));
+            }
+            LockState::NeedsMasterPassword => {
+                actions = actions.child(push_button(t, &format!("bw-reauth-{idx}"), tr("bw.action.unlock"), true, move |ui, tx| {
+                    ui.settings.bw_unlock_id = Some(id_unlock.clone());
+                    ui.settings.bw_unlock_error = None;
+                    tx.focus_when_shown("bw-unlock-pw", true);
+                }));
+            }
+        }
+        actions = actions.child(push_button(t, &format!("bw-disconnect-{idx}"), tr("bw.action.disconnect"), false, move |ui, tx| disconnect_bw_account(ui, &id_disc, tx)));
+        rows.push(
+            row()
+                .key(format!("bw-acct-{idx}"))
+                .w_full()
+                .min_h(44.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(acct.email.clone()).font(font(size::BODY, 500.0)).color(t.text).truncate())
+                        .child(label(sub, size::CAPTION, status_color).truncate()),
+                )
+                .child(actions),
+        );
+
+        // Inline master password re-unlock row when session ended elsewhere.
+        if lock == LockState::NeedsMasterPassword || s.bw_unlock_id.as_deref() == Some(acct.id.as_str()) {
+            let aid = acct.id.clone();
+            let aid_btn = acct.id.clone();
+            let pw_field = field(t, &s.bw_unlock_password, "bw-unlock-pw", tr("bw.field.master_password"), 240.0)
+                .secure()
+                .offset(shake, 0.0)
+                .on_edit(|ui: &mut Ui| &mut ui.settings.bw_unlock_password)
+                .on_focus_change(|ui: &mut Ui, focused, _| ui.set_secret_typing(focused))
+                .on_submit(move |ui: &mut Ui, _| submit_bw_master_unlock(ui, aid.clone()));
+            let mut unlock_col = col().key(format!("bw-unlock-row-{idx}")).w_full().px(12.0).py(8.0).gap(6.0).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(pw_field.grow(1.0))
+                    .child(push_button(t, "bw-unlock-go", tr("bw.action.unlock"), true, move |ui, _| submit_bw_master_unlock(ui, aid_btn.clone())).dim(if s.bw_busy { 0.4 } else { 1.0 })),
+            );
+            if let Some(ref err) = s.bw_unlock_error {
+                unlock_col = unlock_col.child(label(err.clone(), size::CAPTION, t.red).wrap());
+            }
+            rows.push(unlock_col);
+        }
+    }
+
+    // Per-persona scope assignment ("Use for this persona: Entire vault, My vault only, an organization, or a collection").
+    for (pidx, persona) in ui.prefs.personas.iter().enumerate() {
+        let current = match &persona.bitwarden {
+            None => tr("bw.scope.none").to_owned(),
+            Some(b) => b.scope.label(),
+        };
+        let pid = persona.id.clone();
+        let row_title = if ui.several_personas() {
+            tr_with("bw.use_for_persona", &[("persona", &persona.label())])
+        } else {
+            tr("bw.use_for_this_persona").into()
+        };
+        let key = format!("bw-scope-{pidx}");
+        let key2 = key.clone();
+        let picker = popup(t, &key, &current, move |ui, tx| {
+            let mut items: Vec<(String, String)> = vec![(String::new(), tr("bw.scope.none").to_owned())];
+            for acct in &ui.prefs.bitwarden_accounts {
+                let prefix = if ui.prefs.bitwarden_accounts.len() > 1 { format!("{} · ", acct.email) } else { String::new() };
+                items.push((format!("all:{}", acct.id), format!("{prefix}{}", tr("bw.scope.all"))));
+                items.push((format!("personal:{}", acct.id), format!("{prefix}{}", tr("bw.scope.personal"))));
+                for org in &acct.organizations {
+                    items.push((format!("org:{}:{}", acct.id, org.id), format!("{prefix}{}", tr_with("bw.scope.org", &[("name", &org.name)]))));
+                }
+                for col_info in &acct.collections {
+                    items.push((format!("col:{}:{}", acct.id, col_info.id), format!("{prefix}{}", tr_with("bw.scope.collection", &[("name", &col_info.name)]))));
+                }
+            }
+            let selected = ui
+                .persona(&pid)
+                .bitwarden
+                .as_ref()
+                .map(|b| match &b.scope {
+                    Scope::All => format!("all:{}", b.account_id),
+                    Scope::Personal => format!("personal:{}", b.account_id),
+                    Scope::Organization { id, .. } => format!("org:{}:{}", b.account_id, id),
+                    Scope::Collection { id, .. } => format!("col:{}:{}", b.account_id, id),
+                })
+                .unwrap_or_default();
+            let pid2 = pid.clone();
+            tx.popup_menu(PopupMenu::picker(items, &selected), key2.clone(), move |ui: &mut Ui, picked, tx| {
+                let Some(choice) = picked else { return };
+                let binding = parse_scope_choice(choice, &ui.prefs.bitwarden_accounts);
+                ui.edit_bitwarden_config(
+                    |c| {
+                        if let Some(p) = c.personas.iter_mut().find(|p| p.id == pid2) {
+                            p.bitwarden = binding.clone();
+                        }
+                    },
+                    tx,
+                );
+            });
+        });
+        rows.push(setting(t, &format!("bw-scope-row-{pidx}"), &row_title, None, picker));
+    }
+
+    // Auto-lock timeout selector (default 15 minutes idle, plus sleep & screen lock).
+    let timeout_options: [(u32, &'static str); 5] = [
+        (5, tr("bw.timeout.5")),
+        (15, tr("bw.timeout.15")),
+        (30, tr("bw.timeout.30")),
+        (60, tr("bw.timeout.60")),
+        (0, tr("bw.timeout.never")),
+    ];
+    let current_timeout = timeout_options.iter().find(|(m, _)| *m == ui.prefs.lock_timeout_mins).map_or(timeout_options[1].1, |(_, l)| *l);
+    let timeout_picker = popup(t, "bw-timeout", current_timeout, move |ui, tx| {
+        let items: Vec<(String, String)> = timeout_options.iter().map(|(m, l)| (m.to_string(), (*l).to_owned())).collect();
+        let selected = ui.prefs.lock_timeout_mins.to_string();
+        tx.popup_menu(PopupMenu::picker(items, &selected), "bw-timeout", |ui: &mut Ui, picked, tx| {
+            if let Some(mins) = picked.and_then(|v| v.parse::<u32>().ok()) {
+                ui.set_pref("lock_timeout_mins", json!(mins), tx);
+            }
+        });
+    });
+    rows.push(setting(t, "bw-timeout-row", tr("bw.timeout.title"), Some(tr("bw.timeout.caption")), timeout_picker));
+
+    // If `bw` disappeared since connecting, remind how to locate it.
+    if !bw_found {
+        rows.push(setting(
+            t,
+            "bw-missing-row",
+            tr("bw.err.not_installed"),
+            Some(tr("bw.install.steps")),
+            push_button(t, "bw-choose-bin", tr("bw.install.choose"), false, choose_bw_binary),
+        ));
+    }
+
+    // Allow connecting an additional Bitwarden account (each gets its own isolated appdata dir).
+    rows.push(setting(
+        t,
+        "bw-add-another-row",
+        tr("bw.connect.title"),
+        Some(tr("bw.connect.caption")),
+        push_button(t, "bw-connect-another", tr("bw.connect.button"), false, |ui, tx| {
+            ui.settings.bw_connecting = true;
+            ui.settings.bw_error = None;
+            ui.settings.bw_need_2fa = false;
+            ui.settings.bw_pending_id = None;
+            ui.settings.bw_email = TextEdit::new("");
+            ui.settings.bw_client_id = TextEdit::new("");
+            ui.settings.bw_server = TextEdit::new("");
+            ui.settings.clear_bw_secrets();
+            if bitwarden::find_bw(&ui.prefs.bw_path).is_some() {
+                tx.focus_when_shown("bw-email", true);
+            }
+        }),
+    ));
+
+    out.child(group(t, "g-bw", rows)).child(note(t, tr("bw.note")))
+}
+
+fn bitwarden_connect_form(ui: &Ui, t: &Theme) -> El {
+    let s = &ui.settings;
+    let shake = ui.bw_shake_offset();
+    let mut rows: Vec<El> = Vec::new();
+
+    if s.bw_use_api_key {
+        rows.push(setting(
+            t,
+            "bw-client-id-row",
+            tr("bw.field.client_id"),
+            None,
+            field(t, &s.bw_client_id, "bw-client-id", "user.xxxxxxxx-xxxx-...", 280.0).on_edit(|ui: &mut Ui| &mut ui.settings.bw_client_id),
+        ));
+        rows.push(setting(
+            t,
+            "bw-client-secret-row",
+            tr("bw.field.client_secret"),
+            None,
+            field(t, &s.bw_client_secret, "bw-client-secret", tr("bw.field.client_secret"), 280.0)
+                .secure()
+                .offset(shake, 0.0)
+                .on_edit(|ui: &mut Ui| &mut ui.settings.bw_client_secret)
+                .on_focus_change(|ui: &mut Ui, focused, _| ui.set_secret_typing(focused)),
+        ));
+    } else {
+        rows.push(setting(
+            t,
+            "bw-email-row",
+            tr("bw.field.email"),
+            None,
+            field(t, &s.bw_email, "bw-email", tr("bw.placeholder.email"), 280.0).on_edit(|ui: &mut Ui| &mut ui.settings.bw_email),
+        ));
+    }
+
+    rows.push(setting(
+        t,
+        "bw-password-row",
+        tr("bw.field.master_password"),
+        Some(tr("bw.field.mic_paused_note")),
+        field(t, &s.bw_password, "bw-password", tr("bw.field.master_password"), 280.0)
+            .secure()
+            .offset(shake, 0.0)
+            .on_edit(|ui: &mut Ui| &mut ui.settings.bw_password)
+            .on_focus_change(|ui: &mut Ui, focused, _| ui.set_secret_typing(focused))
+            .on_submit(|ui: &mut Ui, _| submit_bw_connect(ui)),
+    ));
+
+    if s.bw_need_2fa && !s.bw_use_api_key {
+        let method_picker = popup(t, "bw-2fa-method", s.bw_2fa_method.label(), |ui, tx| {
+            let items: Vec<(String, String)> = TwoStepMethod::ALL.iter().map(|m| (m.code().to_owned(), m.label().to_owned())).collect();
+            let selected = ui.settings.bw_2fa_method.code().to_owned();
+            tx.popup_menu(PopupMenu::picker(items, &selected), "bw-2fa-method", |ui: &mut Ui, picked, _| {
+                if let Some(m) = picked.and_then(TwoStepMethod::from_code) {
+                    ui.settings.bw_2fa_method = m;
+                }
+            });
+        });
+        rows.push(setting(t, "bw-2fa-method-row", tr("bw.field.2fa_method"), None, method_picker));
+        rows.push(setting(
+            t,
+            "bw-2fa-code-row",
+            tr("bw.field.2fa_code"),
+            None,
+            field(t, &s.bw_2fa_code, "bw-code", "123456", 200.0)
+                .offset(shake, 0.0)
+                .on_edit(|ui: &mut Ui| &mut ui.settings.bw_2fa_code)
+                .on_submit(|ui: &mut Ui, _| submit_bw_connect(ui)),
+        ));
+    }
+
+    // "My account uses SSO, a passkey or Duo" toggle -> switches to API key fields.
+    rows.push(
+        row()
+            .key("bw-use-apikey")
+            .role("checkbox")
+            .label(tr("bw.toggle.sso_apikey"))
+            .checked(s.bw_use_api_key)
+            .w_full()
+            .min_h(36.0)
+            .px(12.0)
+            .gap(9.0)
+            .center_y()
+            .on_press(|ui: &mut Ui| {
+                ui.settings.bw_use_api_key = !ui.settings.bw_use_api_key;
+                ui.settings.bw_need_2fa = false;
+                ui.settings.bw_error = None;
+            })
+            .child(checkbox(t, s.bw_use_api_key))
+            .child(text(tr("bw.toggle.sso_apikey")).font(font(size::BODY, 400.0)).color(t.text)),
+    );
+
+    // "Self-hosted or EU" toggle -> reveals Server URL field.
+    rows.push(
+        row()
+            .key("bw-self-hosted")
+            .role("checkbox")
+            .label(tr("bw.toggle.self_hosted"))
+            .checked(s.bw_self_hosted)
+            .w_full()
+            .min_h(36.0)
+            .px(12.0)
+            .gap(9.0)
+            .center_y()
+            .on_press(|ui: &mut Ui| {
+                ui.settings.bw_self_hosted = !ui.settings.bw_self_hosted;
+                ui.settings.bw_error = None;
+            })
+            .child(checkbox(t, s.bw_self_hosted))
+            .child(text(tr("bw.toggle.self_hosted")).font(font(size::BODY, 400.0)).color(t.text)),
+    );
+
+    if s.bw_self_hosted {
+        rows.push(setting(
+            t,
+            "bw-server-row",
+            tr("bw.field.server"),
+            Some(tr("bw.field.server_help")),
+            field(t, &s.bw_server, "bw-server", tr("bw.placeholder.server"), 280.0).on_edit(|ui: &mut Ui| &mut ui.settings.bw_server),
+        ));
+    }
+
+    let status_el = if s.bw_busy {
+        label(tr("bw.connect.working"), size::CAPTION, t.text2)
+    } else if let Some(ref err) = s.bw_error {
+        label(err.clone(), size::CAPTION, t.red).wrap()
+    } else {
+        el()
+    };
+    rows.push(
+        row()
+            .key("bw-connect-actions")
+            .w_full()
+            .min_h(40.0)
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .child(col().grow(1.0).min_w(0.0).child(status_el))
+            .child(push_button(t, "bw-cancel", tr("fill.cancel"), false, cancel_bw_connect))
+            .child(push_button(t, "bw-submit", tr("bw.connect.submit"), true, |ui, _| submit_bw_connect(ui)).dim(if s.bw_busy { 0.4 } else { 1.0 })),
+    );
+
+    group(t, "g-bw-connect", rows)
+}
+
+fn parse_scope_choice(choice: &str, accounts: &[bitwarden::BitwardenAccount]) -> Option<PersonaBitwarden> {
+    if choice.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = choice.splitn(3, ':').collect();
+    match parts.as_slice() {
+        ["all", aid] => Some(PersonaBitwarden { account_id: (*aid).to_owned(), scope: Scope::All }),
+        ["personal", aid] => Some(PersonaBitwarden { account_id: (*aid).to_owned(), scope: Scope::Personal }),
+        ["org", aid, oid] => {
+            let name = accounts.iter().find(|a| a.id == *aid).and_then(|a| a.organizations.iter().find(|o| o.id == *oid)).map(|o| o.name.clone()).unwrap_or_default();
+            Some(PersonaBitwarden { account_id: (*aid).to_owned(), scope: Scope::Organization { id: (*oid).to_owned(), name } })
+        }
+        ["col", aid, cid] => {
+            let col_info = accounts.iter().find(|a| a.id == *aid).and_then(|a| a.collections.iter().find(|c| c.id == *cid));
+            let (name, org_id) = col_info.map(|c| (c.name.clone(), c.organization_id.clone())).unwrap_or_default();
+            Some(PersonaBitwarden { account_id: (*aid).to_owned(), scope: Scope::Collection { id: (*cid).to_owned(), name, organization_id: org_id } })
+        }
+        _ => None,
+    }
+}
+
+fn cancel_bw_connect(ui: &mut Ui, _tx: &mut Tx) {
+    ui.set_secret_typing(false);
+    if let Some(pending) = ui.settings.bw_pending_id.take() {
+        bitwarden::manager().cleanup_pending(&pending);
+    }
+    ui.settings.bw_connecting = false;
+    ui.settings.bw_busy = false;
+    ui.settings.bw_error = None;
+    ui.settings.bw_need_2fa = false;
+    ui.settings.clear_bw_secrets();
+}
+
+fn choose_bw_binary(_ui: &mut Ui, tx: &mut Tx) {
+    let options = FileDialogOptions { title: tr("bw.install.choose_title").into(), ..Default::default() };
+    tx.open_file(options, |ui: &mut Ui, result, tx| match result {
+        Ok(Some(path)) => {
+            let s = path.display().to_string();
+            if bitwarden::find_bw(&s).is_some() {
+                ui.settings.bw_error = None;
+                ui.set_pref("bw_path", json!(s), tx);
+            } else {
+                ui.set_status(tr("bw.err.not_executable").into(), crate::ui::Kind::Error, tx);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            ui.set_status(e.to_string(), crate::ui::Kind::Error, tx);
+        }
+    });
+}
+
+fn submit_bw_connect(ui: &mut Ui) {
+    if ui.settings.bw_busy {
+        return;
+    }
+    let for_persona = ui.settings.bw_for_persona.clone().unwrap_or_else(|| ui.active_persona());
+    let pending_id = ui.settings.bw_pending_id.get_or_insert_with(crate::persona::new_id).clone();
+    let s = &mut ui.settings;
+    let req = ConnectRequest {
+        email: s.bw_email.text.clone(),
+        master_password: s.bw_password.text.clone(),
+        use_api_key: s.bw_use_api_key,
+        client_id: s.bw_client_id.text.clone(),
+        client_secret: s.bw_client_secret.text.clone(),
+        server: if s.bw_self_hosted { s.bw_server.text.clone() } else { String::new() },
+        two_step_method: s.bw_need_2fa.then_some(s.bw_2fa_method),
+        two_step_code: s.bw_2fa_code.text.clone(),
+        existing_id: Some(pending_id),
+    };
+    s.bw_busy = true;
+    s.bw_error = None;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let res = bitwarden::manager().connect(req);
+        shared.ui(move |ui, tx| {
+            ui.settings.bw_busy = false;
+            match res {
+                Ok(acct) => {
+                    ui.set_secret_typing(false);
+                    ui.settings.clear_bw_secrets();
+                    ui.settings.bw_connecting = false;
+                    ui.settings.bw_need_2fa = false;
+                    ui.settings.bw_pending_id = None;
+                    ui.settings.bw_error = None;
+                    let aid = acct.id.clone();
+                    ui.edit_bitwarden_config(
+                        move |c| {
+                            if let Some(existing) = c.bitwarden_accounts.iter_mut().find(|a| a.id == acct.id) {
+                                *existing = acct;
+                            } else {
+                                c.bitwarden_accounts.push(acct);
+                            }
+                            if let Some(p) = c.personas.iter_mut().find(|p| p.id == for_persona)
+                                && p.bitwarden.is_none()
+                            {
+                                p.bitwarden = Some(PersonaBitwarden { account_id: aid, scope: Scope::All });
+                            }
+                        },
+                        tx,
+                    );
+                }
+                Err(BwError::TwoStepRequired(msg)) => {
+                    ui.settings.bw_need_2fa = true;
+                    ui.settings.bw_error = Some(if msg.is_empty() { tr("bw.err.two_step").into() } else { msg });
+                    tx.focus_when_shown("bw-code", true);
+                }
+                Err(err) => {
+                    let shakes = err.shakes_field();
+                    ui.settings.bw_error = Some(err.user_message());
+                    if shakes {
+                        ui.shake_bw_field(tx);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn unlock_bw_touch_id(ui: &mut Ui, account_id: String) {
+    if ui.settings.bw_busy {
+        return;
+    }
+    ui.settings.bw_busy = true;
+    ui.settings.bw_unlock_error = None;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let res = bitwarden::manager().unlock_with_touch_id(&account_id);
+        shared.ui(move |ui, tx| {
+            ui.settings.bw_busy = false;
+            match res {
+                Ok(acct) => {
+                    ui.settings.bw_unlock_id = None;
+                    ui.settings.bw_unlock_error = None;
+                    ui.edit_bitwarden_config(
+                        move |c| {
+                            if let Some(existing) = c.bitwarden_accounts.iter_mut().find(|a| a.id == acct.id) {
+                                *existing = acct;
+                            }
+                        },
+                        tx,
+                    );
+                }
+                Err(BwError::SessionExpired) => {
+                    ui.settings.bw_unlock_id = Some(account_id);
+                    ui.settings.bw_unlock_error = Some(tr("bw.err.session_expired").into());
+                    tx.focus_when_shown("bw-unlock-pw", true);
+                }
+                Err(err) => {
+                    ui.settings.bw_unlock_error = Some(err.user_message());
+                }
+            }
+        });
+    });
+}
+
+fn submit_bw_master_unlock(ui: &mut Ui, account_id: String) {
+    if ui.settings.bw_busy {
+        return;
+    }
+    let pw = ui.settings.bw_unlock_password.text.clone();
+    ui.settings.bw_busy = true;
+    ui.settings.bw_unlock_error = None;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let res = bitwarden::manager().unlock_with_master_password(&account_id, &pw);
+        shared.ui(move |ui, tx| {
+            ui.settings.bw_busy = false;
+            match res {
+                Ok(acct) => {
+                    ui.set_secret_typing(false);
+                    ui.settings.bw_unlock_password = TextEdit::new("");
+                    ui.settings.bw_unlock_id = None;
+                    ui.settings.bw_unlock_error = None;
+                    ui.edit_bitwarden_config(
+                        move |c| {
+                            if let Some(existing) = c.bitwarden_accounts.iter_mut().find(|a| a.id == acct.id) {
+                                *existing = acct;
+                            }
+                        },
+                        tx,
+                    );
+                }
+                Err(err) => {
+                    let shakes = err.shakes_field();
+                    ui.settings.bw_unlock_error = Some(err.user_message());
+                    if shakes {
+                        ui.shake_bw_field(tx);
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn sync_bw_account(ui: &mut Ui, account_id: String) {
+    if ui.settings.bw_busy {
+        return;
+    }
+    ui.settings.bw_busy = true;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let res = bitwarden::manager().sync_account(&account_id);
+        shared.ui(move |ui, tx| {
+            ui.settings.bw_busy = false;
+            match res {
+                Ok(acct) => {
+                    ui.edit_bitwarden_config(
+                        move |c| {
+                            if let Some(existing) = c.bitwarden_accounts.iter_mut().find(|a| a.id == acct.id) {
+                                *existing = acct;
+                            }
+                        },
+                        tx,
+                    );
+                    ui.set_status(tr("bw.status.synced").into(), crate::ui::Kind::Done, tx);
+                }
+                Err(err) => {
+                    ui.set_status(err.user_message(), crate::ui::Kind::Error, tx);
+                }
+            }
+        });
+    });
+}
+
+fn disconnect_bw_account(ui: &mut Ui, account_id: &str, tx: &mut Tx) {
+    let id = account_id.to_owned();
+    let id_bg = id.clone();
+    std::thread::spawn(move || bitwarden::manager().disconnect(&id_bg));
+    ui.settings.bw_unlock_id = None;
+    ui.settings.bw_unlock_error = None;
+    ui.edit_bitwarden_config(
+        move |c| {
+            c.bitwarden_accounts.retain(|a| a.id != id);
+            for p in &mut c.personas {
+                if p.bitwarden.as_ref().is_some_and(|b| b.account_id == id) {
+                    p.bitwarden = None;
+                }
+            }
+        },
+        tx,
+    );
 }
 
 /// "Move to…": the other personas a login can go to.
@@ -1367,7 +2049,7 @@ fn personas(ui: &Ui, t: &Theme) -> El {
         .map(|(n, p)| {
             let color = crate::ui::persona_color(p);
             let id = p.id.clone();
-            let (id_edit, id_submit, id_blur, id_icon, id_del) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+            let (id_edit, id_submit, id_blur, id_icon, id_pw, id_del) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
             let name = ui.settings.persona_names.get(&id).cloned().unwrap_or_else(|| TextEdit::new(p.label()));
             let mut swatches = row().key(format!("persona-colors{n}")).gap(6.0).center_y();
             for (c, rgba) in ACCENTS {
@@ -1415,6 +2097,22 @@ fn personas(ui: &Ui, t: &Theme) -> El {
                     });
                 })
                 .child(glyph(crate::ui::persona_icon(p), 16.0, color));
+            let pw_btn = el()
+                .key(format!("persona{n}-passwords"))
+                .role("button")
+                .label(tr("settings.personas.passwords"))
+                .help(p.bitwarden.as_ref().map_or_else(|| tr("settings.personas.passwords").to_owned(), |b| format!("Bitwarden · {}", b.scope.label())))
+                .size(26.0, 26.0)
+                .radius(6.0)
+                .center()
+                .hover(t.hover)
+                .on_press_tx(move |ui: &mut Ui, tx| {
+                    ui.settings.login_persona = Some(id_pw.clone());
+                    ui.settings.bw_for_persona = Some(id_pw.clone());
+                    ui.settings.pane = Pane::Passwords;
+                    tx.set_title(Pane::Passwords.name());
+                })
+                .child(glyph(&icons::KEY, 15.0, if p.bitwarden.is_some() { t.accent } else { t.text2 }));
             let delete = el()
                 .key(format!("persona{n}-delete"))
                 .role("button")
@@ -1450,6 +2148,7 @@ fn personas(ui: &Ui, t: &Theme) -> El {
                 )
                 .child(el().grow(1.0))
                 .child(swatches)
+                .child(pw_btn)
                 .child(delete)
         })
         .collect();
@@ -2054,7 +2753,7 @@ mod tests {
         crate::i18n::apply("en");
         let mut ui = Ui::headless();
         ui.settings.pane = Pane::Passwords;
-        ui.settings.prepare(&ui.prefs.clone());
+        ui.settings.prepare(&ui.prefs.clone(), false);
         ui.settings.logins = Some(vec![
             SavedLogin { origin: "https://github.com".into(), username: "octocat".into(), persona: crate::persona::DEFAULT_ID.into() },
             SavedLogin { origin: "https://mail.google.com".into(), username: "you@gmail.com".into(), persona: crate::persona::DEFAULT_ID.into() },

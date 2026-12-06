@@ -69,6 +69,19 @@ pub struct Config {
     /// The identities a tab can belong to, in the order the sidebar and menus list them. Never
     /// empty: a config from before personas reads as one, "Personal" on WebKit's default store.
     pub personas: Vec<Persona>,
+    /// Connected Bitwarden accounts (metadata only: no master password, API secret, or session key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bitwarden_accounts: Vec<crate::bitwarden::BitwardenAccount>,
+    /// User-chosen path to the `bw` binary ("Choose its location…"); empty = auto-detect.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bw_path: String,
+    /// Idle minutes before external password sources lock (0 = never; default 15).
+    #[serde(default = "default_lock_timeout_mins")]
+    pub lock_timeout_mins: u32,
+}
+
+fn default_lock_timeout_mins() -> u32 {
+    crate::bitwarden::DEFAULT_LOCK_TIMEOUT_MINS
 }
 
 impl Default for Config {
@@ -96,6 +109,9 @@ impl Default for Config {
             restore_tabs: true,
             language: "auto".into(),
             personas: vec![Persona::personal()],
+            bitwarden_accounts: Vec::new(),
+            bw_path: String::new(),
+            lock_timeout_mins: default_lock_timeout_mins(),
         }
     }
 }
@@ -152,6 +168,12 @@ impl Config {
         }
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         persona::normalize(&mut self.personas);
+        let account_ids: Vec<String> = self.bitwarden_accounts.iter().map(|a| a.id.clone()).collect();
+        for p in &mut self.personas {
+            if p.bitwarden.as_ref().is_some_and(|b| !account_ids.contains(&b.account_id)) {
+                p.bitwarden = None;
+            }
+        }
     }
 
     /// The persona with this id, if it still exists.
@@ -247,6 +269,13 @@ impl Config {
             "auto_update" if b.is_some() => self.auto_update = b.unwrap(),
             "restore_tabs" if b.is_some() => self.restore_tabs = b.unwrap(),
             "language" if value.as_str().is_some_and(|l| crate::i18n::SETTINGS.contains(&l)) => self.language = s().unwrap(),
+            "bw_path" if value.is_string() => self.bw_path = s().unwrap_or_default().trim().to_owned(),
+            "lock_timeout_mins" if value.is_u64() => {
+                let mins = value.as_u64().unwrap();
+                if matches!(mins, 0 | 5 | 15 | 30 | 60) {
+                    self.lock_timeout_mins = mins as u32;
+                }
+            }
             _ => {}
         }
     }

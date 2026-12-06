@@ -27,7 +27,7 @@ sha2 = "0.10"
 # Favicons arrive as ICO, PNG, JPEG, GIF, WebP or BMP; same version and codecs Rune links.
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "gif", "webp", "bmp"] }
 # The native UI. Pinned to a dev rev; the [patch.crates-io] block below must match it.
-rune = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39", default-features = false, features = ["accessibility", "metal-backend", "png", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39", default-features = false, features = ["accessibility", "metal-backend", "native-file-dialog", "png", "svg"] }
 
 [profile.release]
 lto = true

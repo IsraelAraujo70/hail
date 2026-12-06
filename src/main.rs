@@ -11,6 +11,7 @@
 
 mod agent;
 mod audio;
+mod bitwarden;
 mod chrome;
 mod config;
 mod fill;
@@ -251,6 +252,12 @@ impl Browser for PageHandle {
         self.ask_ui(rx, Duration::from_secs(30)).unwrap_or_else(|e| format!("error: {e}"))
     }
 
+    fn lock_passwords(&self) -> String {
+        bitwarden::lock_all();
+        self.0.status(tr("bw.status.locked"), Kind::Done);
+        tr("bw.status.locked").to_owned()
+    }
+
     fn acting(&self, on: bool) {
         self.0.ui(move |ui, _| ui.acting = on);
     }
@@ -265,6 +272,7 @@ enum Local {
     Pause,
     Resume,
     Cancel,
+    LockPasswords,
 }
 
 /// What you say is not the interface language: both languages' phrases work whichever one the
@@ -278,6 +286,8 @@ fn local_command(text: &str) -> Option<Local> {
         "voltar a ouvir" | "volte a ouvir" | "comecar a ouvir" | "começar a ouvir" | "continuar ouvindo" | "acordar" | "ativar o som" => Some(Local::Resume),
         "stop" | "cancel" | "never mind" | "nevermind" | "wait stop" => Some(Local::Cancel),
         "parar" | "pare" | "cancelar" | "cancela" | "deixa pra lá" | "deixa pra la" | "esquece" => Some(Local::Cancel),
+        "lock passwords" | "lock my passwords" | "lock bitwarden" | "lock vault" => Some(Local::LockPasswords),
+        "bloquear senhas" | "bloquear minhas senhas" | "trancar senhas" | "bloquear bitwarden" | "bloquear cofre" => Some(Local::LockPasswords),
         _ => None,
     }
 }
@@ -322,6 +332,12 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
                 ui.set_status(tr("status.cancelled").into(), Kind::Done, tx);
             });
             shared.log(Role::Note, tr("status.cancelled"));
+        }
+        Some(Local::LockPasswords) => {
+            shared.ui(move |ui, tx| {
+                ui.heard = heard;
+                ui.lock_passwords(tx);
+            });
         }
         None => {
             shared.ui(move |ui, _| {
@@ -574,6 +590,7 @@ pub fn menu() -> Vec<MenuItem<Ui>> {
         .id("check-update"),
         item("File", "new-tab", tr("menu.new_tab"), Some("cmd+t"), |ui, tx| ui.open_tab(None, true, tx)),
         item("File", "open-location", tr("menu.open_location"), Some("cmd+l"), |ui, tx| ui.focus_address(tx)),
+        item("File", "lock-passwords", tr("menu.lock_passwords"), Some("cmd+shift+l"), |ui, tx| ui.lock_passwords(tx)),
         MenuItem::separator().menu("File"),
         // ⌘W closes Settings when it's the window in front, a tab otherwise. Menu actions run on the
         // main window's runtime, so Settings tracks its own focus.
@@ -704,6 +721,7 @@ fn main() {
     rune::prewarm_gpu();
 
     let config = Config::load();
+    bitwarden::sync_config(&config);
     // Before the menu is built: its titles are looked up now.
     apply_language(&config.language);
     rune::set_labels(rune_label);
@@ -790,6 +808,15 @@ fn main() {
     app = app.init(move || Ui::new(init_shared, simulating, suggest));
     app.on_window(move |window| {
         web::attach(window);
+        // Lock external password sources immediately on macOS sleep or screen lock.
+        if !headless {
+            let lock_shared = shared.clone();
+            bitwarden::observe_system_lock(move || {
+                if bitwarden::lock_all() {
+                    lock_shared.ui(|ui, _| ui.sync_tabs());
+                }
+            });
+        }
         // The mic opens once the window is up (it takes a moment); the stream stays on this thread
         // (cpal streams aren't Send), in the UI thread's registry.
         let mut mic_error = None;
@@ -925,11 +952,21 @@ mod tests {
 
     #[test]
     fn the_listening_commands_work_in_both_languages_whatever_the_window_speaks() {
-        for (said, local) in [("Stop listening", "pause"), ("Parar de ouvir.", "pause"), ("Voltar a ouvir", "resume"), ("Start listening!", "resume"), ("Cancelar", "cancel"), ("never mind", "cancel")] {
+        for (said, local) in [
+            ("Stop listening", "pause"),
+            ("Parar de ouvir.", "pause"),
+            ("Voltar a ouvir", "resume"),
+            ("Start listening!", "resume"),
+            ("Cancelar", "cancel"),
+            ("never mind", "cancel"),
+            ("Lock passwords", "lock"),
+            ("Bloquear senhas.", "lock"),
+        ] {
             let got = match super::local_command(said) {
                 Some(super::Local::Pause) => "pause",
                 Some(super::Local::Resume) => "resume",
                 Some(super::Local::Cancel) => "cancel",
+                Some(super::Local::LockPasswords) => "lock",
                 None => "none",
             };
             assert_eq!(got, local, "{said}");

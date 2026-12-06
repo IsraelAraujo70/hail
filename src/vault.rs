@@ -168,6 +168,8 @@ pub struct Account {
     pub persona: String,
     /// The [`LoginSource::name`] of where it is saved.
     pub source: &'static str,
+    /// Opaque source-specific item identifier (e.g. Bitwarden `account:item_id`); never a password.
+    pub item_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,16 +212,32 @@ impl LoginSource for Keychain {
 fn accounts(all: &[Login], origin: &str, source: &'static str) -> Vec<Account> {
     all.iter()
         .filter(|l| l.origin == origin)
-        .map(|l| Account { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona().to_owned(), source })
+        .map(|l| Account { origin: l.origin.clone(), username: l.username.clone(), persona: l.persona().to_owned(), source, item_id: None })
         .collect()
 }
 
 /// Where fills look, in order.
-pub static SOURCES: &[&dyn LoginSource] = &[&Keychain];
+pub static SOURCES: &[&dyn LoginSource] = &[&Keychain, &crate::bitwarden::Bitwarden];
+
+/// Only the Hail Keychain accounts for `url`, so a Bitwarden timeout never blocks Keychain fills.
+pub fn find_keychain_only(url: &str) -> Vec<Account> {
+    let Some(origin) = origin_of(url) else { return Vec::new() };
+    if Keychain.state() != SourceState::Ready {
+        return Vec::new();
+    }
+    match Keychain.find(&origin) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("[vault] {}: {e}", Keychain.name());
+            Vec::new()
+        }
+    }
+}
 
 /// The accounts saved for the page at `url`, from every ready source and in every persona. Scheme,
 /// host and port must match exactly: an http page never gets an https login, and no subdomain or
 /// suffix matching. A source that fails reads as "none saved" there.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn find(url: &str) -> Vec<Account> {
     let Some(origin) = origin_of(url) else { return Vec::new() };
     let mut out = Vec::new();

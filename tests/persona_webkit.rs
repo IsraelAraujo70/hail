@@ -28,6 +28,14 @@ fn fmt_count(n: usize) -> String {
     n.to_string()
 }
 
+/// persona.rs carries an optional Bitwarden binding; unused in this WebKit store test.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod bitwarden {
+    #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct PersonaBitwarden;
+}
+
 /// persona.rs picks colors from the accent list; only the names matter here.
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
@@ -112,7 +120,7 @@ mod webkit {
         let parent = Parent(NonNull::from(&*view).cast());
 
         let personal = Persona::personal();
-        let work = Persona { id: persona::new_id(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None };
+        let work = Persona { id: persona::new_id(), name: "Work".into(), color: "orange".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
         check("Personal is on WebKit's default store, Work on its own", personal.store().is_none() && work.store().is_some());
 
         // A cookie name of this run only, so a default store left from another run can't answer.
@@ -188,7 +196,7 @@ mod webkit {
         // Importing cookies for two Chrome profiles in a row (issues #27 and #46): into Personal
         // and into a brand-new persona with NO open tabs yet, through temporary hidden webviews
         // that are dropped before any tab opens. Includes malformed cookies WebKit refuses.
-        let acme = Persona { id: persona::new_id(), name: "Acme".into(), color: "purple".into(), icon: "briefcase".into(), chrome_profile: Some("Profile 1".into()) };
+        let acme = Persona { id: persona::new_id(), name: "Acme".into(), color: "purple".into(), icon: "briefcase".into(), chrome_profile: Some("Profile 1".into()), bitwarden: None };
         let gmail_sid = format!("hail_import_sid_{}", std::process::id());
         let make_cookie = |domain: &str, cname: &str, val: &str| {
             let d = if domain.starts_with('.') { format!(".{domain}") } else { domain.to_owned() };
