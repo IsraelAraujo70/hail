@@ -205,7 +205,7 @@ function hands() {
   root.append(glow, ring, cursor);
   document.documentElement.appendChild(host);
   // A page that dropped the old node (re-rendering <html>) doesn't undo you taking over.
-  const fresh = { host, glow, ring, cursor, x: null, y: null, active: false, tookOver: !!(h && h.tookOver) };
+  const fresh = { host, glow, ring, cursor, x: null, y: null, active: false, color: null, tookOver: !!(h && h.tookOver) };
   window.__vbHands = fresh;
   // So the end of a request can let go of every tab without loading these helpers into each one.
   window.__vbRelease = release;
@@ -240,9 +240,49 @@ function reducedMotion() {
   }
 }
 
+function parseHex(hex) {
+  if (typeof hex !== 'string') return null;
+  const m = hex.trim().match(/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+  return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : null;
+}
+
+// Colors the page glow, target ring and assistant cursor for the tab's persona (`#rrggbb`),
+// or resets them to the default Skipper palette when there is only one persona.
+function paintHands(h, color) {
+  const rgb = parseHex(color);
+  const next = rgb ? color.trim().toLowerCase() : null;
+  if (h.color === next) return;
+  h.color = next;
+  const [body, glint] = h.cursor.children;
+  if (!rgb) {
+    h.glow.style.boxShadow = '';
+    h.ring.style.boxShadow = '';
+    h.cursor.style.filter = '';
+    body.setAttribute('fill', CURSOR_PATHS[0].fill);
+    glint.setAttribute('stroke', CURSOR_PATHS[1].stroke);
+    return;
+  }
+  const [r, g, b] = rgb;
+  const hi = rgb.map((c) => Math.round(c + (255 - c) * 0.55));
+  const dk = rgb.map((c) => Math.round(c * 0.3));
+  h.glow.style.boxShadow =
+    'inset 0 0 0 2px rgba(' + r + ',' + g + ',' + b + ',.9),' +
+    'inset 0 0 0 4px rgba(' + hi[0] + ',' + hi[1] + ',' + hi[2] + ',.4),' +
+    'inset 0 0 34px 8px rgba(' + r + ',' + g + ',' + b + ',.32),' +
+    'inset 0 0 110px 16px rgba(' + r + ',' + g + ',' + b + ',.16)';
+  h.ring.style.boxShadow =
+    '0 0 0 2px rgba(' + hi[0] + ',' + hi[1] + ',' + hi[2] + ',.95),' +
+    '0 0 0 6px rgba(' + r + ',' + g + ',' + b + ',.28),' +
+    '0 0 22px 6px rgba(' + r + ',' + g + ',' + b + ',.35)';
+  h.cursor.style.filter = 'drop-shadow(0 2px 3px rgba(' + dk[0] + ',' + dk[1] + ',' + dk[2] + ',.45))';
+  body.setAttribute('fill', next);
+  glint.setAttribute('stroke', 'rgb(' + hi[0] + ',' + hi[1] + ',' + hi[2] + ')');
+}
+
 // Before each action: the glow, and for element i its cursor gliding there and a ring around it.
+// `color` (optional `#rrggbb`) tints the glow, ring and cursor for the tab's persona.
 // Returns how long to wait before acting, or -1 when you took over since the assistant began.
-function aim(i) {
+function aim(i, color) {
   if (tookOver()) return -1;
   let h;
   try {
@@ -250,6 +290,7 @@ function aim(i) {
   } catch (e) {
     return 0;
   }
+  paintHands(h, color);
   h.active = true;
   h.glow.classList.add('on');
   if (i == null) return 0;

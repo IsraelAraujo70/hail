@@ -153,6 +153,14 @@ mod webkit {
         check("aiming waits for the glide (200 to 320 ms, or 120 ms with Reduce Motion)", (200..=320).contains(&wait) || wait == 120);
         check("the overlay is in the page", page.eval("document.querySelectorAll('vb-assistant').length") == 1);
         check("the glow is on", page.eval("window.__vbHands.glow.classList.contains('on')") == true);
+        check("with no persona color, the cursor keeps the default fill", page.eval("window.__vbHands.cursor.children[0].getAttribute('fill')") == "#5b5cff");
+
+        page.eval(&format!("aim({signin}, '#62ba46')"));
+        check("a persona color tints the cursor fill", page.eval("window.__vbHands.cursor.children[0].getAttribute('fill')") == "#62ba46");
+        check("and the glow shadow uses the persona RGB", page.eval("window.__vbHands.glow.style.boxShadow.includes('98, 186, 70') || window.__vbHands.glow.style.boxShadow.includes('98,186,70')") == true);
+        check("and the ring shadow uses the persona RGB", page.eval("window.__vbHands.ring.style.boxShadow.includes('98, 186, 70') || window.__vbHands.ring.style.boxShadow.includes('98,186,70')") == true);
+        page.eval(&format!("aim({signin})"));
+        check("omitting color restores the default cursor fill", page.eval("window.__vbHands.cursor.children[0].getAttribute('fill')") == "#5b5cff");
 
         let during = page.eval("snapshot()");
         check("the snapshot lists the same elements with the cursor over one", during["elements"] == before["elements"]);

@@ -50,6 +50,12 @@ pub fn line(account: &Account, persona: &str, tab: Option<&str>) -> String {
     }
 }
 
+/// Whether `result` is a successful fill report from [`line`] (in the current interface language).
+pub fn is_filled(result: &str) -> bool {
+    let prefix = crate::i18n::tr("fill.filled").split('{').next().unwrap_or("");
+    !prefix.is_empty() && result.starts_with(prefix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

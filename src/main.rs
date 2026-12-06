@@ -75,7 +75,7 @@ pub struct Shared {
     pub login_origins: Mutex<HashMap<String, Vec<String>>>,
     /// Past conversations, memories and skills, shared by the panel, Settings and the agent.
     pub memory: Arc<Mutex<memory::Store>>,
-    pub commands: Sender<String>,
+    pub commands: Sender<(String, bool)>,
     pub app: OnceLock<AppHandle<Ui>>,
 }
 
@@ -88,8 +88,13 @@ impl Shared {
     }
 
     pub fn status(&self, text: &str, kind: Kind) {
+        self.status_for_persona(text, kind, None);
+    }
+
+    pub fn status_for_persona(&self, text: &str, kind: Kind, persona: Option<&str>) {
         let text = text.to_owned();
-        self.ui(move |ui, tx| ui.set_status(text, kind, tx));
+        let persona = persona.map(str::to_owned);
+        self.ui(move |ui, tx| ui.set_status_for_persona(text, kind, persona, tx));
     }
 
     pub fn log(&self, role: Role, text: &str) {
@@ -266,6 +271,14 @@ impl Browser for PageHandle {
     fn hands_off(&self) {
         self.0.ui(|_, _| web::release_all());
     }
+
+    fn active_persona(&self) -> Option<(String, String, String)> {
+        let (tx, rx) = mpsc::channel();
+        self.0.ui(move |ui, _| {
+            let _ = tx.send(ui.active_persona_info());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
 }
 
 /// Requests handled on the spot, without the model.
@@ -345,7 +358,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
                 ui.heard = heard.clone();
                 ui.add_log(Role::User, heard, voice);
             });
-            let _ = shared.commands.send(text.to_owned());
+            let _ = shared.commands.send((text.to_owned(), voice));
         }
     }
 }
@@ -399,11 +412,11 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
     }
 }
 
-fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()>) {
+fn agent_thread(shared: Arc<Shared>, commands: Receiver<(String, bool)>, idle: Sender<()>) {
     let page = PageHandle(shared.clone());
     // The provider id goes with the agent: switching provider starts fresh, like switching model.
     let mut agent: Option<(String, Agent)> = None;
-    for command in commands {
+    for (command, voice) in commands {
         let config = shared.config();
         let client = match providers::chat_provider(&config) {
             Ok(c) => c,
@@ -426,7 +439,7 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
         agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::Relaxed);
         shared.working.store(true, Ordering::Relaxed);
-        let outcome = agent.run(&command, &page, &shared.cancel);
+        let outcome = agent.run(&command, voice, &page, &shared.cancel);
         shared.working.store(false, Ordering::Relaxed);
         // Skipper hops when a request lands and winces when one fails.
         let mood = match &outcome {
@@ -439,7 +452,7 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
         }
         match outcome {
             Outcome::Done(s) => {
-                shared.status(&s, Kind::Done);
+                shared.status_for_persona(&s, Kind::Done, agent.identity_persona.as_deref());
                 shared.log(Role::Done, &s);
             }
             Outcome::Said(s) => shared.log(Role::Said, &s),
@@ -493,10 +506,24 @@ fn simulate(files: Vec<String>, audio_tx: Sender<AudioEvent>, idle: Receiver<()>
 /// The `vb://start/` page of a tab in `persona`: that persona's favorites and most visited sites,
 /// under its name when there are several.
 pub fn start_page(shared: &Shared, persona: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
-    let (mode, hotkey, name) = {
+    let (mode, hotkey, name, a11y, color, ink_light, ink_dark, icon) = {
         let c = shared.config.lock().unwrap();
-        let name = if c.personas.len() > 1 { c.persona(persona).map(persona::Persona::label).unwrap_or_default() } else { String::new() };
-        (c.mic_mode.clone(), hotkey_label(&c.hotkey), name)
+        let (name, a11y, color, ink_light, ink_dark, icon) = if c.personas.len() > 1 {
+            let p = c.persona(persona).unwrap_or_else(|| c.first_persona());
+            let label = p.label();
+            let a11y = tr_with("persona.a11y", &[("persona", &label)]);
+            (
+                label,
+                a11y,
+                theme::accent_hex(&p.color).unwrap_or_default(),
+                theme::persona_ink(&p.color, false).hex(),
+                theme::persona_ink(&p.color, true).hex(),
+                p.icon.clone(),
+            )
+        } else {
+            (String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
+        };
+        (c.mic_mode.clone(), hotkey_label(&c.hotkey), name, a11y, color, ink_light, ink_dark, icon)
     };
     let hint = match mode.as_str() {
         "push" => tr_with("start.hint_push", &[("hotkey", &hotkey)]),
@@ -514,7 +541,18 @@ pub fn start_page(shared: &Shared, persona: &str) -> wry::http::Response<std::bo
     let data = {
         let mut libs = shared.library.lock().unwrap();
         let lib = libs.get(persona);
-        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint, "persona": name, "t": words})
+        json!({
+            "favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(),
+            "frequent": lib.frequent(12),
+            "hint": hint,
+            "persona": name,
+            "persona_a11y": a11y,
+            "color": color,
+            "ink_light": ink_light,
+            "ink_dark": ink_dark,
+            "icon": icon,
+            "t": words,
+        })
     };
     let html = include_str!("start.html")
         .replace("__LANG__", i18n::current().tag())
@@ -625,12 +663,12 @@ pub fn menu() -> Vec<MenuItem<Ui>> {
         item("History", "add-favorite", tr("menu.add_favorite"), Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
         item("Voice", "listen", tr("menu.listen"), Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
         MenuItem::separator().menu("Window"),
-        item("Window", "next-tab", tr("menu.next_tab"), Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len().max(1))),
-        item("Window", "prev-tab", tr("menu.prev_tab"), Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len().max(1) - 1) % ui.tabs.len().max(1))),
+        item("Window", "next-tab", tr("menu.next_tab"), Some("ctrl+tab"), |ui, _| ui.step_tab(1)),
+        item("Window", "prev-tab", tr("menu.prev_tab"), Some("ctrl+shift+tab"), |ui, _| ui.step_tab(-1)),
     ];
     let tabs = (1..=9).map(|n| {
         let title = if n == 9 { tr("menu.last_tab").to_owned() } else { tr_with("menu.tab_n", &[("n", &n)]) };
-        MenuItem::with_action(title, move |ui: &mut Ui, _| ui.select(if n == 9 { ui.tabs.len().saturating_sub(1) } else { n - 1 }))
+        MenuItem::with_action(title, move |ui: &mut Ui, _| ui.select_visible_tab(n))
             .id(format!("tab-{n}"))
             .key_equivalent(key(&format!("cmd+{n}")))
     });
@@ -1013,6 +1051,27 @@ mod tests {
         assert!(pt.contains("<html lang=\"pt-BR\">") && pt.contains("<title>Página Inicial</title>") && pt.contains("Para onde?") && pt.contains("Abrir o YouTube"), "{pt}");
         assert!(!pt.contains("__") && !pt.contains("Where to?"), "everything the page says came from the catalog");
         crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn start_page_carries_the_personas_color_and_icon_only_with_several_personas() {
+        crate::i18n::apply("en");
+        let ui = crate::ui::Ui::headless();
+        let single = String::from_utf8(super::start_page(&ui.shared, crate::persona::DEFAULT_ID).into_body().into_owned()).unwrap();
+        assert!(single.contains(r#""persona":""#) && single.contains(r#""color":""#), "one persona stays untinted");
+
+        let work = crate::persona::Persona { id: "6f1d2a3b4c5d4e6f8a9b0c1d2e3f4a5b".into(), name: "Work".into(), color: "green".into(), icon: "briefcase".into(), chrome_profile: None, bitwarden: None };
+        ui.shared.config.lock().unwrap().personas.push(work.clone());
+        let multi = String::from_utf8(super::start_page(&ui.shared, &work.id).into_body().into_owned()).unwrap();
+        assert!(
+            multi.contains(r#""persona":"Work""#)
+                && multi.contains(r##""color":"#62ba46""##)
+                && multi.contains(r##""ink_light":"#226c12""##)
+                && multi.contains(r##""ink_dark":"#80d862""##)
+                && multi.contains(r#""icon":"briefcase""#)
+                && multi.contains(r#""persona_a11y":"Work persona""#),
+            "{multi}"
+        );
     }
 
     #[test]

@@ -119,6 +119,10 @@ pub trait Browser {
     fn acting(&self, on: bool);
     /// The request is over: the pages drop the assistant's cursor and glow.
     fn hands_off(&self);
+    /// The active tab's persona `(id, label, hex)` while several personas exist; None with one.
+    fn active_persona(&self) -> Option<(String, String, String)> {
+        None
+    }
 }
 
 /// Tools that don't touch the page: the assistant keeps its hands off it for these.
@@ -135,6 +139,9 @@ pub struct Agent {
     pub memory: Arc<Mutex<Store>>,
     /// Glide its cursor onto each element before acting (Settings → Assistant); off, it acts at once.
     pub show_cursor: bool,
+    /// Persona id touched by the last request (a fill, or switching to another persona), so the
+    /// voice status line can start with its icon.
+    pub identity_persona: Option<String>,
     /// Short log of earlier requests so "go back to that" or "the next one" has context.
     recent: Vec<String>,
 }
@@ -152,7 +159,7 @@ pub enum Outcome {
 
 impl Agent {
     pub fn new(client: Box<dyn ChatProvider>, model: String) -> Self {
-        Self { client, model, instructions: String::new(), memory: Arc::default(), show_cursor: true, recent: Vec::new() }
+        Self { client, model, instructions: String::new(), memory: Arc::default(), show_cursor: true, identity_persona: None, recent: Vec::new() }
     }
 
     fn page_state(browser: &dyn Browser) -> String {
@@ -184,8 +191,11 @@ impl Agent {
         )
     }
 
-    pub fn run(&mut self, command: &str, browser: &dyn Browser, cancel: &Arc<AtomicBool>) -> Outcome {
+    pub fn run(&mut self, command: &str, voice: bool, browser: &dyn Browser, cancel: &Arc<AtomicBool>) -> Outcome {
         let started = Instant::now();
+        self.identity_persona = None;
+        let start_persona = browser.active_persona();
+        let mut filled_persona: Option<String> = None;
         // A skill change waits for your yes or no; anything else drops it and is a request of its own.
         let answered = {
             let mut m = self.memory.lock().unwrap();
@@ -282,6 +292,9 @@ impl Agent {
                         "forget" if !crate::memory::asks_to_forget(command) => "error: the user didn't ask to forget anything".to_owned(),
                         _ => self.act(name, &args, &host, browser, &mut finish),
                     };
+                    if name == "fill_login" && crate::fill::is_filled(&result) {
+                        filled_persona = browser.active_persona().map(|(id, _, _)| id);
+                    }
                     if args["finish"].as_bool() == Some(true) && !result.starts_with("error") {
                         finished_by.push(result.clone());
                     }
@@ -327,6 +340,19 @@ impl Agent {
             Outcome::Failed(tr("agent.too_many_steps").into())
         };
         browser.hands_off();
+        let end_persona = browser.active_persona();
+        let switched = match (&start_persona, &end_persona) {
+            (Some((a, _, _)), Some((b, label, _))) if a != b => Some((b.clone(), label.clone())),
+            _ => None,
+        };
+        if let Some((id, label)) = switched {
+            self.identity_persona = Some(id);
+            if voice && !matches!(outcome, Outcome::Said(_) | Outcome::Ignored | Outcome::Cancelled | Outcome::TakenOver | Outcome::Failed(_)) {
+                browser.speak(&format!("{label}."));
+            }
+        } else if let Some(id) = filled_persona {
+            self.identity_persona = Some(id);
+        }
         // Only the skill question itself may leave a change waiting for your yes.
         if !matches!(outcome, Outcome::Asked(_)) {
             self.memory.lock().unwrap().answer(false);
@@ -483,9 +509,12 @@ impl Agent {
 /// (`at` is the element) its cursor gliding there, waiting out the glide so you see it land. False
 /// when you clicked or typed in the page since it began: you took over, so the request stops.
 fn take_hold(browser: &dyn Browser, at: Option<i64>) -> bool {
-    let expr = match at {
-        Some(i) => format!("aim({i})"),
-        None => "aim()".to_owned(),
+    let color = browser.active_persona().map(|(_, _, hex)| hex).filter(|c| !c.is_empty());
+    let expr = match (at, color) {
+        (Some(i), Some(c)) => format!("aim({i}, {})", Value::String(c)),
+        (Some(i), None) => format!("aim({i})"),
+        (None, Some(c)) => format!("aim(null, {})", Value::String(c)),
+        (None, None) => "aim()".to_owned(),
     };
     match browser.eval(&expr).ok().and_then(|v| v.as_i64()) {
         Some(-1) => false,
@@ -643,7 +672,7 @@ mod tests {
         let page = Page { aim, grab, log: RefCell::default(), lines: RefCell::default() };
         let mut agent = Agent::new(Box::new(ClickFirst { finish }), "m".into());
         agent.show_cursor = show_cursor;
-        let outcome = agent.run("click sign in", &page, &Arc::new(AtomicBool::new(false)));
+        let outcome = agent.run("click sign in", false, &page, &Arc::new(AtomicBool::new(false)));
         (outcome, page.log.into_inner())
     }
 
@@ -715,7 +744,7 @@ mod tests {
     /// Runs a request: how it ended, what it did to the page, and the lines it added.
     fn go(agent: &mut Agent, command: &str) -> (Outcome, Vec<String>, Vec<String>) {
         let p = page();
-        let outcome = agent.run(command, &p, &Arc::new(AtomicBool::new(false)));
+        let outcome = agent.run(command, false, &p, &Arc::new(AtomicBool::new(false)));
         (outcome, p.log.into_inner(), p.lines.into_inner())
     }
 
@@ -889,5 +918,96 @@ mod tests {
         assert_eq!(normalize_url("https://a.b/c"), "https://a.b/c");
         assert_eq!(normalize_url("best pizza near me"), "https://www.google.com/search?q=best+pizza+near+me");
         assert_eq!(normalize_url("café"), "https://www.google.com/search?q=caf%C3%A9");
+    }
+
+    struct PersonaPage {
+        tabs: Vec<(String, String, String, String, String)>,
+        active: RefCell<usize>,
+        log: RefCell<Vec<String>>,
+        spoken: RefCell<Vec<String>>,
+    }
+
+    impl Browser for PersonaPage {
+        fn eval(&self, expr: &str) -> Result<Value, String> {
+            self.log.borrow_mut().push(expr.to_owned());
+            Ok(match expr {
+                "snapshot()" => json!({"url": "https://mail.google.com/", "title": "Gmail", "scroll": "0/0", "elements": ["[0] button \"Sign in\""], "notes": [], "text": ""}),
+                e if e.starts_with("aim(") => json!(0),
+                e if e.starts_with("click(") => json!("clicked \"Sign in\""),
+                _ => Value::Null,
+            })
+        }
+        fn navigate(&self, _: &str) {}
+        fn settle(&self) {}
+        fn wait_if_loading(&self) {}
+        fn status(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn speak(&self, text: &str) {
+            self.spoken.borrow_mut().push(text.to_owned());
+        }
+        fn tabs(&self) -> (Vec<(String, String)>, usize) {
+            (self.tabs.iter().map(|t| (t.0.clone(), t.1.clone())).collect(), *self.active.borrow())
+        }
+        fn new_tab(&self, _: Option<&str>) {}
+        fn switch_tab(&self, index: usize) {
+            *self.active.borrow_mut() = index;
+        }
+        fn close_tab(&self, _: Option<usize>) {}
+        fn fill_login(&self, _: Option<&str>) -> String {
+            "Filled ana@acme.com · Work · Hail Keychain".into()
+        }
+        fn lock_passwords(&self) -> String {
+            "Passwords locked".into()
+        }
+        fn acting(&self, _: bool) {}
+        fn hands_off(&self) {}
+        fn active_persona(&self) -> Option<(String, String, String)> {
+            let t = &self.tabs[*self.active.borrow()];
+            Some((t.2.clone(), t.3.clone(), t.4.clone()))
+        }
+    }
+
+    #[test]
+    fn aim_passes_the_tabs_persona_color_and_voice_speaks_back_persona_switches() {
+        let make_page = || PersonaPage {
+            tabs: vec![
+                ("Lisbon".into(), "https://en.wikipedia.org/".into(), "default".into(), "Personal".into(), "#0a7aff".into()),
+                ("Gmail".into(), "https://mail.google.com/".into(), "work".into(), "Work".into(), "#62ba46".into()),
+            ],
+            active: RefCell::new(0),
+            log: RefCell::default(),
+            spoken: RefCell::default(),
+        };
+
+        let (model, _) = script(vec![
+            vec![call("click", json!({"index": 0, "finish": true}))],
+            vec![call("switch_tab", json!({"number": 2, "finish": true}))],
+            vec![call("switch_tab", json!({"number": 1, "finish": true}))],
+            vec![call("fill_login", json!({"finish": true}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        let p = make_page();
+        agent.run("click sign in", true, &p, &Arc::new(AtomicBool::new(false)));
+        assert!(p.log.borrow().iter().any(|e| e == r##"aim(0, "#0a7aff")"##), "{:?}", p.log.borrow());
+        assert!(p.spoken.borrow().is_empty(), "same persona isn't spoken back");
+        assert_eq!(agent.identity_persona, None);
+
+        // Voice switch from Personal -> Work speaks "Work." and marks identity_persona.
+        agent.run("switch to tab 2", true, &p, &Arc::new(AtomicBool::new(false)));
+        assert_eq!(p.spoken.borrow().as_slice(), ["Work."]);
+        assert_eq!(agent.identity_persona.as_deref(), Some("work"));
+
+        // Typed switch (voice=false) stays quiet, still marks identity_persona.
+        p.spoken.borrow_mut().clear();
+        agent.run("switch to tab 1", false, &p, &Arc::new(AtomicBool::new(false)));
+        assert!(p.spoken.borrow().is_empty(), "typed switch stays quiet");
+        assert_eq!(agent.identity_persona.as_deref(), Some("default"));
+
+        // Password fill marks identity_persona and passes the active tab's color to aim().
+        p.log.borrow_mut().clear();
+        *p.active.borrow_mut() = 1;
+        agent.run("sign me in", true, &p, &Arc::new(AtomicBool::new(false)));
+        assert!(p.log.borrow().iter().any(|e| e == r##"aim(null, "#62ba46")"##), "{:?}", p.log.borrow());
+        assert_eq!(agent.identity_persona.as_deref(), Some("work"));
     }
 }
