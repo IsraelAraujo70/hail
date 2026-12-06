@@ -630,7 +630,14 @@ fn main() {
         .window_options(WindowOptions { transparent: true, ..Default::default() })
         .macos_window(MacWindowOptions::default())
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
-        .on_quit(|ui, _| ui.shared.library.lock().unwrap().save());
+        .on_quit(|ui, _| {
+            ui.shared.library.lock().unwrap().save();
+            // Only as the process ends: a running app whose bundle moved drops out of a restarted
+            // Dock and ⌘Tab (issue #26).
+            if !ui.simulating {
+                updater::adopt_name();
+            }
+        });
     // A simulated run (tests, CI) or VOICE_BROWSER_BACKGROUND=1 opens without taking focus from
     // the app you're working in.
     if simulating || std::env::var_os("VOICE_BROWSER_BACKGROUND").is_some() {
@@ -688,9 +695,6 @@ fn main() {
             let shared = shared.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(8));
-                // By now a helper that installed this version has seen it confirm and left, so the
-                // bundle may take the new name.
-                updater::adopt_name();
                 loop {
                     shared.ui(|ui, _| {
                         if ui.prefs.auto_update {

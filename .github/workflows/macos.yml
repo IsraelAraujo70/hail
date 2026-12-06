@@ -25,6 +25,9 @@ jobs:
       - name: Build the app
         run: scripts/bundle-macos.sh
 
+      - name: An install from before the rename takes the Hail name only as it quits
+        run: scripts/e2e-rename.sh dist/Hail.app
+
       - name: Run the recorded voice commands on this Mac
         if: env.OPENROUTER_API_KEY != ''
         run: |
