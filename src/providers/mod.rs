@@ -25,6 +25,16 @@ use crate::i18n::{tr, tr_with};
 /// the assistant message (with `tool_calls`) out. Providers translate to their own wire format.
 pub trait ChatProvider: Send {
     fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String>;
+
+    /// Plain text completion with no tool calling (used e.g. for optional transcript cleanup).
+    fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        let messages = [
+            serde_json::json!({"role": "system", "content": system}),
+            serde_json::json!({"role": "user", "content": user}),
+        ];
+        let msg = self.chat(model, &messages, &serde_json::json!([]))?;
+        Ok(msg["content"].as_str().unwrap_or_default().trim().to_owned())
+    }
 }
 
 /// Speech to text for one utterance: 16 kHz mono WAV in, the words out.
@@ -72,7 +82,7 @@ pub struct Provider {
 
 pub const DEFAULT_PROVIDER: &str = openrouter::PROVIDER.id;
 
-pub static REGISTRY: &[Provider] = &[openrouter::PROVIDER, google::PROVIDER, antigravity::PROVIDER];
+pub static REGISTRY: &[Provider] = &[local_speech::PROVIDER, openrouter::PROVIDER, google::PROVIDER, antigravity::PROVIDER];
 
 pub fn get(id: &str) -> Option<&'static Provider> {
     REGISTRY.iter().find(|p| p.id == id)

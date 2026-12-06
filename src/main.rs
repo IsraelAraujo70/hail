@@ -30,6 +30,7 @@ mod theme;
 mod ui;
 mod updater;
 mod vault;
+mod voice;
 mod web;
 #[cfg(target_os = "macos")]
 mod webkit_store;
@@ -356,6 +357,16 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
             AudioEvent::Speaking(on) => shared.ui(move |ui, tx| ui.set_speaking(on, tx)),
             AudioEvent::Utterance(samples) => {
                 let config = shared.config();
+                let samples = if config.voice_silence_filter {
+                    let filtered = voice::filter_silence(&samples);
+                    if filtered.is_empty() {
+                        shared.status("", Kind::Done);
+                        continue;
+                    }
+                    filtered
+                } else {
+                    samples
+                };
                 let speech = match providers::speech_provider(&config) {
                     Ok(p) => p,
                     Err(e) => {
@@ -368,7 +379,7 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
                 };
                 shared.status(tr("status.transcribing"), Kind::Busy);
                 let t0 = Instant::now();
-                let text = match speech.transcribe(&audio::wav(&samples)) {
+                let raw = match speech.transcribe(&audio::wav(&samples)) {
                     Ok(t) => t,
                     Err(e) => {
                         shared.status(&e, Kind::Error);
@@ -376,6 +387,7 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
                         continue;
                     }
                 };
+                let text = voice::process_transcript(&raw, &config, |s| local_command(s).is_some());
                 eprintln!("[voice] {:.1}s of audio -> \"{text}\" in {:.2}s", samples.len() as f32 / audio::RATE as f32, t0.elapsed().as_secs_f32());
                 if text.is_empty() {
                     shared.status("", Kind::Done);

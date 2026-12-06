@@ -1,103 +1,363 @@
-//! Local on-device speech-to-text, modeled after T3 Code's dictation pipeline:
+//! Local on-device speech-to-text, modeled after T3 Code's Voice settings:
 //! pinned `@handy-computer/models` GGUF weights downloaded from Hugging Face (reusing copies
 //! already in T3 Code, Handy, or the Hugging Face cache) and run locally via the prebuilt
 //! `handy-computer/transcribe.cpp` native library (`libtranscribe`), loaded on demand.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::{Model, Speech, SpeechProvider};
-use crate::i18n::tkey;
+use super::{Model, Provider, Speech, SpeechProvider};
+use crate::i18n::{tkey, tr};
 use crate::{audio, config};
 
-pub const DEFAULT_MODEL: &str = "handy-computer/parakeet-unified-en-0.6b-gguf";
+pub const DEFAULT_MODEL: &str = "handy-computer/parakeet-ultra-gguf";
 
 const ENGINE_VERSION: &str = "0.5.2";
 const ENGINE_RELEASE_BASE: &str = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.5.2";
 const HF_BASE: &str = "https://huggingface.co";
 const DOWNLOAD_ATTEMPTS: usize = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedTier {
+    Fastest,
+    Fast,
+    Balanced,
+    Accurate,
+}
+
+impl SpeedTier {
+    pub const fn rank(self) -> u8 {
+        match self {
+            SpeedTier::Fastest => 0,
+            SpeedTier::Fast => 1,
+            SpeedTier::Balanced => 2,
+            SpeedTier::Accurate => 3,
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            SpeedTier::Fastest => tkey("settings.local.speed_fastest"),
+            SpeedTier::Fast => tkey("settings.local.speed_fast"),
+            SpeedTier::Balanced => tkey("settings.local.speed_balanced"),
+            SpeedTier::Accurate => tkey("settings.local.speed_accurate"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelSort {
+    #[default]
+    Recommended,
+    Speed,
+    Size,
+}
+
+impl ModelSort {
+    pub const fn id(self) -> &'static str {
+        match self {
+            ModelSort::Recommended => "recommended",
+            ModelSort::Speed => "speed",
+            ModelSort::Size => "size",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "speed" => ModelSort::Speed,
+            "size" => ModelSort::Size,
+            _ => ModelSort::Recommended,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CatalogModel {
     pub id: &'static str,
+    pub name: &'static str,
+    pub note: &'static str,
     pub revision: &'static str,
     pub filename: &'static str,
     pub size: u64,
     pub sha256: &'static str,
+    /// ISO 639-1 codes, or `&["all"]` for Whisper's 99-language coverage.
+    pub languages: &'static [&'static str],
+    pub languages_summary: &'static str,
+    pub speed: SpeedTier,
+    pub recommended: bool,
+    pub faster_badge: bool,
+    pub streaming: bool,
 }
 
-/// Pinned GGUF speech models from T3 Code's `@handy-computer/models` catalog.
+impl CatalogModel {
+    pub fn supports_language(&self, lang: &str) -> bool {
+        lang == "all" || self.languages.contains(&"all") || self.languages.contains(&lang)
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.name.to_lowercase().contains(&q)
+            || self.id.to_lowercase().contains(&q)
+            || tr(self.note).to_lowercase().contains(&q)
+            || tr(self.languages_summary).to_lowercase().contains(&q)
+            || self.languages.iter().any(|l| l.eq_ignore_ascii_case(&q))
+    }
+}
+
+const EURO_25: &[&str] = &[
+    "en", "pt", "es", "fr", "de", "it", "nl", "pl", "ru", "uk", "cs", "sk", "hu", "ro", "bg", "hr", "sl", "da", "sv", "fi", "et", "lv", "lt", "el", "mt",
+];
+const NEMOTRON_26: &[&str] = &[
+    "en", "pt", "es", "fr", "de", "it", "nl", "pl", "ru", "uk", "cs", "sk", "hu", "bg", "hr", "da", "sv", "nb", "fi", "tr", "ar", "hi", "ja", "ko", "vi", "zh",
+];
+const COHERE_14: &[&str] = &["en", "pt", "es", "fr", "de", "it", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko"];
+const CANARY_4: &[&str] = &["en", "es", "de", "fr"];
+
+/// Pinned GGUF speech models from `@handy-computer/models` (ordered by default recommendation).
 pub const CATALOG: &[CatalogModel] = &[
     CatalogModel {
-        id: "handy-computer/parakeet-unified-en-0.6b-gguf",
-        revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
-        filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
-        size: 731_357_568,
-        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
-    },
-    CatalogModel {
-        id: "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
-        revision: "6d44e540bc31b0de1dbe174a3cea87f53a7f22fb",
-        filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
-        size: 751_094_240,
-        sha256: "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
-    },
-    CatalogModel {
         id: "handy-computer/parakeet-ultra-gguf",
-        revision: "39eeb55181f0d354fd934f06e92fd8d5037fed8e",
+        name: "Parakeet Ultra",
+        note: tkey("providers.note.local_parakeet_ultra"),
+        revision: "a1539be1b849ea7463b88343e5277b373d0c4ea9",
         filename: "parakeet-ultra-Q8_0.gguf",
         size: 740_363_168,
         sha256: "007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59",
+        languages: EURO_25,
+        languages_summary: tkey("settings.local.lang_euro25"),
+        speed: SpeedTier::Fast,
+        recommended: true,
+        faster_badge: false,
+        streaming: false,
     },
     CatalogModel {
-        id: "handy-computer/canary-180m-flash-gguf",
-        revision: "46b86384d1db59108d6e060a0fc00924cb58499f",
-        filename: "canary-180m-flash-Q8_0.gguf",
-        size: 218_447_648,
-        sha256: "f942ab746040b531a29ab78ca3afc8dc9564efd8e4c942b5541e53644be9c408",
+        id: "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
+        name: "Nemotron Streaming 3.5",
+        note: tkey("providers.note.local_nemotron"),
+        revision: "53ce288f69326b415aeef030cfcb02a08a8096dd",
+        filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+        size: 751_094_240,
+        sha256: "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
+        languages: NEMOTRON_26,
+        languages_summary: tkey("settings.local.lang_multi26"),
+        speed: SpeedTier::Fast,
+        recommended: false,
+        faster_badge: false,
+        streaming: true,
     },
     CatalogModel {
-        id: "handy-computer/whisper-base-gguf",
-        revision: "e0f69524f648720eca44c024d1d0dbb7027d1fa0",
-        filename: "whisper-base-Q8_0.gguf",
-        size: 84_962_880,
-        sha256: "81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81",
+        id: "handy-computer/orukeet-gguf",
+        name: "Orukeet",
+        note: tkey("providers.note.local_orukeet"),
+        revision: "c5511a3850fce1cbbfa5d94ef815966e1d99275f",
+        filename: "orukeet-Q8_0.gguf",
+        size: 739_508_704,
+        sha256: "68cd64b2a6c3c747f0a9f109884ed75b277c266c0fb8e5888c5a9f4d824fb9f7",
+        languages: EURO_25,
+        languages_summary: tkey("settings.local.lang_euro25"),
+        speed: SpeedTier::Fast,
+        recommended: false,
+        faster_badge: true,
+        streaming: false,
+    },
+    CatalogModel {
+        id: "handy-computer/cohere-transcribe-03-2026-gguf",
+        name: "Cohere Transcribe",
+        note: tkey("providers.note.local_cohere"),
+        revision: "7353b6040bdc1be9e5a3823d99d5fe12afe88264",
+        filename: "cohere-transcribe-03-2026-Q8_0.gguf",
+        size: 2_410_655_232,
+        sha256: "931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e",
+        languages: COHERE_14,
+        languages_summary: tkey("settings.local.lang_multi14"),
+        speed: SpeedTier::Accurate,
+        recommended: false,
+        faster_badge: false,
+        streaming: false,
     },
     CatalogModel {
         id: "handy-computer/whisper-medium-gguf",
-        revision: "ec78f06fded51aa82cde751678b78f76f78c8b7f",
+        name: "Whisper Medium",
+        note: tkey("providers.note.local_whisper_medium"),
+        revision: "60cfb00405a9a5bb85ee347ef93b68df7a311dc5",
         filename: "whisper-medium-Q8_0.gguf",
         size: 831_538_144,
         sha256: "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf",
+        languages: &["all"],
+        languages_summary: tkey("settings.local.lang_whisper99"),
+        speed: SpeedTier::Balanced,
+        recommended: false,
+        faster_badge: false,
+        streaming: false,
+    },
+    CatalogModel {
+        id: "handy-computer/whisper-base-gguf",
+        name: "Whisper Base",
+        note: tkey("providers.note.local_whisper_base"),
+        revision: "42fcd2077de47c36d779309e0e91b76ec620f56d",
+        filename: "whisper-base-Q8_0.gguf",
+        size: 84_962_880,
+        sha256: "81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81",
+        languages: &["all"],
+        languages_summary: tkey("settings.local.lang_whisper99"),
+        speed: SpeedTier::Fastest,
+        recommended: false,
+        faster_badge: true,
+        streaming: false,
+    },
+    CatalogModel {
+        id: "handy-computer/parakeet-unified-en-0.6b-gguf",
+        name: "Parakeet Unified 0.6B",
+        note: tkey("providers.note.local_parakeet_en"),
+        revision: "843b1b175ace04f5a89d379c79e2518c0d065b25",
+        filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
+        size: 731_357_568,
+        sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+        languages: &["en"],
+        languages_summary: tkey("settings.local.lang_en_only"),
+        speed: SpeedTier::Fast,
+        recommended: false,
+        faster_badge: true,
+        streaming: false,
+    },
+    CatalogModel {
+        id: "handy-computer/canary-180m-flash-gguf",
+        name: "Canary 180M Flash",
+        note: tkey("providers.note.local_canary"),
+        revision: "8b01fc77ac169a0a05c5c0332bbfe54acf65c26f",
+        filename: "canary-180m-flash-Q8_0.gguf",
+        size: 218_447_648,
+        sha256: "f942ab746040b531a29ab78ca3afc8dc9564efd8e4c942b5541e53644be9c408",
+        languages: CANARY_4,
+        languages_summary: tkey("settings.local.lang_canary4"),
+        speed: SpeedTier::Fastest,
+        recommended: false,
+        faster_badge: true,
+        streaming: false,
     },
 ];
 
 pub const SPEECH: Speech = Speech {
     default_model: DEFAULT_MODEL,
     models: &[
-        Model { id: DEFAULT_MODEL, name: "Parakeet Unified 0.6B (Local)", note: tkey("providers.note.local_parakeet_en") },
+        Model { id: "handy-computer/parakeet-ultra-gguf", name: "Parakeet Ultra", note: tkey("providers.note.local_parakeet_ultra") },
         Model {
             id: "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
-            name: "Nemotron Streaming 3.5 (Local)",
+            name: "Nemotron Streaming 3.5",
             note: tkey("providers.note.local_nemotron"),
         },
-        Model { id: "handy-computer/parakeet-ultra-gguf", name: "Parakeet Ultra (Local)", note: tkey("providers.note.local_parakeet_ultra") },
-        Model { id: "handy-computer/canary-180m-flash-gguf", name: "Canary 180M Flash (Local)", note: tkey("providers.note.local_canary") },
-        Model { id: "handy-computer/whisper-base-gguf", name: "Whisper Base (Local)", note: tkey("providers.note.local_whisper_base") },
-        Model { id: "handy-computer/whisper-medium-gguf", name: "Whisper Medium (Local)", note: tkey("providers.note.local_whisper_medium") },
+        Model { id: "handy-computer/orukeet-gguf", name: "Orukeet", note: tkey("providers.note.local_orukeet") },
+        Model { id: "handy-computer/cohere-transcribe-03-2026-gguf", name: "Cohere Transcribe", note: tkey("providers.note.local_cohere") },
+        Model { id: "handy-computer/whisper-medium-gguf", name: "Whisper Medium", note: tkey("providers.note.local_whisper_medium") },
+        Model { id: "handy-computer/whisper-base-gguf", name: "Whisper Base", note: tkey("providers.note.local_whisper_base") },
+        Model { id: "handy-computer/parakeet-unified-en-0.6b-gguf", name: "Parakeet Unified 0.6B", note: tkey("providers.note.local_parakeet_en") },
+        Model { id: "handy-computer/canary-180m-flash-gguf", name: "Canary 180M Flash", note: tkey("providers.note.local_canary") },
     ],
     build: |config| Ok(Box::new(LocalSpeech { model: config.voice_model.clone() })),
 };
 
+pub const PROVIDER: Provider = Provider {
+    id: "local",
+    name: "Local",
+    settings: &[],
+    chat: None,
+    speech: Some(SPEECH),
+};
+
 pub fn catalog_entry(id: &str) -> Option<&'static CatalogModel> {
     CATALOG.iter().find(|m| m.id == id)
+}
+
+pub fn format_size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+pub fn filter_and_sort(query: &str, lang: &str, sort: ModelSort) -> Vec<&'static CatalogModel> {
+    let mut items: Vec<(usize, &'static CatalogModel)> = CATALOG
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.supports_language(lang) && m.matches_query(query))
+        .collect();
+    match sort {
+        ModelSort::Recommended => items.sort_by_key(|(idx, _)| *idx),
+        ModelSort::Speed => items.sort_by_key(|(idx, m)| (m.speed.rank(), m.size, *idx)),
+        ModelSort::Size => items.sort_by_key(|(idx, m)| (m.size, *idx)),
+    }
+    items.into_iter().map(|(_, m)| m).collect()
+}
+
+/// Fast check of which catalog models are already present locally (or in a shared T3 Code / Handy / HF cache).
+pub fn installed_model_ids() -> HashSet<String> {
+    let dir = models_dir();
+    CATALOG
+        .iter()
+        .filter(|m| is_installed_fast(m, &dir, &known_external_copies(m)))
+        .map(|m| m.id.to_owned())
+        .collect()
+}
+
+fn is_installed_fast(model: &CatalogModel, dir: &Path, external_copies: &[PathBuf]) -> bool {
+    let local = dir.join(model.filename);
+    if file_size(&local) == Some(model.size) {
+        return true;
+    }
+    external_copies.iter().any(|p| file_size(p) == Some(model.size))
+}
+
+/// Downloads (or reuses a verified local copy of) a catalog model, invoking `on_progress(received, total)`.
+pub fn download_model_with_progress(id: &str, on_progress: impl FnMut(u64, u64)) -> Result<PathBuf, String> {
+    let entry = catalog_entry(id).ok_or_else(|| format!("Unknown local speech model “{id}”."))?;
+    ensure_catalog_model_with_progress(entry, &models_dir(), HF_BASE, &known_external_copies(entry), on_progress)
+}
+
+/// Removes a downloaded catalog model (or symlink) from Hail's local speech store.
+pub fn delete_model(id: &str) -> Result<(), String> {
+    let entry = catalog_entry(id).ok_or_else(|| format!("Unknown local speech model “{id}”."))?;
+    delete_model_in(entry, &models_dir())
+}
+
+fn delete_model_in(model: &CatalogModel, dir: &Path) -> Result<(), String> {
+    let final_path = dir.join(model.filename);
+    // Drop the active session first if it holds this model file open.
+    if let Some(lock) = ACTIVE_SESSION.get()
+        && let Ok(mut guard) = lock.lock()
+        && guard.as_ref().is_some_and(|s| s.model_path == final_path)
+        && let Some(old) = guard.take()
+        && let Some(Ok(engine)) = ENGINE.get()
+    {
+        unsafe { (engine.session_free)(old.session) };
+    }
+    for path in [final_path.clone(), verified_marker_path(&final_path), dir.join(format!("{}.part", model.filename))] {
+        if path.exists() || path.symlink_metadata().is_ok() {
+            fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Loads `spec` (catalog ID or existing `.gguf` file/folder path) and runs a short smoke transcription.
+pub fn test_model(spec: &str) -> Result<Duration, String> {
+    let t0 = Instant::now();
+    let model_path = resolve_model_path(spec)?;
+    // 0.5 s of silence at 16 kHz exercises model load + inference without requiring a microphone.
+    let samples = vec![0.0f32; audio::RATE as usize / 2];
+    let _ = transcribe_samples(&model_path, &samples)?;
+    Ok(t0.elapsed())
 }
 
 struct LocalSpeech {
@@ -129,17 +389,42 @@ fn engine_dir() -> PathBuf {
     speech_root().join("engine").join(format!("v{ENGINE_VERSION}"))
 }
 
+/// Resolves a local path entered in "Use existing": accepts either a `.gguf` file or a folder
+/// containing one or more `.gguf` files (picking deterministically by name).
+pub fn resolve_existing_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a path to a local .gguf file or folder.".into());
+    }
+    let expanded = expand_tilde(trimmed);
+    if expanded.is_file() {
+        if expanded.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+            return Ok(expanded);
+        }
+        return Err(format!("“{}” is not a .gguf model file.", expanded.display()));
+    }
+    if expanded.is_dir() {
+        let mut ggufs: Vec<PathBuf> = fs::read_dir(&expanded)
+            .map_err(|e| format!("read {}: {e}", expanded.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
+            .collect();
+        ggufs.sort();
+        if let Some(first) = ggufs.into_iter().next() {
+            return Ok(first);
+        }
+        return Err(format!("No .gguf model file found in “{}”.", expanded.display()));
+    }
+    Err(format!("Local model path not found: “{}”.", expanded.display()))
+}
+
 fn resolve_model_path(model_spec: &str) -> Result<PathBuf, String> {
     let trimmed = model_spec.trim();
     if let Some(entry) = catalog_entry(trimmed) {
-        return ensure_catalog_model(entry, &models_dir(), HF_BASE, &known_external_copies(entry));
+        return ensure_catalog_model_with_progress(entry, &models_dir(), HF_BASE, &known_external_copies(entry), |_, _| {});
     }
-    // Custom local .gguf path entered via "Other…".
-    let expanded = expand_tilde(trimmed);
-    if expanded.is_file() {
-        return Ok(expanded);
-    }
-    Err(format!("Unknown local speech model “{trimmed}”. Pick a listed model or enter a path to a local .gguf file."))
+    resolve_existing_path(trimmed)
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -175,10 +460,17 @@ fn known_external_copies(model: &CatalogModel) -> Vec<PathBuf> {
     paths
 }
 
-fn ensure_catalog_model(model: &CatalogModel, dir: &Path, hf_base: &str, external_copies: &[PathBuf]) -> Result<PathBuf, String> {
+fn ensure_catalog_model_with_progress(
+    model: &CatalogModel,
+    dir: &Path,
+    hf_base: &str,
+    external_copies: &[PathBuf],
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("create speech model dir: {e}"))?;
     let final_path = dir.join(model.filename);
     if verified_path(model, &final_path)? {
+        on_progress(model.size, model.size);
         return Ok(final_path);
     }
     // Reuse a verified file already downloaded by T3 Code, Handy, or Hugging Face via symlink.
@@ -191,6 +483,7 @@ fn ensure_catalog_model(model: &CatalogModel, dir: &Path, hf_base: &str, externa
             let linked = fs::hard_link(copy, &final_path);
             if linked.is_ok() && verified_path(model, &final_path)? {
                 eprintln!("[speech] Reusing local model {} from {}", model.filename, copy.display());
+                on_progress(model.size, model.size);
                 return Ok(final_path);
             }
         }
@@ -199,7 +492,7 @@ fn ensure_catalog_model(model: &CatalogModel, dir: &Path, hf_base: &str, externa
     let url = format!("{}/{}/resolve/{}/{}", hf_base.trim_end_matches('/'), model.id, model.revision, model.filename);
     let partial = dir.join(format!("{}.part", model.filename));
     eprintln!("[speech] Downloading {} ({:.0} MB)…", model.filename, model.size as f64 / 1_000_000.0);
-    download_resumable(&url, &partial, model.size)?;
+    download_resumable(&url, &partial, model.size, &mut on_progress)?;
     let digest = sha256_file(&partial)?;
     if digest != model.sha256 {
         let _ = fs::remove_file(&partial);
@@ -275,18 +568,20 @@ fn download_agent() -> ureq::Agent {
 }
 
 /// Downloads `url` to `partial` with HTTP `Range` resume support until `expected_size` bytes are on disk.
-fn download_resumable(url: &str, partial: &Path, expected_size: u64) -> Result<(), String> {
+fn download_resumable(url: &str, partial: &Path, expected_size: u64, on_progress: &mut impl FnMut(u64, u64)) -> Result<(), String> {
     let agent = download_agent();
     let mut failures = 0usize;
     loop {
         let offset = file_size(partial).unwrap_or(0);
         if offset == expected_size {
+            on_progress(expected_size, expected_size);
             return Ok(());
         }
         if offset > expected_size {
             let _ = fs::remove_file(partial);
             continue;
         }
+        on_progress(offset, expected_size);
         let mut req = agent.get(url);
         if offset > 0 {
             req = req.header("Range", format!("bytes={offset}-"));
@@ -317,6 +612,7 @@ fn download_resumable(url: &str, partial: &Path, expected_size: u64) -> Result<(
         let mut reader = resp.into_body().into_reader();
         let mut buf = [0u8; 64 * 1024];
         let mut read_err = None;
+        let mut last_report = Instant::now();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -327,6 +623,10 @@ fn download_resumable(url: &str, partial: &Path, expected_size: u64) -> Result<(
                         return Err("downloaded file exceeded expected size".into());
                     }
                     file.write_all(&buf[..n]).map_err(|e| format!("write {}: {e}", partial.display()))?;
+                    if last_report.elapsed() >= Duration::from_millis(120) || received == expected_size {
+                        on_progress(received, expected_size);
+                        last_report = Instant::now();
+                    }
                 }
                 Err(e) => {
                     read_err = Some(e);
@@ -336,6 +636,7 @@ fn download_resumable(url: &str, partial: &Path, expected_size: u64) -> Result<(
         }
         let _ = file.flush();
         if received == expected_size {
+            on_progress(expected_size, expected_size);
             return Ok(());
         }
         if received > offset {
@@ -571,14 +872,85 @@ mod tests {
         p
     }
 
+    fn test_catalog_model(id: &'static str, filename: &'static str, size: u64, sha256: &'static str) -> CatalogModel {
+        CatalogModel {
+            id,
+            name: "Test Model",
+            note: "providers.note.local_parakeet_ultra",
+            revision: "rev1",
+            filename,
+            size,
+            sha256,
+            languages: &["en", "pt"],
+            languages_summary: "settings.local.lang_euro25",
+            speed: SpeedTier::Fast,
+            recommended: false,
+            faster_badge: false,
+            streaming: false,
+        }
+    }
+
     #[test]
-    fn catalog_matches_listed_speech_models() {
+    fn catalog_matches_listed_speech_models_and_defaults_to_multilingual_parakeet_ultra() {
+        assert_eq!(PROVIDER.id, "local");
+        assert!(PROVIDER.chat.is_none());
+        assert!(PROVIDER.speech.is_some());
+        assert_eq!(DEFAULT_MODEL, "handy-computer/parakeet-ultra-gguf");
+        assert_eq!(CATALOG.len(), 8);
+        assert_eq!(SPEECH.models.len(), CATALOG.len());
+        let default = catalog_entry(DEFAULT_MODEL).expect("default model in catalog");
+        assert!(default.recommended);
+        assert!(default.supports_language("pt"));
+        assert!(default.supports_language("en"));
         for m in SPEECH.models {
             let entry = catalog_entry(m.id).unwrap_or_else(|| panic!("missing catalog entry for {}", m.id));
+            assert_eq!(entry.name, m.name);
             assert_eq!(entry.sha256.len(), 64);
             assert!(entry.size > 0);
             assert!(entry.filename.ends_with(".gguf"));
         }
+    }
+
+    #[test]
+    fn language_filter_search_and_sort_work_across_the_catalog() {
+        let pt = filter_and_sort("", "pt", ModelSort::Recommended);
+        assert_eq!(pt[0].id, DEFAULT_MODEL, "Parakeet Ultra leads Recommended for PT");
+        assert!(pt.iter().any(|m| m.id == "handy-computer/orukeet-gguf"));
+        assert!(pt.iter().any(|m| m.id == "handy-computer/cohere-transcribe-03-2026-gguf"));
+        assert!(pt.iter().any(|m| m.id == "handy-computer/whisper-medium-gguf"));
+        assert!(!pt.iter().any(|m| m.id == "handy-computer/parakeet-unified-en-0.6b-gguf"), "EN-only Parakeet excluded for PT");
+        assert!(!pt.iter().any(|m| m.id == "handy-computer/canary-180m-flash-gguf"), "Canary 180M Flash excluded for PT");
+
+        let by_size = filter_and_sort("", "all", ModelSort::Size);
+        assert_eq!(by_size.first().unwrap().id, "handy-computer/whisper-base-gguf");
+        assert_eq!(by_size.last().unwrap().id, "handy-computer/cohere-transcribe-03-2026-gguf");
+
+        let by_speed = filter_and_sort("", "all", ModelSort::Speed);
+        assert_eq!(by_speed[0].speed, SpeedTier::Fastest);
+        assert_eq!(by_speed.last().unwrap().speed, SpeedTier::Accurate);
+
+        let search = filter_and_sort("cohere", "all", ModelSort::Recommended);
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].id, "handy-computer/cohere-transcribe-03-2026-gguf");
+    }
+
+    #[test]
+    fn resolve_existing_path_accepts_gguf_file_or_folder_and_rejects_invalid() {
+        let root = scratch_dir("existing");
+        let file = root.join("custom-model.gguf");
+        fs::write(&file, b"gguf").unwrap();
+        assert_eq!(resolve_existing_path(file.to_str().unwrap()).unwrap(), file);
+        assert_eq!(resolve_existing_path(root.to_str().unwrap()).unwrap(), file);
+
+        let not_gguf = root.join("notes.txt");
+        fs::write(&not_gguf, b"hi").unwrap();
+        assert!(resolve_existing_path(not_gguf.to_str().unwrap()).is_err());
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(resolve_existing_path(empty.to_str().unwrap()).is_err());
+        assert!(resolve_existing_path(root.join("missing.gguf").to_str().unwrap()).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -591,23 +963,22 @@ mod tests {
         let ext_file = ext_dir.join("test.gguf");
         fs::write(&ext_file, data).unwrap();
         let digest = sha256_file(&ext_file).unwrap();
-        let model = CatalogModel {
-            id: "handy-computer/test-gguf",
-            revision: "deadbeef",
-            filename: "test.gguf",
-            size: data.len() as u64,
-            sha256: Box::leak(digest.into_boxed_str()),
-        };
+        let model = test_catalog_model("handy-computer/test-gguf", "test.gguf", data.len() as u64, Box::leak(digest.into_boxed_str()));
 
-        let installed = ensure_catalog_model(&model, &store_dir, "http://127.0.0.1:1", &[ext_file.clone()]).unwrap();
+        let installed = ensure_catalog_model_with_progress(&model, &store_dir, "http://127.0.0.1:1", &[ext_file.clone()], |_, _| {}).unwrap();
         assert_eq!(installed, store_dir.join("test.gguf"));
         assert_eq!(fs::read(&installed).unwrap(), data);
         assert!(verified_marker_path(&installed).is_file());
+
+        delete_model_in(&model, &store_dir).unwrap();
+        assert!(!installed.exists());
+        assert!(!verified_marker_path(&installed).exists());
+        assert!(ext_file.is_file(), "deleting a symlinked copy never removes the external original");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn downloads_resumable_and_verifies_sha256() {
+    fn downloads_resumable_reports_progress_and_verifies_sha256() {
         let root = scratch_dir("download");
         let store_dir = root.join("store");
         fs::create_dir_all(&store_dir).unwrap();
@@ -615,13 +986,7 @@ mod tests {
         // Seed a partial file with the first 10 bytes to exercise HTTP Range resume.
         fs::write(store_dir.join("resume.gguf.part"), &payload[..10]).unwrap();
         let digest: String = Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect();
-        let model = CatalogModel {
-            id: "handy-computer/resume-gguf",
-            revision: "rev1",
-            filename: "resume.gguf",
-            size: payload.len() as u64,
-            sha256: Box::leak(digest.into_boxed_str()),
-        };
+        let model = test_catalog_model("handy-computer/resume-gguf", "resume.gguf", payload.len() as u64, Box::leak(digest.into_boxed_str()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -643,9 +1008,14 @@ mod tests {
             stream.write_all(rest).unwrap();
         });
 
-        let installed = ensure_catalog_model(&model, &store_dir, &format!("http://{addr}"), &[]).unwrap();
+        let mut progress = Vec::new();
+        let installed = ensure_catalog_model_with_progress(&model, &store_dir, &format!("http://{addr}"), &[], |done, total| {
+            progress.push((done, total));
+        })
+        .unwrap();
         assert_eq!(fs::read(&installed).unwrap(), payload);
         assert!(!store_dir.join("resume.gguf.part").exists());
+        assert_eq!(progress.last(), Some(&(payload.len() as u64, payload.len() as u64)));
         server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
@@ -655,13 +1025,12 @@ mod tests {
         let root = scratch_dir("corrupt");
         let store_dir = root.join("store");
         let payload = b"corrupted-bytes";
-        let model = CatalogModel {
-            id: "handy-computer/bad-gguf",
-            revision: "rev1",
-            filename: "bad.gguf",
-            size: payload.len() as u64,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-        };
+        let model = test_catalog_model(
+            "handy-computer/bad-gguf",
+            "bad.gguf",
+            payload.len() as u64,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -673,7 +1042,7 @@ mod tests {
             stream.write_all(payload).unwrap();
         });
 
-        let err = ensure_catalog_model(&model, &store_dir, &format!("http://{addr}"), &[]).unwrap_err();
+        let err = ensure_catalog_model_with_progress(&model, &store_dir, &format!("http://{addr}"), &[], |_, _| {}).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");
         assert!(!store_dir.join("bad.gguf").exists());
         assert!(!store_dir.join("bad.gguf.part").exists());

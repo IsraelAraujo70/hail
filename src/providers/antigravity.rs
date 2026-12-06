@@ -1,6 +1,6 @@
 //! Antigravity CLI (`agy acp`): official Agent Client Protocol (ACP) integration over stdio for
-//! browser-control chat, paired with local on-device speech-to-text (`local_speech`) because
-//! `agy acp` advertises `promptCapabilities.audio = false` and `/voice` is TUI-only.
+//! browser-control chat. Local on-device speech-to-text lives in its own `local_speech` provider
+//! (`id: "local"`) because `agy acp` advertises `promptCapabilities.audio = false`.
 //!
 //! Follows T3 Code's ACP integration (`AntigravityAcpSupport.ts` and `AntigravityTextGeneration.ts`):
 //! keeps a warm `agy acp` child process in an isolated scratch cwd, disables host filesystem and
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 
-use super::{Chat, ChatProvider, Model, Provider, local_speech};
+use super::{Chat, ChatProvider, Model, Provider};
 use crate::config::{self, Config};
 use crate::i18n::tkey;
 
@@ -40,7 +40,7 @@ pub const PROVIDER: Provider = Provider {
         ],
         build: |config| Ok(Box::new(AntigravityChat { binary: resolve_binary(config)? })),
     }),
-    speech: Some(local_speech::SPEECH),
+    speech: None,
 };
 
 fn resolve_binary(config: &Config) -> Result<PathBuf, String> {
@@ -294,6 +294,54 @@ impl AcpProcess {
         parse_tool_calls_reply(&collected)
     }
 
+    fn text_turn(&mut self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        let system_prompt = format!(
+            "{system}\n\nIMPORTANT: Do not use any tools, read or write files, run commands, or ask questions. Reply with plain text only."
+        );
+        let mut session_params = json!({
+            "cwd": self.cwd.to_string_lossy(),
+            "mcpServers": [],
+        });
+        if self.supports_system_prompt_append {
+            session_params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": system_prompt,
+                    }
+                }
+            });
+        }
+        let session = self.rpc("session/new", session_params, None)?;
+        let sid = session["sessionId"].as_str().ok_or("Antigravity ACP returned no sessionId")?.to_owned();
+
+        let current_model = session["models"]["currentModelId"].as_str().unwrap_or("");
+        if !model.is_empty() && model != current_model {
+            self.select_model(&sid, model, &session)?;
+        }
+
+        let full_prompt = if self.supports_system_prompt_append {
+            user.to_owned()
+        } else {
+            format!("{system_prompt}\n\n{user}")
+        };
+        let mut collected = String::new();
+        let prompt_res = self.rpc(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{"type": "text", "text": full_prompt}],
+            }),
+            Some(&mut collected),
+        );
+        let _ = self.rpc("session/close", json!({"sessionId": sid}), None);
+
+        let result = prompt_res?;
+        if result["stopReason"].as_str() == Some("cancelled") {
+            return Err("Antigravity cancelled the turn.".into());
+        }
+        Ok(collected.trim().to_owned())
+    }
+
     fn select_model(&mut self, sid: &str, model: &str, session: &Value) -> Result<(), String> {
         // Prefer `session/set_model` (works on agy 1.5+ with full model IDs like `gemini-4-hydrogen-low`).
         let set_model_err = match self.rpc("session/set_model", json!({"sessionId": sid, "modelId": model}), None) {
@@ -367,6 +415,16 @@ struct AntigravityChat {
 
 impl ChatProvider for AntigravityChat {
     fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
+        self.with_proc(|proc| proc.chat_turn(model, messages, tools))
+    }
+
+    fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        self.with_proc(|proc| proc.text_turn(model, system, user))
+    }
+}
+
+impl AntigravityChat {
+    fn with_proc<T>(&self, f: impl FnOnce(&mut AcpProcess) -> Result<T, String>) -> Result<T, String> {
         let lock = WARM_ACP.get_or_init(|| Mutex::new(None));
         let mut guard = lock.lock().unwrap();
         let needs_spawn = match guard.as_mut() {
@@ -379,7 +437,7 @@ impl ChatProvider for AntigravityChat {
             *guard = Some(AcpProcess::spawn(&self.binary, cwd)?);
         }
         let proc = guard.as_mut().unwrap();
-        let res = proc.chat_turn(model, messages, tools);
+        let res = f(proc);
         if res.is_err() && !proc.is_alive() {
             *guard = None;
         }
@@ -755,5 +813,11 @@ for line in sys.stdin:
 
         drop(proc);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_is_chat_only_and_never_exposes_speech() {
+        assert!(PROVIDER.chat.is_some());
+        assert!(PROVIDER.speech.is_none());
     }
 }
