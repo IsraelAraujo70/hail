@@ -2,13 +2,18 @@
 //! page: wry's `with_data_store_identifier` with `Persona::store`, and no identifier (WebKit's
 //! default store) for the first persona of an install from before personas. A cookie set in one
 //! persona is never seen by the other, a new page of the same persona sees it, and deleting the
-//! persona's store takes it away. A plain `main` (harness = false) because WebKit runs on the main
+//! persona (its store emptied by `webkit_store::clear`, then deleted) takes it away. A plain `main` (harness = false) because WebKit runs on the main
 //! thread.
 
 #[cfg(target_os = "macos")]
 #[path = "../src/persona.rs"]
 #[allow(dead_code, unused_imports)]
 mod persona;
+
+/// What deleting a persona empties its store with, as web.rs calls it.
+#[cfg(target_os = "macos")]
+#[path = "../src/webkit_store.rs"]
+mod webkit_store;
 
 /// Persona names come from the app's catalog, the real one here, in English.
 #[cfg(target_os = "macos")]
@@ -133,6 +138,21 @@ mod webkit {
             drop(second_work_tab);
         });
         let store = work.store().unwrap();
+        let (tx, rx) = mpsc::channel();
+        autoreleasepool(|_| {
+            crate::webkit_store::clear(Some(store), move |ok| {
+                let _ = tx.send(ok);
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let cleared = loop {
+            if let Ok(ok) = rx.try_recv() {
+                break ok;
+            }
+            assert!(Instant::now() < deadline, "FAILED: timed out emptying Work's store");
+            autoreleasepool(|_| spin(0.05));
+        };
+        check("WebKit empties a deleted persona's store", cleared);
         // WebKit refuses while a dropped page is still letting go of the store: ask again.
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut removed = false;

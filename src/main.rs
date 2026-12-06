@@ -29,6 +29,8 @@ mod ui;
 mod updater;
 mod vault;
 mod web;
+#[cfg(target_os = "macos")]
+mod webkit_store;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

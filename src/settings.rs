@@ -1067,7 +1067,8 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
     // With several personas a filter picks whose logins show. A filter on a persona deleted since
     // (or with one persona left, and no menu to change it) is no filter.
     let filter = s.login_persona.as_ref().filter(|p| several && ui.prefs.persona(p).is_some());
-    let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| filter.is_none_or(|p| *p == l.persona)).collect();
+    // A deleted persona's logins, until they're out of the Keychain, belong to nobody.
+    let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| ui.prefs.persona(&l.persona).is_some() && filter.is_none_or(|p| *p == l.persona)).collect();
     let count = if all.is_empty() { String::new() } else { format!("({})", all.len()) };
     let mut head = row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).center_y().child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2));
     if several {
@@ -1353,12 +1354,10 @@ fn commit_persona_name(ui: &mut Ui, id: &str, tx: &mut Tx) {
         ui.settings.persona_names.remove(id);
         return;
     };
-    if typed.is_empty() {
-        // The field shows the saved name again.
+    if typed.is_empty() || typed == p.label() {
+        // Nothing to save: the field shows the saved name again, and an untouched "Personal"
+        // keeps following the language.
         ui.settings.persona_names.remove(id);
-        return;
-    }
-    if typed == p.label() {
         return;
     }
     let pid = id.to_owned();
@@ -1663,6 +1662,31 @@ mod tests {
         assert_eq!(r.state.prefs.personas[0].name, "", "nothing was typed, so nothing is saved");
         assert_eq!(r.state.prefs.personas[0].label(), "Pessoal");
         crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn focusing_personals_name_without_typing_saves_nothing() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Personas);
+        r.update(|ui, tx| {
+            ui.settings.persona_names.insert(crate::persona::DEFAULT_ID.into(), TextEdit::new("Personal"));
+            commit_pending(ui, tx);
+            ui.set_pref("language", json!("pt"), tx);
+            commit_pending(ui, tx);
+        });
+        assert_eq!(r.state.prefs.personas[0].name, "");
+        crate::i18n::apply("en");
+    }
+
+    #[test]
+    fn a_deleted_personas_logins_leave_the_list_at_once() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.settings.pane = Pane::Passwords;
+        ui.settings.logins = Some(vec![SavedLogin { origin: "https://mail.google.com".into(), username: "gone@acme.com".into(), persona: "0123456789abcdef4123456789abcdef".into() }]);
+        let mut r = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        assert!(r.find("login0").is_none() && r.find("pw-empty").is_some());
     }
 
     #[test]

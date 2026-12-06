@@ -169,18 +169,11 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
     Ok(())
 }
 
-/// Deletes a persona's cookies and site data once its pages are gone: its own data store, or what
-/// WebKit's default store holds when it was the first persona of an install from before personas.
-/// `done` gets whether WebKit took it.
-pub fn remove_store(persona: &crate::persona::Persona, done: impl FnOnce(bool) + Send + 'static) {
+/// Empties a persona's WebKit store of every cookie and bit of site data (`webkit_store`): what
+/// deleting a persona does first, once its pages are gone. `done` gets whether WebKit did.
+pub fn clear_store(persona: &crate::persona::Persona, done: impl FnOnce(bool) + 'static) {
     #[cfg(target_os = "macos")]
-    match persona.store() {
-        Some(store) => {
-            use wry::WebViewExtDarwin;
-            <WebView as WebViewExtDarwin>::remove_data_store(&store, move |r| done(r.is_ok()));
-        }
-        None => clear_default_store(done),
-    }
+    crate::webkit_store::clear(persona.store(), done);
     #[cfg(not(target_os = "macos"))]
     {
         let _ = persona;
@@ -188,25 +181,18 @@ pub fn remove_store(persona: &crate::persona::Persona, done: impl FnOnce(bool) +
     }
 }
 
-/// Empties WebKit's default data store (cookies, storage, caches) for this app.
-#[cfg(target_os = "macos")]
-fn clear_default_store(done: impl FnOnce(bool) + Send + 'static) {
-    use objc2::runtime::{AnyClass, AnyObject};
-    let Some(class) = AnyClass::get(c"WKWebsiteDataStore") else { return done(false) };
-    let done = std::cell::RefCell::new(Some(done));
-    let block = block2::RcBlock::new(move || {
-        if let Some(done) = done.borrow_mut().take() {
-            done(true);
-        }
-    });
-    // SAFETY: WKWebsiteDataStore's class methods `defaultDataStore` and `allWebsiteDataTypes`, and
-    // `removeDataOfTypes:modifiedSince:completionHandler:` (macOS 10.11+), on the main thread; the
-    // block lives until WebKit calls it (WebKit copies it).
-    unsafe {
-        let store: *mut AnyObject = objc2::msg_send![class, defaultDataStore];
-        let types: *mut AnyObject = objc2::msg_send![class, allWebsiteDataTypes];
-        let since = objc2_foundation::NSDate::distantPast();
-        let _: () = objc2::msg_send![store, removeDataOfTypes: types, modifiedSince: &*since, completionHandler: &*block];
+/// Deletes a persona's own data store, emptied first (`clear_store`). WebKit refuses while an
+/// object of one of its pages is still alive; `done` gets whether it took it.
+pub fn delete_store(store: [u8; 16], done: impl FnOnce(bool) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtDarwin;
+        <WebView as WebViewExtDarwin>::remove_data_store(&store, move |r| done(r.is_ok()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = store;
+        done(false);
     }
 }
 

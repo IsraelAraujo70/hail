@@ -385,7 +385,16 @@ impl Ui {
             }
             crate::refresh_logins(&shared);
         });
-        remove_store(self.shared.clone(), persona, 5);
+        let (shared, own_store) = (self.shared.clone(), persona.store());
+        web::clear_store(&persona, move |cleared| {
+            if !cleared {
+                eprintln!("[persona] WebKit didn't empty a deleted persona's data");
+            }
+            // The default store stays: WebKit's own, emptied. A persona's own store goes.
+            if let Some(store) = own_store {
+                delete_store(shared, store, 5);
+            }
+        });
     }
 
     /// Reopens the active tab's page in `persona` (a tab's persona never changes): a new tab there,
@@ -1500,21 +1509,22 @@ fn known_accounts(url: &str, known: &[String]) -> Vec<vault::Account> {
     vault::find(url).into_iter().filter(|a| known.contains(&a.persona)).collect()
 }
 
-/// Deletes a persona's data store; WebKit refuses while a page of it is still going away, so a
-/// refusal is tried again a second later, `tries` times in all.
-fn remove_store(shared: Arc<Shared>, persona: Persona, tries: u32) {
-    let again = shared.clone();
-    let p = persona.clone();
-    web::remove_store(&persona, move |ok| {
-        if !ok && tries > 1 {
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(1));
-                let s = again.clone();
-                again.ui(move |_, _| remove_store(s, p, tries - 1));
+/// Deletes a deleted persona's emptied data store a second from now, when the objects its pages
+/// and the emptying left behind are gone (WebKit refuses while one lives); a refusal is tried
+/// again a second later, `tries` times in all.
+fn delete_store(shared: Arc<Shared>, store: [u8; 16], tries: u32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let again = shared.clone();
+        shared.ui(move |_, _| {
+            web::delete_store(store, move |ok| {
+                if !ok && tries > 1 {
+                    delete_store(again, store, tries - 1);
+                } else if !ok {
+                    eprintln!("[persona] WebKit kept the (emptied) data store of a deleted persona");
+                }
             });
-        } else if !ok {
-            eprintln!("[persona] WebKit kept the data store of a deleted persona");
-        }
+        });
     });
 }
 
