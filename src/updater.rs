@@ -29,6 +29,8 @@ use std::{
 
 use serde::Deserialize;
 
+use crate::i18n::{tr, tr_with};
+
 const API: &str = "https://api.github.com/repos/IsraelAraujo70/voice-controled-browser";
 const ASSET: &str = "Hail-macOS.zip";
 const APP: &str = "Hail.app";
@@ -124,12 +126,12 @@ pub fn check(current: &str, test_tag: Option<&str>) -> Result<Option<Release>, S
         Ok(response) => response,
         // A private repo answers 404 to a caller it does not know.
         Err(ureq::Error::StatusCode(404)) if token.is_none() => {
-            return Err("Release not found: the repository is private, set GH_TOKEN or run `gh auth login`".into());
+            return Err(tr("update.err.private_repo").into());
         }
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(_) => return Err("Could not check GitHub releases".into()),
+        Err(_) => return Err(tr("update.err.check").into()),
     };
-    let release: Release = response.body_mut().read_json().map_err(|_| "Invalid release metadata")?;
+    let release: Release = response.body_mut().read_json().map_err(|_| tr("update.err.metadata"))?;
     Ok(offered(&release, current, test_tag).then_some(release))
 }
 
@@ -138,7 +140,7 @@ pub fn install_target(executable: &Path) -> Result<PathBuf, String> {
     let bundle = executable.parent().and_then(Path::parent).and_then(Path::parent);
     match bundle {
         Some(bundle) if bundle.extension().is_some_and(|v| v == "app") => Ok(bundle.to_owned()),
-        _ => Err("Run Hail from an installed .app".into()),
+        _ => Err(tr("update.err.not_installed").into()),
     }
 }
 
@@ -183,7 +185,7 @@ fn adopt_in(bundle: &Path) -> Option<PathBuf> {
 }
 
 fn stage_dir(target: &Path) -> Result<PathBuf, String> {
-    Ok(target.parent().ok_or("Missing install directory")?.join(STAGE))
+    Ok(target.parent().ok_or(tr("update.err.no_dir"))?.join(STAGE))
 }
 
 /// The requirement a replacement must satisfy: the running app's designated requirement, which for a
@@ -196,9 +198,9 @@ fn designated_requirement(codesign_output: &str) -> Result<String, String> {
         .find_map(|line| line.trim_start_matches("# ").strip_prefix("designated => "))
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .ok_or("Could not read this app's code signature")?;
+        .ok_or(tr("update.err.signature_unreadable"))?;
     if requirement.contains("cdhash") {
-        return Err("This copy is ad-hoc signed, so it can't verify updates. Install a release build".into());
+        return Err(tr("update.err.ad_hoc").into());
     }
     Ok(requirement.to_owned())
 }
@@ -216,17 +218,17 @@ fn verify_digest(path: &Path, digest: &str) -> Result<(), String> {
     if sum.status.success() && String::from_utf8_lossy(&sum.stdout).split_whitespace().next() == Some(digest) {
         Ok(())
     } else {
-        Err("Update checksum mismatch".into())
+        Err(tr("update.err.checksum").into())
     }
 }
 
 /// The new app must have a valid signature that also satisfies `requirement`, the running app's
 /// designated requirement: only a build signed by the same identity may replace it.
 fn verify_app(app: &Path, requirement: &str) -> Result<(), String> {
-    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), "Invalid app signature")?;
+    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app), tr("update.err.bad_signature"))?;
     run(
         Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(format!("-R={requirement}")).arg(app),
-        "Update is not signed by the same identity as this app",
+        tr("update.err.other_identity"),
     )
 }
 
@@ -234,27 +236,27 @@ fn verify_app(app: &Path, requirement: &str) -> Result<(), String> {
 /// same identity as the running one. A unique staging directory also acts as the install lock; failed
 /// attempts clean it.
 pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
-    let asset = release.assets.iter().find(|a| a.name == ASSET).ok_or("Release has no asset for this platform")?;
+    let asset = release.assets.iter().find(|a| a.name == ASSET).ok_or(tr("update.err.no_asset"))?;
     let digest = asset
         .digest
         .as_deref()
         .and_then(|s| s.strip_prefix("sha256:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        .ok_or("Release asset has no SHA-256 digest")?;
+        .ok_or(tr("update.err.no_digest"))?;
     if asset.size == 0 || asset.size >= 512 * 1024 * 1024 {
-        return Err("Invalid update size".into());
+        return Err(tr("update.err.size").into());
     }
     // Lock first, so `target` can't be renamed (see [`adopt_name`]) between reading its signature
     // and the helper swapping it.
     let stage = stage_dir(target)?;
-    fs::create_dir(&stage).map_err(|_| "Update already staged, or installation is not writable")?;
+    fs::create_dir(&stage).map_err(|_| tr("update.err.staged"))?;
     let result = (|| {
         // Refuse before downloading anything if this app can't tell a genuine update from a forged one.
         let signature = Command::new("/usr/bin/codesign")
             .args(["-d", "-r-"])
             .arg(target)
             .output()
-            .map_err(|e| format!("Could not run codesign: {e}"))?;
+            .map_err(|e| tr_with("update.err.codesign", &[("error", &e)]))?;
         let requirement = designated_requirement(&format!(
             "{}\n{}",
             String::from_utf8_lossy(&signature.stdout),
@@ -264,16 +266,16 @@ pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
         let mut response = get(&format!("{API}/releases/assets/{}", asset.id), token().as_deref())
             .header("Accept", "application/octet-stream")
             .call()
-            .map_err(|_| "Could not download update")?;
+            .map_err(|_| tr("update.err.download"))?;
         let mut file = fs::File::create(&path).map_err(|e| e.to_string())?;
         let copied = std::io::copy(&mut response.body_mut().as_reader().take(asset.size + 1), &mut file)
-            .map_err(|_| "Could not download update")?;
+            .map_err(|_| tr("update.err.download"))?;
         if copied != asset.size {
-            return Err("Incomplete update download".to_owned());
+            return Err(tr("update.err.incomplete").to_owned());
         }
         file.sync_all().map_err(|e| e.to_string())?;
         verify_digest(&path, digest)?;
-        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&path).arg(&stage), "Could not extract update")?;
+        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&path).arg(&stage), tr("update.err.extract"))?;
         verify_app(&stage.join(APP), &requirement)?;
         fs::remove_file(path).map_err(|e| e.to_string())?;
         Ok(stage.clone())
@@ -291,7 +293,7 @@ pub fn prepare(release: &Release, target: &Path) -> Result<PathBuf, String> {
 pub fn install(stage: &Path, target: &Path, tag: &str, notice: &Path) -> Result<(), String> {
     let source = stage.join(APP);
     if !source.exists() {
-        return Err("Staged update is missing".into());
+        return Err(tr("update.err.stage_missing").into());
     }
     if let Some(dir) = notice.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -312,7 +314,7 @@ pub fn install(stage: &Path, target: &Path, tag: &str, notice: &Path) -> Result<
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(drop)
-        .map_err(|e| format!("Could not start the update helper: {e}"))
+        .map_err(|e| tr_with("update.err.helper", &[("error", &e)]))
 }
 
 /// Tells a waiting install helper that this freshly installed version started well, so it drops the

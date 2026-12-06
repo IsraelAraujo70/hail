@@ -33,12 +33,12 @@ impl Mood {
     /// What VoiceOver says about Skipper.
     pub fn label(self) -> &'static str {
         match self {
-            Mood::Idle => "Skipper, ready",
-            Mood::Listening => "Skipper, listening",
-            Mood::Thinking => "Skipper, thinking",
-            Mood::Acting => "Skipper, at the helm",
-            Mood::Done => "Skipper, done",
-            Mood::Error => "Skipper, something went wrong",
+            Mood::Idle => crate::i18n::tr("mascot.idle"),
+            Mood::Listening => crate::i18n::tr("mascot.listening"),
+            Mood::Thinking => crate::i18n::tr("mascot.thinking"),
+            Mood::Acting => crate::i18n::tr("mascot.acting"),
+            Mood::Done => crate::i18n::tr("mascot.done"),
+            Mood::Error => crate::i18n::tr("mascot.error"),
         }
     }
 }

@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use crate::i18n::{tr, tr_with};
 use crate::memory::{self, Skill, Store};
 use crate::providers::ChatProvider;
 
@@ -230,7 +231,7 @@ impl Agent {
                     break 'turns Outcome::Cancelled;
                 }
                 browser.acting(false);
-                browser.status("Thinking…", "busy");
+                browser.status(tr("status.thinking"), "busy");
                 let t = Instant::now();
                 let msg = match self.client.chat(&self.model, &messages, &tools) {
                     Ok(m) => m,
@@ -241,7 +242,7 @@ impl Agent {
                 let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
                 messages.push(msg);
                 if calls.is_empty() {
-                    break 'turns Outcome::Failed("the model didn't choose an action".into());
+                    break 'turns Outcome::Failed(tr("agent.no_action").into());
                 }
                 let mut finish = None;
                 let mut acted = false;
@@ -318,7 +319,7 @@ impl Agent {
                 let state = Self::page_state(browser);
                 messages.push(json!({"role": "user", "content": format!("Page now:\n{state}\n\nContinue with: \"{command}\". Call done when it's satisfied.")}));
             }
-            Outcome::Failed("gave up after too many steps".into())
+            Outcome::Failed(tr("agent.too_many_steps").into())
         };
         browser.hands_off();
         // Only the skill question itself may leave a change waiting for your yes.
@@ -363,7 +364,7 @@ impl Agent {
                 let Some(url) = web_url(&text("url")) else {
                     return "error: only web pages (http or https) can be opened".into();
                 };
-                browser.status(&format!("Opening {url}"), "busy");
+                browser.status(&tr_with("status.opening", &[("url", &url)]), "busy");
                 browser.navigate(&url);
                 // What a person would say: the site, and the section when it's a jump within a page.
                 let rest = url.split("://").nth(1).unwrap_or(&url);

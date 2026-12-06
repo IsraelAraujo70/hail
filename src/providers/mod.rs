@@ -16,6 +16,7 @@ pub mod openrouter;
 use serde_json::Value;
 
 use crate::config::Config;
+use crate::i18n::{tr, tr_with};
 
 /// One model turn, in the OpenAI chat-completions shape the agent uses: `messages` and `tools` in,
 /// the assistant message (with `tool_calls`) out. Providers translate to their own wire format.
@@ -85,17 +86,17 @@ pub fn default_speech_model(id: &str) -> &'static str {
 /// The chat provider the config selects, or what the user still has to set up.
 pub fn chat_provider(config: &Config) -> Result<Box<dyn ChatProvider>, String> {
     let chat = get(&config.agent_provider).and_then(|p| p.chat.as_ref());
-    (chat.ok_or_else(|| format!("Unknown assistant provider “{}”.", config.agent_provider))?.build)(config)
+    (chat.ok_or_else(|| tr_with("provider.unknown_chat", &[("id", &config.agent_provider)]))?.build)(config)
 }
 
 /// The speech-to-text provider the config selects, or what the user still has to set up.
 pub fn speech_provider(config: &Config) -> Result<Box<dyn SpeechProvider>, String> {
     let speech = get(&config.voice_provider).and_then(|p| p.speech.as_ref());
-    (speech.ok_or_else(|| format!("Unknown speech provider “{}”.", config.voice_provider))?.build)(config)
+    (speech.ok_or_else(|| tr_with("provider.unknown_speech", &[("id", &config.voice_provider)]))?.build)(config)
 }
 
 fn models_json(models: &[Model]) -> Value {
-    models.iter().map(|m| serde_json::json!({"id": m.id, "name": m.name, "note": m.note})).collect()
+    models.iter().map(|m| serde_json::json!({"id": m.id, "name": m.name, "note": tr(m.note)})).collect()
 }
 
 /// The registry as the Settings page draws it: no credentials, just what each provider offers.
@@ -106,10 +107,35 @@ pub fn registry_json() -> Value {
             serde_json::json!({
                 "id": p.id,
                 "name": p.name,
-                "settings": p.settings.iter().map(|s| serde_json::json!({"name": s.name, "label": s.label, "placeholder": s.placeholder, "help": s.help})).collect::<Vec<_>>(),
+                "settings": p.settings.iter().map(|s| serde_json::json!({"name": s.name, "label": tr(s.label), "placeholder": s.placeholder, "help": tr(s.help)})).collect::<Vec<_>>(),
                 "chat": p.chat.as_ref().map(|c| serde_json::json!({"defaultModel": c.default_model, "models": models_json(c.models)})),
                 "speech": p.speech.as_ref().map(|s| serde_json::json!({"defaultModel": s.default_model, "models": models_json(s.models)})),
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the registry shows people is `tkey`'d catalog keys: a plain English string (or a typo)
+    /// there would come out of `tr` unchanged, in both languages.
+    #[test]
+    fn everything_the_registry_shows_is_a_catalog_key_in_both_languages() {
+        let shown = |p: &Provider| {
+            let models = p.chat.iter().flat_map(|c| c.models).chain(p.speech.iter().flat_map(|s| s.models)).map(|m| m.note);
+            let settings = p.settings.iter().flat_map(|s| [s.label, s.help]);
+            models.chain(settings).collect::<Vec<_>>()
+        };
+        for lang in ["en", "pt"] {
+            crate::i18n::apply(lang);
+            for p in REGISTRY {
+                for key in shown(p) {
+                    assert_ne!(tr(key), key, "{} shows {key:?}, which isn't in the {lang} catalog", p.id);
+                }
+            }
+        }
+        crate::i18n::apply("en");
+    }
 }

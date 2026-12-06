@@ -61,6 +61,8 @@ pub struct Config {
     /// second each); off, it acts at once and only the page's glow shows it has the page.
     pub show_cursor: bool,
     pub auto_update: bool,
+    /// The language of Hail's own interface: "auto" (the macOS language), "en" or "pt".
+    pub language: String,
 }
 
 impl Default for Config {
@@ -85,6 +87,7 @@ impl Default for Config {
             mic_paused: false,
             show_cursor: true,
             auto_update: true,
+            language: "auto".into(),
         }
     }
 }
@@ -218,6 +221,7 @@ impl Config {
             "mic_paused" if b.is_some() => self.mic_paused = b.unwrap(),
             "show_cursor" if b.is_some() => self.show_cursor = b.unwrap(),
             "auto_update" if b.is_some() => self.auto_update = b.unwrap(),
+            "language" if value.as_str().is_some_and(|l| crate::i18n::SETTINGS.contains(&l)) => self.language = s().unwrap(),
             _ => {}
         }
     }
@@ -269,6 +273,20 @@ mod tests {
         assert_eq!((c.layout.as_str(), c.setting("openrouter", "key"), c.mic_mode.as_str()), ("top", "sk-or-secret", "push"));
         c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": " sk-or-new "}));
         assert_eq!(c.setting("openrouter", "key"), "sk-or-new");
+    }
+
+    #[test]
+    fn the_interface_language_is_automatic_until_chosen_and_only_takes_the_ones_hail_has() {
+        let mut c = parse("{}");
+        assert_eq!(c.language, "auto", "an old config file follows macOS");
+        c.set("language", &json!("pt"));
+        assert_eq!(c.language, "pt");
+        c.set("language", &json!("klingon"));
+        c.set("language", &json!(3));
+        assert_eq!(c.language, "pt");
+        assert_eq!(serde_json::to_value(&c).unwrap()["language"], "pt", "it is saved in config.json");
+        c.set("language", &json!("auto"));
+        assert_eq!(c.language, "auto");
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod agent;
 mod audio;
 mod chrome;
 mod config;
+mod i18n;
 mod history;
 mod library;
 mod load;
@@ -39,6 +40,7 @@ use serde_json::{Value, json};
 use agent::{Agent, Browser, Outcome};
 use audio::AudioEvent;
 use config::Config;
+use i18n::{tr, tr_with};
 use library::Library;
 use ui::{Kind, Role, Ui};
 
@@ -240,12 +242,17 @@ enum Local {
     Cancel,
 }
 
+/// What you say is not the interface language: both languages' phrases work whichever one the
+/// window is in.
 fn local_command(text: &str) -> Option<Local> {
     let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
     match t.trim() {
         "stop listening" | "pause listening" | "stop listening please" | "go to sleep" | "mute" => Some(Local::Pause),
+        "parar de ouvir" | "pare de ouvir" | "pausar a escuta" | "pausar escuta" | "silenciar" | "dormir" => Some(Local::Pause),
         "start listening" | "resume listening" | "wake up" | "unmute" => Some(Local::Resume),
+        "voltar a ouvir" | "volte a ouvir" | "comecar a ouvir" | "começar a ouvir" | "continuar ouvindo" | "acordar" | "ativar o som" => Some(Local::Resume),
         "stop" | "cancel" | "never mind" | "nevermind" | "wait stop" => Some(Local::Cancel),
+        "parar" | "pare" | "cancelar" | "cancela" | "deixa pra lá" | "deixa pra la" | "esquece" => Some(Local::Cancel),
         _ => None,
     }
 }
@@ -260,9 +267,9 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             shared.ui(move |ui, tx| {
                 ui.heard = heard;
                 ui.set_listening(true);
-                ui.set_status("Listening again.".into(), Kind::Done, tx);
+                ui.set_status(tr("status.listening_again").into(), Kind::Done, tx);
             });
-            shared.log(Role::Note, "Listening again.");
+            shared.log(Role::Note, tr("status.listening_again"));
         }
         _ if !listening && voice => {}
         Some(Local::Pause) => {
@@ -272,9 +279,9 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
                 ui.heard = heard;
                 ui.set_listening(false);
                 let key = crate::hotkey_label(&ui.prefs.hotkey);
-                ui.set_status(format!("Paused: the mic is off. Click the mic or press {key} to listen again."), Kind::Done, tx);
+                ui.set_status(tr_with("status.paused", &[("key", &key)]), Kind::Done, tx);
             });
-            shared.log(Role::Note, "Paused listening.");
+            shared.log(Role::Note, tr("note.paused"));
         }
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
@@ -287,9 +294,9 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             shared.ui(move |ui, tx| {
                 web::release_all();
                 ui.heard = heard;
-                ui.set_status("Cancelled.".into(), Kind::Done, tx);
+                ui.set_status(tr("status.cancelled").into(), Kind::Done, tx);
             });
-            shared.log(Role::Note, "Cancelled.");
+            shared.log(Role::Note, tr("status.cancelled"));
         }
         None => {
             shared.ui(move |ui, _| {
@@ -318,7 +325,7 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
                         continue;
                     }
                 };
-                shared.status("Transcribing…", Kind::Busy);
+                shared.status(tr("status.transcribing"), Kind::Busy);
                 let t0 = Instant::now();
                 let text = match speech.transcribe(&audio::wav(&samples)) {
                     Ok(t) => t,
@@ -386,15 +393,15 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<String>, idle: Sender<()
             Outcome::Asked(q) => shared.log(Role::Ask, &q),
             Outcome::Ignored => {
                 shared.status("", Kind::Done);
-                shared.log(Role::Note, "That didn’t sound like a request, so I let it pass.");
+                shared.log(Role::Note, tr("note.not_a_request"));
             }
             Outcome::Cancelled => {
-                shared.status("Cancelled.", Kind::Done);
-                shared.log(Role::Note, "Cancelled.");
+                shared.status(tr("status.cancelled"), Kind::Done);
+                shared.log(Role::Note, tr("status.cancelled"));
             }
             Outcome::TakenOver => {
-                shared.status("You took over.", Kind::Done);
-                shared.log(Role::Note, "You took over the page, so I stopped.");
+                shared.status(tr("status.took_over"), Kind::Done);
+                shared.log(Role::Note, tr("note.took_over"));
             }
             Outcome::Failed(e) => {
                 shared.status(&e, Kind::Error);
@@ -437,15 +444,26 @@ pub fn start_page(shared: &Shared) -> wry::http::Response<std::borrow::Cow<'stat
         (c.mic_mode.clone(), hotkey_label(&c.hotkey))
     };
     let hint = match mode.as_str() {
-        "push" => format!("Hold {hotkey} and speak, type in the address bar, or click a suggestion."),
-        "toggle" => format!("Press {hotkey} and speak, type in the address bar, or click a suggestion."),
-        _ => "Just talk, type in the address bar, or click a suggestion.".to_owned(),
+        "push" => tr_with("start.hint_push", &[("hotkey", &hotkey)]),
+        "toggle" => tr_with("start.hint_toggle", &[("hotkey", &hotkey)]),
+        _ => tr("start.hint_always").to_owned(),
     };
+    // The page's own words, in the interface language; the page is rebuilt when the language changes.
+    let words = json!({
+        "where_to": tr("start.where_to"),
+        "chips": [tr("start.chip_youtube"), tr("start.chip_flights"), tr("start.chip_hacker_news")],
+        "favorites": tr("start.favorites"),
+        "frequent": tr("start.frequent"),
+        "skipper": tr("mascot.idle"),
+    });
     let data = {
         let lib = shared.library.lock().unwrap();
-        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint})
+        json!({"favorites": lib.favorites.iter().take(24).collect::<Vec<_>>(), "frequent": lib.frequent(12), "hint": hint, "t": words})
     };
-    let html = include_str!("start.html").replace("__DATA__", &data.to_string().replace("</", "<\\/"));
+    let html = include_str!("start.html")
+        .replace("__LANG__", i18n::current().tag())
+        .replace("__TITLE__", tr("start.title"))
+        .replace("__DATA__", &data.to_string().replace("</", "<\\/"));
     wry::http::Response::builder().header("Content-Type", "text/html; charset=utf-8").body(std::borrow::Cow::Owned(html.into_bytes())).unwrap()
 }
 
@@ -490,7 +508,7 @@ pub fn fmt_count(n: usize) -> String {
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
+            out.push(i18n::thousands());
         }
         out.push(c);
     }
@@ -505,62 +523,124 @@ pub fn color_scheme(name: &str) -> ColorScheme {
     }
 }
 
-/// The menu bar. Items with a key equivalent work wherever focus is, the page included.
-fn menu() -> Vec<MenuItem<Ui>> {
+/// The menu bar, in the interface language. Items with a key equivalent work wherever focus is, the
+/// page included. Each item keeps one id whatever its title says; the menu a title belongs to is
+/// named in English here and shown in the language by `rune_label`. After the language changes
+/// the app sets this menu again (`apply_language`).
+pub fn menu() -> Vec<MenuItem<Ui>> {
     let key = |s: &str| s.parse().expect("valid shortcut");
-    let item = |menu: &str, title: &str, shortcut: Option<&str>, f: fn(&mut Ui, &mut Tx)| {
-        let it = MenuItem::new(title, f).id(title).menu(menu);
+    let item = |menu: &str, id: &str, title: &str, shortcut: Option<&str>, f: fn(&mut Ui, &mut Tx)| {
+        let it = MenuItem::new(title, f).id(id).menu(menu);
         match shortcut {
             Some(s) => it.key_equivalent(key(s)),
             None => it,
         }
     };
     let mut items = vec![
-        MenuItem::about("About Hail", |ui: &mut Ui, tx| ui.open_settings(Some(settings::Pane::Updates), tx)).id("about"),
-        MenuItem::new("Settings…", |ui: &mut Ui, tx| ui.open_settings(None, tx)).id("settings").key_equivalent(key("cmd+comma")),
-        MenuItem::new("Check for Updates…", |ui: &mut Ui, tx| {
+        MenuItem::about(tr("menu.about"), |ui: &mut Ui, tx| ui.open_settings(Some(settings::Pane::Updates), tx)).id("about"),
+        MenuItem::new(tr("menu.settings"), |ui: &mut Ui, tx| ui.open_settings(None, tx)).id("settings").key_equivalent(key("cmd+comma")),
+        MenuItem::new(tr("menu.check_updates"), |ui: &mut Ui, tx| {
             ui.open_settings(Some(settings::Pane::Updates), tx);
             ui.check_updates(true);
         })
         .id("check-update"),
-        item("File", "New Tab", Some("cmd+t"), |ui, tx| ui.open_tab(None, true, tx)),
-        item("File", "Open Location…", Some("cmd+l"), |ui, tx| ui.focus_address(tx)),
+        item("File", "new-tab", tr("menu.new_tab"), Some("cmd+t"), |ui, tx| ui.open_tab(None, true, tx)),
+        item("File", "open-location", tr("menu.open_location"), Some("cmd+l"), |ui, tx| ui.focus_address(tx)),
         MenuItem::separator().menu("File"),
         // ⌘W closes Settings when it's the window in front, a tab otherwise. Menu actions run on the
         // main window's runtime, so Settings tracks its own focus.
-        item("File", "Close Tab", Some("cmd+w"), |ui, _| match (&ui.settings.window, ui.settings.focused) {
+        item("File", "close-tab", tr("menu.close_tab"), Some("cmd+w"), |ui, _| match (&ui.settings.window, ui.settings.focused) {
             (Some(w), true) => w.close(),
             _ => ui.close(ui.active),
         }),
-        item("View", "Toggle Sidebar", Some("cmd+shift+l"), |ui, tx| {
+        item("View", "toggle-sidebar", tr("menu.toggle_sidebar"), Some("cmd+shift+l"), |ui, tx| {
             let v = !ui.prefs.sidebar;
             ui.set_pref("sidebar", json!(v), tx);
         }),
-        item("View", "Toggle Assistant Panel", Some("cmd+shift+a"), |ui, tx| ui.toggle_panel(tx)),
+        item("View", "toggle-assistant", tr("menu.toggle_assistant"), Some("cmd+shift+a"), |ui, tx| ui.toggle_panel(tx)),
         MenuItem::separator().menu("View"),
-        item("View", "Reload Page", Some("cmd+r"), |ui, _| ui.reload()),
+        item("View", "reload", tr("menu.reload"), Some("cmd+r"), |ui, _| ui.reload()),
         MenuItem::separator().menu("View"),
-        item("View", "Actual Size", Some("cmd+0"), |ui, _| ui.zoom(0)),
-        item("View", "Zoom In", Some("cmd+equal"), |ui, _| ui.zoom(1)),
-        item("View", "Zoom Out", Some("cmd+minus"), |ui, _| ui.zoom(-1)),
-        item("History", "Back", Some("cmd+bracketleft"), |ui, _| ui.back()),
-        item("History", "Forward", Some("cmd+bracketright"), |ui, _| ui.forward()),
-        item("History", "Start Page", Some("cmd+shift+h"), |ui, _| ui.load(START)),
+        item("View", "actual-size", tr("menu.actual_size"), Some("cmd+0"), |ui, _| ui.zoom(0)),
+        item("View", "zoom-in", tr("menu.zoom_in"), Some("cmd+equal"), |ui, _| ui.zoom(1)),
+        item("View", "zoom-out", tr("menu.zoom_out"), Some("cmd+minus"), |ui, _| ui.zoom(-1)),
+        item("History", "back", tr("menu.back"), Some("cmd+bracketleft"), |ui, _| ui.back()),
+        item("History", "forward", tr("menu.forward"), Some("cmd+bracketright"), |ui, _| ui.forward()),
+        item("History", "start-page", tr("menu.start_page"), Some("cmd+shift+h"), |ui, _| ui.load(START)),
         MenuItem::separator().menu("History"),
-        item("History", "Add to Favorites", Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
-        item("Voice", "Start or Stop Listening", Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
+        item("History", "add-favorite", tr("menu.add_favorite"), Some("cmd+d"), |ui, tx| ui.toggle_favorite(tx)),
+        item("Voice", "listen", tr("menu.listen"), Some("cmd+shift+m"), |ui, _| ui.toggle_from_menu()),
         MenuItem::separator().menu("Window"),
-        item("Window", "Show Next Tab", Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len().max(1))),
-        item("Window", "Show Previous Tab", Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len().max(1) - 1) % ui.tabs.len().max(1))),
+        item("Window", "next-tab", tr("menu.next_tab"), Some("ctrl+tab"), |ui, _| ui.select((ui.active + 1) % ui.tabs.len().max(1))),
+        item("Window", "prev-tab", tr("menu.prev_tab"), Some("ctrl+shift+tab"), |ui, _| ui.select((ui.active + ui.tabs.len().max(1) - 1) % ui.tabs.len().max(1))),
     ];
     let tabs = (1..=9).map(|n| {
-        let title = if n == 9 { "Last Tab".to_owned() } else { format!("Tab {n}") };
-        MenuItem::with_action(title.clone(), move |ui: &mut Ui, _| ui.select(if n == 9 { ui.tabs.len().saturating_sub(1) } else { n - 1 }))
-            .id(title)
+        let title = if n == 9 { tr("menu.last_tab").to_owned() } else { tr_with("menu.tab_n", &[("n", &n)]) };
+        MenuItem::with_action(title, move |ui: &mut Ui, _| ui.select(if n == 9 { ui.tabs.len().saturating_sub(1) } else { n - 1 }))
+            .id(format!("tab-{n}"))
             .key_equivalent(key(&format!("cmd+{n}")))
     });
-    items.push(MenuItem::submenu("Select Tab", tabs).id("select-tab").menu("Window"));
+    items.push(MenuItem::submenu(tr("menu.select_tab"), tabs).id("select-tab").menu("Window"));
     items
+}
+
+/// Rune's own words (the text field menu, the menu bar's standard items, the names of the menus)
+/// in the interface language. Rune asks each time it shows one, so this follows a language change.
+fn rune_label(label: rune::Label<'_>) -> Option<String> {
+    use rune::Label as L;
+    Some(match label {
+        L::Cut => tr("rune.cut").into(),
+        L::Copy => tr("rune.copy").into(),
+        L::Paste => tr("rune.paste").into(),
+        L::SelectAll => tr("rune.select_all").into(),
+        L::Undo => tr("rune.undo").into(),
+        L::Redo => tr("rune.redo").into(),
+        L::LearnSpelling => tr("rune.learn_spelling").into(),
+        L::NoGuesses => tr("rune.no_guesses").into(),
+        L::Spellcheck => tr("rune.spellcheck").into(),
+        L::SpellcheckLanguages => tr("rune.spellcheck_languages").into(),
+        L::Minimize => tr("rune.minimize").into(),
+        L::Zoom => tr("rune.zoom").into(),
+        L::Close => tr("rune.close").into(),
+        L::BringAllToFront => tr("rune.bring_all_to_front").into(),
+        L::StartDictation => tr("rune.start_dictation").into(),
+        L::EmojiAndSymbols => tr("rune.emoji_and_symbols").into(),
+        L::About(app) => tr_with("rune.about", &[("app", &app)]),
+        L::Services => tr("rune.services").into(),
+        L::Hide(app) => tr_with("rune.hide", &[("app", &app)]),
+        L::HideOthers => tr("rune.hide_others").into(),
+        L::ShowAll => tr("rune.show_all").into(),
+        L::Quit(app) => tr_with("rune.quit", &[("app", &app)]),
+        L::OpenLink => tr("rune.open_link").into(),
+        L::CopyLink => tr("rune.copy_link").into(),
+        L::Clear => tr("rune.clear").into(),
+        L::Menu(name) => match name {
+            "File" => tr("menu.file"),
+            "Edit" => tr("menu.edit"),
+            "View" => tr("menu.view"),
+            "History" => tr("menu.history"),
+            "Voice" => tr("menu.voice"),
+            "Window" => tr("menu.window"),
+            _ => return None,
+        }
+        .into(),
+        _ => return None,
+    })
+}
+
+/// Makes `setting` (the `language` setting) the interface language: the texts the code looks up,
+/// and what Rune calls its own labels and spellcheck dictionaries.
+pub fn apply_language(setting: &str) {
+    let lang = i18n::apply(setting);
+    rune::labels::set_locale(lang.tag());
+}
+
+/// Puts the menu bar in the language again (Rune takes the names of its menus and standard items at
+/// each `set_menu`).
+pub fn refresh_menu(app: &AppHandle<Ui>) {
+    if let Err(e) = app.set_menu(menu()) {
+        eprintln!("[menu] couldn't update the menu: {e:?}");
+    }
 }
 
 fn main() {
@@ -595,6 +675,9 @@ fn main() {
     rune::prewarm_gpu();
 
     let config = Config::load();
+    // Before the menu is built: its titles are looked up now.
+    apply_language(&config.language);
+    rune::set_labels(rune_label);
     let scheme = color_scheme(&config.theme);
     let library = Arc::new(Mutex::new(Library::load()));
     {
@@ -690,7 +773,7 @@ fn main() {
         if let Some(app) = shared.app.get() {
             app.update(move |ui, tx| {
                 if let Some(e) = &mic_error {
-                    ui.set_status(format!("Microphone unavailable: {e}"), Kind::Error, tx);
+                    ui.set_status(tr_with("mic.unavailable", &[("error", e)]), Kind::Error, tx);
                 }
                 ui.mic_error = mic_error;
                 let mut urls = urls;
@@ -742,6 +825,49 @@ mod tests {
         assert_eq!(super::command_link("vb://command/?q=Open%20YouTube").as_deref(), Some("Open YouTube"));
         assert_eq!(super::command_link("vb://start/"), None);
         assert_eq!(super::command_link("https://command/?q=x"), None);
+    }
+
+    #[test]
+    fn the_listening_commands_work_in_both_languages_whatever_the_window_speaks() {
+        for (said, local) in [("Stop listening", "pause"), ("Parar de ouvir.", "pause"), ("Voltar a ouvir", "resume"), ("Start listening!", "resume"), ("Cancelar", "cancel"), ("never mind", "cancel")] {
+            let got = match super::local_command(said) {
+                Some(super::Local::Pause) => "pause",
+                Some(super::Local::Resume) => "resume",
+                Some(super::Local::Cancel) => "cancel",
+                None => "none",
+            };
+            assert_eq!(got, local, "{said}");
+        }
+        assert!(super::local_command("abrir o YouTube").is_none());
+    }
+
+    #[test]
+    fn rune_names_its_own_labels_and_our_menus_in_the_interface_language() {
+        use rune::Label;
+        crate::i18n::apply("pt");
+        assert_eq!(super::rune_label(Label::Menu("File")).as_deref(), Some("Arquivo"));
+        assert_eq!(super::rune_label(Label::Menu("Window")).as_deref(), Some("Janela"));
+        assert_eq!(super::rune_label(Label::Paste).as_deref(), Some("Colar"));
+        assert_eq!(super::rune_label(Label::Quit("Hail")).as_deref(), Some("Encerrar Hail"));
+        assert_eq!(super::rune_label(Label::Menu("Something else")), None, "a menu we don't know keeps its own name");
+        crate::i18n::apply("en");
+        assert_eq!(super::rune_label(Label::Menu("File")).as_deref(), Some("File"));
+        assert_eq!(super::rune_label(Label::Quit("Hail")).as_deref(), Some("Quit Hail"));
+    }
+
+    #[test]
+    fn the_start_page_is_built_in_the_interface_language() {
+        let page = |lang: &str| {
+            crate::i18n::apply(lang);
+            let ui = crate::ui::Ui::headless();
+            String::from_utf8(super::start_page(&ui.shared).into_body().into_owned()).unwrap()
+        };
+        let en = page("en");
+        assert!(en.contains("<html lang=\"en\">") && en.contains("<title>Start Page</title>") && en.contains("Where to?") && en.contains("Open YouTube"), "{en}");
+        let pt = page("pt");
+        assert!(pt.contains("<html lang=\"pt-BR\">") && pt.contains("<title>Página Inicial</title>") && pt.contains("Para onde?") && pt.contains("Abrir o YouTube"), "{pt}");
+        assert!(!pt.contains("__") && !pt.contains("Where to?"), "everything the page says came from the catalog");
+        crate::i18n::apply("en");
     }
 
     #[test]

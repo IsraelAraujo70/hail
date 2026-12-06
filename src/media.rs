@@ -17,20 +17,13 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{tkey, tr, tr_with};
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
     Camera,
     Microphone,
-}
-
-impl Device {
-    pub fn name(self) -> &'static str {
-        match self {
-            Device::Camera => "camera",
-            Device::Microphone => "microphone",
-        }
-    }
 }
 
 /// The devices a WebKit request is for (`WKMediaCaptureType`: 0 camera, 1 microphone, 2 both). A
@@ -125,35 +118,44 @@ pub fn page_of(site: &str) -> &str {
 /// "https://meet.google.com" → "meet.google.com"; "http://localhost:8765" → "localhost:8765".
 pub fn host(origin: &str) -> &str {
     let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
-    if rest.is_empty() { "this page" } else { rest }
+    if rest.is_empty() { tr("media.this_page") } else { rest }
 }
 
 /// A site key as people read it: "meet.google.com", or "meet.google.com (on evil.example)".
 pub fn display(site: &str) -> String {
     match site.split_once(" in ") {
-        Some((frame, page)) => format!("{} (on {})", host(frame), host(page)),
+        Some((frame, page)) => tr_with("media.frame_on", &[("frame", &host(frame)), ("page", &host(page))]),
         None => host(site).to_owned(),
     }
 }
 
-/// "camera and microphone".
-fn names(devices: &[Device]) -> String {
-    devices.iter().map(|d| d.name()).collect::<Vec<_>>().join(" and ")
+/// Which of the two devices a request is for. Each sentence about them has its own text per
+/// combination, because "your camera" and "your microphone" agree differently in other languages.
+fn pick(camera: bool, microphone: bool, both: &'static str, only_camera: &'static str, only_microphone: &'static str) -> &'static str {
+    match (camera, microphone) {
+        (true, false) => only_camera,
+        (false, true) => only_microphone,
+        // Both, or (never asked) neither.
+        _ => both,
+    }
 }
 
 /// The prompt's question, "Allow meet.google.com to use your camera and microphone?".
 pub fn question(site: &str, devices: &[Device]) -> String {
-    format!("Allow {} to use your {}?", display(site), names(devices))
+    let (camera, microphone) = (devices.contains(&Device::Camera), devices.contains(&Device::Microphone));
+    let key = pick(camera, microphone, tkey("media.question_both"), tkey("media.question_camera"), tkey("media.question_microphone"));
+    tr_with(key, &[("site", &display(site))])
 }
 
 /// "Camera: Allowed · Microphone: Not allowed", for Settings → Websites.
 pub fn summary(saved: &BTreeMap<Device, bool>) -> String {
-    let parts: Vec<String> = saved
+    let parts: Vec<&str> = saved
         .iter()
-        .map(|(d, allow)| {
-            let mut name = d.name().to_owned();
-            name[..1].make_ascii_uppercase();
-            format!("{name}: {}", if *allow { "Allowed" } else { "Not allowed" })
+        .map(|(d, allow)| match (d, allow) {
+            (Device::Camera, true) => tr("media.camera_allowed"),
+            (Device::Camera, false) => tr("media.camera_refused"),
+            (Device::Microphone, true) => tr("media.microphone_allowed"),
+            (Device::Microphone, false) => tr("media.microphone_refused"),
         })
         .collect();
     parts.join(" · ")
@@ -171,10 +173,12 @@ impl Capture {
         self.camera || self.microphone
     }
 
-    /// "camera and microphone", "camera" or "microphone", for the indicator and the status.
-    pub fn what(self) -> String {
-        let held: Vec<Device> = [(self.camera, Device::Camera), (self.microphone, Device::Microphone)].into_iter().filter(|(on, _)| *on).map(|(_, d)| d).collect();
-        names(&held)
+    /// What the indicator says: "meet.google.com is using your camera and microphone", with
+    /// "(in another tab)" when it isn't the tab in front.
+    pub fn using(self, site: &str, elsewhere: bool) -> String {
+        let key = pick(self.camera, self.microphone, tkey("media.using_both"), tkey("media.using_camera"), tkey("media.using_microphone"));
+        let tip = tr_with(key, &[("site", &site)]);
+        if elsewhere { format!("{tip} {}", tr("media.elsewhere")) } else { tip }
     }
 }
 
@@ -322,9 +326,9 @@ mod mac {
 
     fn ask(question: &str) -> Option<bool> {
         let alert = MessageDialog::info(question)
-            .detail("You can change this in Settings → Websites.")
-            .button(MessageButton::default_action("Don't Allow"))
-            .button(MessageButton::new("Allow"));
+            .detail(crate::i18n::tr("media.change_in_settings"))
+            .button(MessageButton::default_action(crate::i18n::tr("media.dont_allow")))
+            .button(MessageButton::new(crate::i18n::tr("media.allow")));
         match alert.try_show() {
             MessageResult::Clicked(i) => Some(i == 1),
             MessageResult::Dismissed => Some(false),
@@ -521,8 +525,13 @@ mod tests {
         assert_eq!(origin("vb", "start", 0), None);
         assert_eq!(question("http://localhost:8765", &[Microphone]), "Allow localhost:8765 to use your microphone?");
         assert_eq!(summary(&BTreeMap::from([(Camera, true), (Microphone, false)])), "Camera: Allowed · Microphone: Not allowed");
-        assert_eq!(Capture { camera: true, microphone: true }.what(), "camera and microphone");
-        assert_eq!(Capture { camera: false, microphone: true }.what(), "microphone");
+        assert_eq!(Capture { camera: true, microphone: true }.using("meet.google.com", true), "meet.google.com is using your camera and microphone (in another tab)");
+        assert_eq!(Capture { camera: false, microphone: true }.using("meet.google.com", false), "meet.google.com is using your microphone");
+        crate::i18n::apply("pt");
+        assert_eq!(Capture { camera: true, microphone: false }.using("meet.google.com", true), "meet.google.com está usando a sua câmera (em outra aba)");
+        assert_eq!(question("https://meet.google.com", &[Device::Camera, Device::Microphone]), "Permitir que meet.google.com use a sua câmera e o seu microfone?");
+        assert_eq!(summary(&BTreeMap::from([(Device::Camera, true), (Device::Microphone, false)])), "Câmera: permitida · Microfone: não permitido");
+        crate::i18n::apply("en");
         assert!(!Capture::default().any());
     }
 

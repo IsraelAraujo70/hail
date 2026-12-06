@@ -75,6 +75,7 @@ When a partial code matches several titles, it asks instead of guessing and leav
 - **Start Page** with your Favorites and the sites you visit most. The address bar suggests from history and favorites.
 - **Import from Chrome** (Settings → Import): bookmarks, history, saved passwords (into the Keychain) and sign-ins (cookies), from any Chrome profile. macOS asks once before the app can read "Chrome Safe Storage".
 - **Appearance**: follow the system, or always light or dark, with the macOS accent colors.
+- **Language**: the interface (menus, toolbar, sidebar, assistant panel, Settings, Start Page) is in English or Português (Brasil). It follows the macOS language by default; Settings → General → Language picks one, and the window changes at once. The assistant keeps answering in the language you speak. Every word of the interface lives in one catalog, `src/i18n/en.rs` and `src/i18n/pt.rs`, looked up with `tr("key")`; `cargo test` fails on a key missing in either language or never used, and `scripts/i18n-audit.py` lists any string passed to the UI that isn't in the catalog yet.
 
 ## How it works
 
