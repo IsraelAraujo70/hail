@@ -106,6 +106,31 @@ impl OpenAiCompat {
             _ => Err(format!("unexpected response: {v}")),
         }
     }
+
+    /// Plain text `/chat/completions` turn without tool calling.
+    pub fn text_completion(&self, model: &str, system: &str, user: &str, extra: Value) -> Result<String, String> {
+        let mut body = json!({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": 300,
+            "temperature": 0.1,
+        });
+        body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+        let resp = self
+            .agent
+            .post(format!("{}/chat/completions", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(&body)
+            .map_err(|e| e.to_string())?;
+        let v = self.check(resp)?;
+        match v["choices"][0]["message"]["content"].as_str() {
+            Some(text) => Ok(text.trim().to_owned()),
+            None => Err(format!("unexpected response: {v}")),
+        }
+    }
 }
 
 struct OpenRouterChat(OpenAiCompat);
@@ -118,6 +143,14 @@ impl ChatProvider for OpenRouterChat {
             "provider": { "sort": "throughput" },
         });
         self.0.chat_completion(model, messages, tools, extra)
+    }
+
+    fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
+        let extra = json!({
+            "reasoning": { "enabled": false },
+            "provider": { "sort": "throughput" },
+        });
+        self.0.text_completion(model, system, user, extra)
     }
 }
 
@@ -151,5 +184,56 @@ impl SpeechProvider for OpenRouterSpeech {
             .map_err(|e| e.to_string())?;
         let v = self.http.check(resp)?;
         Ok(v["text"].as_str().unwrap_or_default().trim().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn text_completion_omits_tools_and_returns_trimmed_content() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let len = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&buf[header_end..header_end + len]).unwrap();
+            assert!(body.get("tools").is_none(), "text completion must not send tools");
+            assert!(body.get("tool_choice").is_none(), "text completion must not force tool_choice");
+            assert_eq!(body["messages"][0]["role"], "system");
+            assert_eq!(body["messages"][1]["content"], "abre mayo");
+            let reply = json!({"choices": [{"message": {"role": "assistant", "content": "  Abre o Gmail.  "}}]}).to_string();
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let chat = OpenRouterChat(OpenAiCompat::new(&format!("http://{addr}"), "test-key", "OpenRouter"));
+        let out = chat.complete_text("deepseek/deepseek-v4.1-flash", "Clean up", "abre mayo").unwrap();
+        assert_eq!(out, "Abre o Gmail.");
+        server.join().unwrap();
     }
 }

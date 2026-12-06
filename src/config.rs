@@ -31,6 +31,12 @@ pub struct Config {
     /// Provider of speech to text, chosen independently of the assistant's.
     pub voice_provider: String,
     pub voice_model: String,
+    /// Skip silence and background noise before sending audio to transcription.
+    pub voice_silence_filter: bool,
+    /// Strip filler words ("um", "uh", "éé", "tipo", …) from raw transcripts.
+    pub voice_remove_fillers: bool,
+    /// Optional lightweight AI cleanup pass on transcripts using the assistant provider.
+    pub voice_ai_cleanup: bool,
     /// What each provider needs, by provider id then setting name: `{"openrouter": {"key": "…"}}`.
     pub providers: BTreeMap<String, BTreeMap<String, String>>,
     /// The OpenRouter key from before `providers` existed; read once, moved by `normalize`, never written.
@@ -91,6 +97,9 @@ impl Default for Config {
             model: providers::default_chat_model(providers::DEFAULT_PROVIDER).into(),
             voice_provider: providers::DEFAULT_PROVIDER.into(),
             voice_model: providers::default_speech_model(providers::DEFAULT_PROVIDER).into(),
+            voice_silence_filter: true,
+            voice_remove_fillers: true,
+            voice_ai_cleanup: false,
             providers: BTreeMap::new(),
             legacy_key: String::new(),
             instructions: String::new(),
@@ -128,7 +137,7 @@ impl Config {
 
     pub fn load() -> Self {
         let mut c: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let migrating = !c.legacy_key.is_empty();
+        let migrating = !c.legacy_key.is_empty() || c.voice_provider == "antigravity";
         Self::normalize(&mut c);
         if migrating {
             // Rewrite the file now so the old top-level key doesn't linger next to the new place.
@@ -156,8 +165,21 @@ impl Config {
             self.agent_provider = providers::DEFAULT_PROVIDER.into();
             self.model.clear();
         }
+        if self.voice_provider == "antigravity" {
+            self.voice_provider = providers::local_speech::PROVIDER.id.into();
+        }
         if providers::get(&self.voice_provider).is_none_or(|p| p.speech.is_none()) {
             self.voice_provider = providers::DEFAULT_PROVIDER.into();
+            self.voice_model.clear();
+        }
+        // If voice_provider was migrated (or loaded without a voice_model field, picking up
+        // Config::default()'s OpenRouter model), replace a model belonging to another provider.
+        let model_from_other_speech_provider = providers::REGISTRY
+            .iter()
+            .filter(|p| p.id != self.voice_provider)
+            .filter_map(|p| p.speech.as_ref())
+            .any(|s| s.default_model == self.voice_model || s.models.iter().any(|m| m.id == self.voice_model));
+        if model_from_other_speech_provider {
             self.voice_model.clear();
         }
         if self.model.is_empty() {
@@ -246,6 +268,9 @@ impl Config {
                     self.voice_model = if m.is_empty() { providers::default_speech_model(&self.voice_provider).into() } else { m };
                 }
             }
+            "voice_silence_filter" if b.is_some() => self.voice_silence_filter = b.unwrap(),
+            "voice_remove_fillers" if b.is_some() => self.voice_remove_fillers = b.unwrap(),
+            "voice_ai_cleanup" if b.is_some() => self.voice_ai_cleanup = b.unwrap(),
             // {"provider": "openrouter", "name": "key", "value": "…"}: an empty value changes nothing.
             "provider_setting" => {
                 let field = |k: &str| value[k].as_str().map(str::trim).unwrap_or_default();
@@ -380,5 +405,54 @@ mod tests {
         assert!(c.providers.is_empty());
         let c = parse(r#"{"agent_provider":"gone","model":"x/y","voice_provider":"gone","voice_model":"z"}"#);
         assert_eq!((c.agent_provider.as_str(), c.model.as_str(), c.voice_model.as_str()), ("openrouter", "deepseek/deepseek-v4.1-flash", "moondream/parakeet-ultra"));
+    }
+
+    #[test]
+    fn antigravity_voice_provider_migrates_transparently_to_local() {
+        let omitted = parse(r#"{"voice_provider":"antigravity"}"#);
+        assert_eq!(omitted.voice_provider, "local");
+        assert_eq!(omitted.voice_model, providers::local_speech::DEFAULT_MODEL);
+
+        let c = parse(r#"{"voice_provider":"antigravity","voice_model":""}"#);
+        assert_eq!(c.voice_provider, "local");
+        assert_eq!(c.voice_model, providers::local_speech::DEFAULT_MODEL);
+
+        let preserved = parse(r#"{"voice_provider":"antigravity","voice_model":"handy-computer/whisper-medium-gguf"}"#);
+        assert_eq!(preserved.voice_provider, "local");
+        assert_eq!(preserved.voice_model, "handy-computer/whisper-medium-gguf");
+
+        let custom = parse(r#"{"voice_provider":"antigravity","voice_model":"/tmp/custom.gguf"}"#);
+        assert_eq!(custom.voice_provider, "local");
+        assert_eq!(custom.voice_model, "/tmp/custom.gguf");
+
+        // Antigravity cannot be selected as voice_provider and Local cannot be selected as agent_provider.
+        let mut live = Config::default();
+        live.set("voice_provider", &json!("antigravity"));
+        assert_eq!(live.voice_provider, "openrouter");
+        live.set("agent_provider", &json!("local"));
+        assert_eq!(live.agent_provider, "openrouter");
+    }
+
+    #[test]
+    fn voice_cleanup_toggles_have_sensible_defaults_and_accept_only_booleans() {
+        let mut c = parse("{}");
+        assert!(c.voice_silence_filter);
+        assert!(c.voice_remove_fillers);
+        assert!(!c.voice_ai_cleanup);
+
+        c.set("voice_silence_filter", &json!(false));
+        c.set("voice_remove_fillers", &json!(false));
+        c.set("voice_ai_cleanup", &json!(true));
+        c.set("voice_silence_filter", &json!("yes"));
+        c.set("voice_remove_fillers", &json!(1));
+        c.set("voice_ai_cleanup", &json!("no"));
+        assert!(!c.voice_silence_filter);
+        assert!(!c.voice_remove_fillers);
+        assert!(c.voice_ai_cleanup);
+
+        let saved = serde_json::to_value(&c).unwrap();
+        assert_eq!(saved["voice_silence_filter"], false);
+        assert_eq!(saved["voice_remove_fillers"], false);
+        assert_eq!(saved["voice_ai_cleanup"], true);
     }
 }

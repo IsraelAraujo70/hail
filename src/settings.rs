@@ -216,6 +216,16 @@ pub struct SettingsUi {
     pub bw_unlock_id: Option<String>,
     pub bw_unlock_password: TextEdit,
     pub bw_unlock_error: Option<String>,
+    /// Voice pane (Local provider): model browser filter/sort, "Use existing" path, cached install
+    /// state, active downloads (id -> 0..100%), active test, and status feedback.
+    pub local_search: TextEdit,
+    pub local_lang: String,
+    pub local_sort: providers::local_speech::ModelSort,
+    pub local_existing: TextEdit,
+    pub local_installed: HashSet<String>,
+    pub local_downloading: HashMap<String, u8>,
+    pub local_testing: Option<String>,
+    pub local_status: Option<(bool, String)>,
 }
 
 /// A skill's fields while you edit it in Settings (`SettingsUi::skill_edit` names the skill).
@@ -256,6 +266,16 @@ impl SettingsUi {
         self.edit_error = None;
         self.clearing = false;
         self.clear_bw_secrets();
+        self.local_search = TextEdit::new("");
+        self.local_lang = "all".into();
+        self.local_sort = providers::local_speech::ModelSort::Recommended;
+        self.local_existing = if prefs.voice_provider == providers::local_speech::PROVIDER.id && providers::local_speech::catalog_entry(&prefs.voice_model).is_none() {
+            TextEdit::new(prefs.voice_model.clone())
+        } else {
+            TextEdit::new("")
+        };
+        self.local_installed = providers::local_speech::installed_model_ids();
+        self.local_status = None;
         if self.icon.is_none() {
             self.icon = image::load_from_memory(include_bytes!("../packaging/AppIcon.png")).ok().map(|i| {
                 let i = image::imageops::resize(&i.into_rgba8(), 128, 128, image::imageops::FilterType::Lanczos3);
@@ -691,7 +711,18 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .child(row().key("title").h(28.0).w_full().center().window_drag().child(text(s.pane.name()).font(font(size::BODY, 600.0)).color(t.text)))
         .child(bar)
         .child(el().key("bar-sep").h(0.5).w_full().fill(t.sep))
-        .child(col().key("pane").w_full().px(28.0).pt(4.0).pb(24.0).items_center().child(col().key(format!("pane-body-{}", s.pane.id())).w_full().max_w(600.0).child(body)))
+        .child(
+            col()
+                .key("pane")
+                .w_full()
+                .max_h(580.0)
+                .scroll(ScrollSpec::default())
+                .px(28.0)
+                .pt(4.0)
+                .pb(24.0)
+                .items_center()
+                .child(col().key(format!("pane-body-{}", s.pane.id())).w_full().max_w(600.0).child(body)),
+        )
 }
 
 fn general(ui: &Ui, t: &Theme) -> El {
@@ -824,13 +855,341 @@ fn voice(ui: &Ui, t: &Theme) -> El {
                 })
                 .child(text(if s.recording { tr("settings.shortcut_recording").to_owned() } else { crate::hotkey_label(&ui.prefs.hotkey) }).font(font(size::BODY, 500.0)).color(if s.recording { t.accent } else { t.text })),
         ));
-    col()
+    let cleanup_rows = vec![
+        setting(
+            t,
+            "silence-filter-row",
+            tr("settings.voice.silence_filter"),
+            Some(tr("settings.voice.silence_filter_caption")),
+            switch(t, "silence-filter-switch", ui.prefs.voice_silence_filter, |ui, tx| {
+                let v = !ui.prefs.voice_silence_filter;
+                ui.set_pref("voice_silence_filter", json!(v), tx);
+            })
+            .label(tr("settings.voice.silence_filter")),
+        ),
+        setting(
+            t,
+            "filler-words-row",
+            tr("settings.voice.remove_fillers"),
+            Some(tr("settings.voice.remove_fillers_caption")),
+            switch(t, "filler-words-switch", ui.prefs.voice_remove_fillers, |ui, tx| {
+                let v = !ui.prefs.voice_remove_fillers;
+                ui.set_pref("voice_remove_fillers", json!(v), tx);
+            })
+            .label(tr("settings.voice.remove_fillers")),
+        ),
+        setting(
+            t,
+            "ai-polish-row",
+            tr("settings.voice.ai_cleanup"),
+            Some(tr("settings.voice.ai_cleanup_caption")),
+            switch(t, "ai-polish-switch", ui.prefs.voice_ai_cleanup, |ui, tx| {
+                let v = !ui.prefs.voice_ai_cleanup;
+                ui.set_pref("voice_ai_cleanup", json!(v), tx);
+            })
+            .label(tr("settings.voice.ai_cleanup")),
+        ),
+    ];
+    let mut out = col()
         .child(heading(t, tr("settings.mic.heading")))
         .child(group(t, "g-mic", rows))
         .child(el().h(12.0))
         .child(group(t, "g-shortcut", vec![shortcut_row]))
-        .child(heading(t, tr("settings.speech.heading")))
-        .child(group(t, "g-speech", backend_rows(ui, t, Backend::Speech)))
+        .child(heading(t, tr("settings.speech.heading")));
+    if ui.prefs.voice_provider == providers::local_speech::PROVIDER.id {
+        out = out.child(local_speech_section(ui, t));
+    } else {
+        out = out.child(group(t, "g-speech", backend_rows(ui, t, Backend::Speech)));
+    }
+    out.child(heading(t, tr("settings.voice.cleanup_heading")))
+        .child(group(t, "g-voice-cleanup", cleanup_rows))
+}
+
+fn model_slug(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+fn pill_badge(t: &Theme, key: String, title: &str, primary: bool) -> El {
+    el().key(key)
+        .h(17.0)
+        .px(6.0)
+        .radius(4.0)
+        .center()
+        .fill(if primary { t.accent } else { t.ctl })
+        .child(text(title).font(font(10.0, 500.0)).color(if primary { t.on_accent } else { t.text2 }))
+}
+
+/// Speech-to-text controls when the standalone Local (on-device) provider is selected:
+/// provider picker, T3 Code-style local model browser (search, language filter, sort, badges,
+/// Download / Use model / Test / Delete), and "Use existing" path input for `.gguf` files/folders.
+fn local_speech_section(ui: &Ui, t: &Theme) -> El {
+    use providers::local_speech::{self, ModelSort};
+
+    let s = &ui.settings;
+    let provider_row = provider_picker_row(ui, t, Backend::Speech);
+
+    let lang_options = [
+        ("all", tr("settings.local.lang_all")),
+        ("pt", tr("settings.local.lang_pt")),
+        ("en", tr("settings.local.lang_en")),
+        ("es", tr("settings.local.lang_es")),
+        ("fr", tr("settings.local.lang_fr")),
+        ("de", tr("settings.local.lang_de")),
+    ];
+    let current_lang_id = if s.local_lang.is_empty() { "all" } else { s.local_lang.as_str() };
+    let current_lang_label = lang_options.iter().find(|(id, _)| *id == current_lang_id).map_or(lang_options[0].1, |(_, l)| *l);
+    let lang_picker = popup(t, "local-lang", current_lang_label, move |ui, tx| {
+        let items: Vec<(String, String)> = lang_options.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())).collect();
+        let selected = if ui.settings.local_lang.is_empty() { "all" } else { ui.settings.local_lang.as_str() };
+        tx.popup_menu(PopupMenu::picker(items, selected), "local-lang", |ui: &mut Ui, picked, _| {
+            if let Some(id) = picked {
+                ui.settings.local_lang = id.to_owned();
+            }
+        });
+    });
+
+    let sort_options = [
+        (ModelSort::Recommended.id(), tr("settings.local.sort_recommended")),
+        (ModelSort::Speed.id(), tr("settings.local.sort_speed")),
+        (ModelSort::Size.id(), tr("settings.local.sort_size")),
+    ];
+    let current_sort_label = sort_options.iter().find(|(id, _)| *id == s.local_sort.id()).map_or(sort_options[0].1, |(_, l)| *l);
+    let sort_picker = popup(t, "local-sort", current_sort_label, move |ui, tx| {
+        let items: Vec<(String, String)> = sort_options.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())).collect();
+        tx.popup_menu(PopupMenu::picker(items, ui.settings.local_sort.id()), "local-sort", |ui: &mut Ui, picked, _| {
+            if let Some(id) = picked {
+                ui.settings.local_sort = ModelSort::from_id(id);
+            }
+        });
+    });
+
+    let filter_bar = row()
+        .key("local-filters")
+        .w_full()
+        .gap(8.0)
+        .pt(10.0)
+        .pb(8.0)
+        .center_y()
+        .child(
+            field(t, &s.local_search, "local-search", tr("settings.local.search"), 220.0)
+                .grow(1.0)
+                .min_w(140.0)
+                .on_edit(|ui: &mut Ui| &mut ui.settings.local_search),
+        )
+        .child(lang_picker)
+        .child(sort_picker);
+
+    let models = local_speech::filter_and_sort(&s.local_search.text, current_lang_id, s.local_sort);
+    let model_rows: Vec<El> = if models.is_empty() {
+        vec![col().key("local-models-empty").w_full().padding(18.0).center().child(label(tr("settings.local.no_models"), size::BODY, t.text2))]
+    } else {
+        models
+            .into_iter()
+            .map(|m| {
+                let slug = model_slug(m.id);
+                let active = ui.prefs.voice_model == m.id;
+                let installed = s.local_installed.contains(m.id);
+                let downloading = s.local_downloading.get(m.id).copied();
+                let testing = s.local_testing.as_deref() == Some(m.id);
+
+                let mut title_row = row()
+                    .key(format!("local-title-{slug}"))
+                    .gap(6.0)
+                    .center_y()
+                    .child(text(m.name).font(font(size::BODY, 500.0)).color(t.text));
+                if active {
+                    title_row = title_row.child(pill_badge(t, format!("local-b-act-{slug}"), tr("settings.local.badge_active"), true));
+                }
+                if m.recommended {
+                    title_row = title_row.child(pill_badge(t, format!("local-b-rec-{slug}"), tr("settings.local.badge_recommended"), false));
+                }
+                if m.faster_badge {
+                    title_row = title_row.child(pill_badge(t, format!("local-b-fast-{slug}"), tr("settings.local.badge_faster"), false));
+                }
+                if m.streaming {
+                    title_row = title_row.child(pill_badge(t, format!("local-b-stream-{slug}"), tr("settings.local.badge_streaming"), false));
+                }
+
+                let meta = format!("{} · {} · {}", local_speech::format_size(m.size), tr(m.speed.label_key()), tr(m.languages_summary));
+                let info = col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(title_row)
+                    .child(label(meta, size::CAPTION, t.text2).wrap())
+                    .child(label(tr(m.note), size::CAPTION, t.text3).wrap());
+
+                let mut actions = row().key(format!("local-act-{slug}")).gap(6.0).center_y();
+                if let Some(pct) = downloading {
+                    actions = actions.child(label(tr_with("settings.local.downloading", &[("pct", &pct)]), size::CAPTION, t.text2));
+                } else if installed {
+                    if !active {
+                        let id = m.id.to_owned();
+                        actions = actions.child(push_button(t, &format!("local-use-{slug}"), tr("settings.local.use_model"), true, move |ui, tx| {
+                            ui.set_pref("voice_model", json!(id), tx);
+                            ui.settings.local_status = None;
+                        }));
+                    }
+                    let (id_t, name_t) = (m.id.to_owned(), m.name.to_owned());
+                    actions = actions.child(
+                        push_button(
+                            t,
+                            &format!("local-test-{slug}"),
+                            if testing { tr("settings.local.testing") } else { tr("settings.local.test_model") },
+                            false,
+                            move |ui, _| start_local_test(ui, id_t.clone(), name_t.clone()),
+                        )
+                        .dim(if s.local_testing.is_some() { 0.5 } else { 1.0 }),
+                    );
+                    let (id_d, name_d) = (m.id.to_owned(), m.name.to_owned());
+                    actions = actions.child(
+                        el().key(format!("local-del-{slug}"))
+                            .role("button")
+                            .label(tr("settings.local.delete_model"))
+                            .help(tr("settings.local.delete_model"))
+                            .size(26.0, 26.0)
+                            .radius(6.0)
+                            .center()
+                            .hover(t.hover)
+                            .dim(if s.local_testing.is_some() { 0.5 } else { 1.0 })
+                            .on_press(move |ui: &mut Ui| delete_local_model(ui, &id_d, &name_d))
+                            .child(glyph(&icons::TRASH, 15.0, t.text2)),
+                    );
+                } else {
+                    let (id_dl, name_dl) = (m.id.to_owned(), m.name.to_owned());
+                    actions = actions.child(push_button(t, &format!("local-dl-{slug}"), tr("settings.local.download"), active, move |ui, _| {
+                        start_local_download(ui, id_dl.clone(), name_dl.clone());
+                    }));
+                }
+
+                row()
+                    .key(format!("local-model-{slug}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(info)
+                    .child(actions)
+            })
+            .collect()
+    };
+
+    let custom_active = local_speech::catalog_entry(&ui.prefs.voice_model).is_none();
+    let mut existing_controls = row()
+        .key("local-existing-controls")
+        .gap(6.0)
+        .center_y()
+        .child(
+            field(t, &s.local_existing, "local-existing-path", tr("settings.local.existing_placeholder"), 210.0)
+                .on_edit(|ui: &mut Ui| &mut ui.settings.local_existing)
+                .on_submit(|ui: &mut Ui, tx| apply_existing_local_path(ui, tx)),
+        )
+        .child(push_button(t, "local-existing-apply", tr("settings.local.existing_apply"), false, |ui, tx| {
+            apply_existing_local_path(ui, tx);
+        }));
+    if custom_active {
+        let spec = ui.prefs.voice_model.clone();
+        let testing = s.local_testing.as_deref() == Some(spec.as_str());
+        existing_controls = existing_controls.child(
+            push_button(
+                t,
+                "local-existing-test",
+                if testing { tr("settings.local.testing") } else { tr("settings.local.test_model") },
+                false,
+                move |ui, _| start_local_test(ui, spec.clone(), spec.clone()),
+            )
+            .dim(if s.local_testing.is_some() { 0.5 } else { 1.0 }),
+        );
+    }
+    let existing_row = setting(t, "local-existing-row", tr("settings.local.existing_title"), Some(tr("settings.local.existing_caption")), existing_controls);
+
+    let mut section = col()
+        .key("local-speech-section")
+        .w_full()
+        .child(group(t, "g-speech", vec![provider_row]))
+        .child(filter_bar)
+        .child(list_group(t, "g-local-models", model_rows, 230.0));
+    if let Some((ok, msg)) = &s.local_status {
+        section = section.child(label(msg.clone(), size::CAPTION, if *ok { t.green } else { t.red }).key("local-status").wrap().w_full().px(4.0).pt(6.0));
+    }
+    section.child(el().h(10.0)).child(group(t, "g-local-existing", vec![existing_row]))
+}
+
+fn start_local_download(ui: &mut Ui, id: String, name: String) {
+    if ui.settings.local_downloading.contains_key(&id) {
+        return;
+    }
+    ui.settings.local_downloading.insert(id.clone(), 0);
+    ui.settings.local_status = None;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let mut last_pct = 0u8;
+        let res = providers::local_speech::download_model_with_progress(&id, |done, total| {
+            let pct = if total > 0 { ((done.saturating_mul(100)) / total).min(100) as u8 } else { 0 };
+            if pct != last_pct {
+                last_pct = pct;
+                let id_p = id.clone();
+                shared.ui(move |ui, _| {
+                    ui.settings.local_downloading.insert(id_p, pct);
+                });
+            }
+        });
+        shared.ui(move |ui, _| {
+            ui.settings.local_downloading.remove(&id);
+            ui.settings.local_installed = providers::local_speech::installed_model_ids();
+            ui.settings.local_status = Some(match res {
+                Ok(_) => (true, tr_with("settings.local.status_downloaded", &[("name", &name)])),
+                Err(e) => (false, e),
+            });
+        });
+    });
+}
+
+fn start_local_test(ui: &mut Ui, spec: String, name: String) {
+    if ui.settings.local_testing.is_some() {
+        return;
+    }
+    ui.settings.local_testing = Some(spec.clone());
+    ui.settings.local_status = None;
+    let shared = ui.shared.clone();
+    std::thread::spawn(move || {
+        let res = providers::local_speech::test_model(&spec);
+        shared.ui(move |ui, _| {
+            ui.settings.local_testing = None;
+            ui.settings.local_status = Some(match res {
+                Ok(dur) => (true, tr_with("settings.local.status_tested", &[("name", &name), ("secs", &format!("{:.2}", dur.as_secs_f32()))])),
+                Err(e) => (false, e),
+            });
+        });
+    });
+}
+
+fn delete_local_model(ui: &mut Ui, id: &str, name: &str) {
+    if ui.settings.local_testing.is_some() {
+        return;
+    }
+    let res = providers::local_speech::delete_model(id);
+    ui.settings.local_installed = providers::local_speech::installed_model_ids();
+    ui.settings.local_status = Some(match res {
+        Ok(()) => (true, tr_with("settings.local.status_deleted", &[("name", &name)])),
+        Err(e) => (false, e),
+    });
+}
+
+fn apply_existing_local_path(ui: &mut Ui, tx: &mut Tx) {
+    let raw = ui.settings.local_existing.text.trim().to_owned();
+    match providers::local_speech::resolve_existing_path(&raw) {
+        Ok(resolved) => {
+            let path_str = resolved.to_string_lossy().into_owned();
+            ui.settings.local_existing = TextEdit::new(path_str.clone());
+            ui.set_pref("voice_model", json!(path_str), tx);
+            ui.settings.local_status = Some((true, tr_with("settings.local.status_existing_set", &[("path", &path_str)])));
+        }
+        Err(e) => {
+            ui.settings.local_status = Some((false, e));
+        }
+    }
 }
 
 fn assistant(ui: &Ui, t: &Theme) -> El {
@@ -1100,13 +1459,11 @@ fn save_skill(ui: &mut Ui) {
     }
 }
 
-/// A backend's rows, drawn from the provider registry: the provider, its model (curated list plus
-/// "Other…" for any ID) and what the provider needs from the user (a key, saved or to type).
-fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
-    let s = &ui.settings;
+/// The provider pop-up row shared by standard backends and the standalone Local speech section.
+fn provider_picker_row(ui: &Ui, t: &Theme, b: Backend) -> El {
     let i = b.index();
-    let (provider_id, model) = b.current(&ui.prefs);
-    let Some(provider) = providers::get(provider_id) else { return Vec::new() };
+    let (provider_id, _) = b.current(&ui.prefs);
+    let Some(provider) = providers::get(provider_id) else { return el() };
     let prefix = ["a", "v"][i];
     let pick_provider = popup(t, &format!("{prefix}-prov"), provider.name, move |ui, tx| {
         let items: Vec<(String, String)> = providers::REGISTRY.iter().filter(|p| b.models(p).is_some()).map(|p| (p.id.to_owned(), p.name.to_owned())).collect();
@@ -1116,11 +1473,26 @@ fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
                 ui.settings.custom[b.index()] = false;
                 ui.set_pref(b.provider_pref(), json!(id), tx);
                 ui.settings.model_ids[b.index()] = TextEdit::new(b.current(&ui.prefs).1);
+                if b == Backend::Speech && id == providers::local_speech::PROVIDER.id {
+                    ui.settings.local_installed = providers::local_speech::installed_model_ids();
+                    ui.settings.local_existing = TextEdit::new("");
+                    ui.settings.local_status = None;
+                }
             }
         });
     });
-    let mut rows = Vec::new();
-    rows.push(setting(t, &format!("{prefix}-prov-row"), tr("settings.provider"), None, pick_provider));
+    setting(t, &format!("{prefix}-prov-row"), tr("settings.provider"), None, pick_provider)
+}
+
+/// A backend's rows, drawn from the provider registry: the provider, its model (curated list plus
+/// "Other…" for any ID) and what the provider needs from the user (a key, saved or to type).
+fn backend_rows(ui: &Ui, t: &Theme, b: Backend) -> Vec<El> {
+    let s = &ui.settings;
+    let i = b.index();
+    let (provider_id, model) = b.current(&ui.prefs);
+    let Some(provider) = providers::get(provider_id) else { return Vec::new() };
+    let prefix = ["a", "v"][i];
+    let mut rows = vec![provider_picker_row(ui, t, b)];
     let models = b.models(provider).unwrap_or(&[]);
     let known = models.iter().find(|m| m.id == model && !s.custom[i]);
     let pick_model = popup(t, &format!("{prefix}-pick"), known.map_or(tr("settings.model_other"), |m| m.name), move |ui, tx| {
@@ -2622,7 +2994,7 @@ mod tests {
         ui.settings.pane = pane;
         let empty = is_empty_hail(&ui.prefs, &ui.shared.library);
         ui.settings.prepare(&ui.prefs.clone(), empty);
-        let mut rt = rune::Runtime::new(ui, view, (700.0, 640.0), rune::Env::new(true, 1.0));
+        let mut rt = rune::Runtime::new(ui, view, (700.0, 680.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt
     }
@@ -3068,7 +3440,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_antigravity_uses_acp_and_local_speech_without_api_key() {
+    fn switching_to_antigravity_is_chat_only_and_local_is_standalone_speech_provider() {
         let mut r = rt(Pane::Assistant);
         r.click("a-prov");
         r.frame(0.1);
@@ -3082,10 +3454,133 @@ mod tests {
         r.frame(0.3);
         r.click("v-prov");
         r.frame(0.4);
-        r.resolve_popup(Some("antigravity")).unwrap();
+        assert!(r.resolve_popup(Some("antigravity")).is_err(), "Antigravity must not be offered as a speech provider");
+        r.resolve_popup(Some("local")).unwrap();
         r.frame(0.5);
-        assert_eq!(r.state.prefs.voice_provider, "antigravity");
-        assert_eq!(r.state.prefs.voice_model, "handy-computer/parakeet-unified-en-0.6b-gguf");
+        assert_eq!(r.state.prefs.voice_provider, "local");
+        assert_eq!(r.state.prefs.voice_model, providers::local_speech::DEFAULT_MODEL);
+        assert!(r.find("v-cred-key").is_none(), "Local speech needs no API key");
+        assert!(r.find("local-search").is_some());
+        assert!(r.find("local-lang").is_some());
+        assert!(r.find("local-sort").is_some());
+        assert!(r.find("local-existing-path").is_some());
+    }
+
+    #[test]
+    fn local_model_browser_filters_sorts_selects_and_applies_existing_path() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Voice);
+        r.update(|ui, tx| ui.set_pref("voice_provider", json!("local"), tx));
+        r.frame(0.1);
+        assert!(r.find("local-model-parakeet-ultra-gguf").is_some());
+        assert!(r.find("local-model-orukeet-gguf").is_some());
+        assert!(r.find("local-model-cohere-transcribe-03-2026-gguf").is_some());
+        assert!(r.find("local-model-parakeet-unified-en-0.6b-gguf").is_some());
+
+        // Filter to Portuguese: English-only Parakeet Unified and Canary 180M Flash disappear.
+        r.click("local-lang");
+        r.frame(0.2);
+        r.resolve_popup(Some("pt")).unwrap();
+        r.frame(0.3);
+        assert!(r.find("local-model-parakeet-ultra-gguf").is_some());
+        assert!(r.find("local-model-orukeet-gguf").is_some());
+        assert!(r.find("local-model-parakeet-unified-en-0.6b-gguf").is_none());
+        assert!(r.find("local-model-canary-180m-flash-gguf").is_none());
+
+        // Search narrows to Orukeet.
+        r.update(|ui, _| ui.settings.local_search = TextEdit::new("orukeet"));
+        r.frame(0.4);
+        assert!(r.find("local-model-orukeet-gguf").is_some());
+        assert!(r.find("local-model-parakeet-ultra-gguf").is_none());
+
+        // When installed, Use model / Test / Delete controls appear and Use model selects it.
+        r.update(|ui, _| {
+            ui.settings.local_installed.insert("handy-computer/orukeet-gguf".into());
+        });
+        r.frame(0.5);
+        assert!(r.find("local-use-orukeet-gguf").is_some());
+        assert!(r.find("local-test-orukeet-gguf").is_some());
+        assert!(r.find("local-del-orukeet-gguf").is_some());
+        r.click("local-use-orukeet-gguf");
+        r.frame(0.6);
+        assert_eq!(r.state.prefs.voice_model, "handy-computer/orukeet-gguf");
+
+        // Sort popup switches to Size cleanly.
+        r.update(|ui, _| ui.settings.local_search = TextEdit::new(""));
+        r.frame(0.7);
+        r.click("local-sort");
+        r.frame(0.8);
+        r.resolve_popup(Some("size")).unwrap();
+        r.frame(0.9);
+        assert_eq!(r.state.settings.local_sort, providers::local_speech::ModelSort::Size);
+
+        // "Use existing" accepts a folder containing a .gguf file and rejects missing paths.
+        let dir = std::env::temp_dir().join(format!("voice-browser-settings-existing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf = dir.join("my-local.gguf");
+        std::fs::write(&gguf, b"gguf").unwrap();
+
+        r.update(|ui, tx| {
+            ui.settings.local_existing = TextEdit::new(dir.to_string_lossy().into_owned());
+            tx.scroll_to_bottom_instant("pane");
+        });
+        r.frame(0.95);
+        r.click("local-existing-apply");
+        r.frame(1.0);
+        assert_eq!(r.state.prefs.voice_model, gguf.to_string_lossy());
+        assert!(r.find("local-status").is_some());
+        assert!(r.find("local-existing-test").is_some());
+
+        r.update(|ui, _| ui.settings.local_existing = TextEdit::new("/nonexistent/path/model.gguf"));
+        r.frame(1.05);
+        r.click("local-existing-apply");
+        r.frame(1.1);
+        assert_eq!(r.state.prefs.voice_model, gguf.to_string_lossy(), "invalid path keeps previous model");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_cleanup_toggles_persist_and_local_voice_pane_renders_in_pt_and_en() {
+        crate::i18n::apply("en");
+        let mut r = rt(Pane::Voice);
+        assert!(r.state.prefs.voice_silence_filter);
+        assert!(r.state.prefs.voice_remove_fillers);
+        assert!(!r.state.prefs.voice_ai_cleanup);
+
+        r.update(|_, tx| tx.scroll_to_bottom_instant("pane"));
+        r.frame(0.05);
+        r.click("silence-filter-switch");
+        r.click("filler-words-switch");
+        r.click("ai-polish-switch");
+        r.frame(0.1);
+        assert!(!r.state.prefs.voice_silence_filter);
+        assert!(!r.state.prefs.voice_remove_fillers);
+        assert!(r.state.prefs.voice_ai_cleanup);
+        let saved = r.state.shared.config();
+        assert!((saved.voice_silence_filter, saved.voice_remove_fillers, saved.voice_ai_cleanup) == (false, false, true));
+
+        // Verify Local voice UI renders cleanly in PT-BR without leftover English button/filter labels.
+        r.update(|ui, tx| {
+            ui.set_pref("voice_provider", json!("local"), tx);
+            ui.set_pref("language", json!("pt"), tx);
+            ui.settings.local_installed.insert("handy-computer/orukeet-gguf".into());
+        });
+        r.frame(0.2);
+        let labels: Vec<String> = r.elements().into_iter().filter_map(|e| e.label).collect();
+        let texts: Vec<String> = r.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(labels.iter().any(|l| l == "Todos os idiomas"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Recomendados"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Baixar"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Usar modelo"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Testar"), "{labels:?}");
+        assert!(texts.iter().any(|t| t == "Filtrar silêncio"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Remover palavras de preenchimento"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Limpeza de transcrição com IA"), "{texts:?}");
+        for english in ["All languages", "Recommended", "Download", "Use model", "Use path", "Filter silence", "Remove filler words"] {
+            assert!(!labels.iter().any(|l| l == english), "PT-BR Voice pane leaked {english:?}");
+        }
+        crate::i18n::apply("en");
     }
 
     #[test]
