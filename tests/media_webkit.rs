@@ -10,6 +10,19 @@
 #[allow(dead_code, unused_imports)]
 mod media;
 
+/// The words media.rs puts on screen come from the app's catalog, the real one here, in English.
+#[cfg(target_os = "macos")]
+#[path = "../src/i18n.rs"]
+#[allow(dead_code, unused_imports)]
+mod i18n;
+
+/// What `i18n::tr_n` counts with; this test never reads a count.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+fn fmt_count(n: usize) -> String {
+    n.to_string()
+}
+
 /// media.rs keeps permissions.json in the app's config folder; here, a fresh temporary one.
 #[cfg(target_os = "macos")]
 mod config {

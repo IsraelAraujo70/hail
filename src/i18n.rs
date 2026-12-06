@@ -12,7 +12,10 @@
 //! A key that only sits in a `static` (the provider registry) is marked with [`tkey`] and read
 //! with [`tr`] where it is drawn.
 
+// Explicit paths so tests/media_webkit.rs, which includes this file by `#[path]`, finds them too.
+#[path = "i18n/en.rs"]
 mod en;
+#[path = "i18n/pt.rs"]
 mod pt;
 
 use std::collections::HashMap;
