@@ -6964,13 +6964,20 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(stop_capture)
     } else {
         let look = ui.mic_look();
-        let (ic, fg) = match look {
-            MicLook::Off => (&icons::MIC_OFF, t.text3),
-            MicLook::Error => (&icons::MIC_OFF, stop_ink),
-            _ => (&icons::MIC, bar_icon_ink),
+        let (ic, fg, mic_fill, mic_edge) = match look {
+            MicLook::Off => (&icons::MIC_OFF, t.text3, Color::TRANSPARENT, Color::TRANSPARENT),
+            MicLook::Error => (&icons::MIC_OFF, stop_ink, stop_ink.alpha(0.10), stop_ink.alpha(0.32)),
+            _ => (
+                &icons::MIC,
+                t.text,
+                if t.dark { Rgba(255, 255, 255, 0.08).color() } else { Rgba(0, 0, 0, 0.045).color() },
+                if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(0, 0, 0, 0.12).color() },
+            ),
         };
+        // Voice-first tactile circular Mic button: unmistakably ready next to the dimmed disabled
+        // Send arrow without competing with active solid-blue primary CTAs.
         // Uniform 28px height across idle/active/narrow keeps composer-bar height 0.0px rock-steady.
-        let b = el()
+        let mut b = el()
             .key("pmic")
             .role("button")
             .label(tr("mic.label"))
@@ -6978,9 +6985,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .size(28.0, 28.0)
             .radius(14.0)
             .center()
+            .fill(mic_fill)
             .hover(t.hover)
             .press(t.press)
             .child(glyph(ic, 15.0, fg));
+        if mic_edge.a > 0.0 {
+            b = b.border(0.75, mic_edge);
+        }
         if ui.prefs.mic_mode == "push" {
             b.on_drag(|ui: &mut Ui, d: &mut rune::Drag, _: &mut Tx| match d.phase {
                 rune::Phase::Down => ui.push(true),
@@ -7022,9 +7033,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     } else if ui.busy && can_send {
         // Crisp ghost-outline Stop button with full-opacity red square (clearly enabled & from the
         // exact same family as primary Stop, while keeping solid blue Redirect as the single primary CTA).
-        let secondary_stop_bg = if t.dark { Rgba(239, 68, 68, 0.12).color() } else { Rgba(220, 38, 38, 0.08).color() };
-        let secondary_stop_edge = if t.dark { Rgba(239, 68, 68, 0.56).color() } else { Rgba(220, 38, 38, 0.48).color() };
-        let secondary_stop_fg = if t.dark { Rgba(248, 86, 82, 1.0).color() } else { Rgba(212, 42, 40, 1.0).color() };
+        let secondary_stop_bg = if t.dark { Rgba(239, 68, 68, 0.16).color() } else { Rgba(220, 38, 38, 0.09).color() };
+        let secondary_stop_edge = if t.dark { Rgba(248, 113, 113, 0.68).color() } else { Rgba(220, 38, 38, 0.50).color() };
+        let secondary_stop_fg = if t.dark { Rgba(255, 114, 110, 1.0).color() } else { Rgba(212, 42, 40, 1.0).color() };
         right_actions = right_actions
             .child(
                 el().key("stop")
@@ -7700,12 +7711,17 @@ fn work_group_el(
             rail = rail.child(work_step_row(t, step, true));
         }
         if let Some(reason) = failed_reason.filter(|r| !r.trim().is_empty()) {
+            // Subtle top hairline separates the permanent failure cause from the completed steps above
+            // so the step count ("3 steps · Failed") matches the 3 action rows unambiguously.
             rail = rail.child(
                 row()
                     .key(format!("wgf-{group_id}"))
                     .w_full()
-                    .min_h(19.0)
-                    .py(1.0)
+                    .min_h(21.0)
+                    .mt(3.0)
+                    .pt(4.5)
+                    .pb(1.0)
+                    .border_sides([0.5, 0.0, 0.0, 0.0], t.sep)
                     .gap(7.0)
                     .items_start()
                     .child(el().pt(2.0).child(glyph(&icons::WARN, 12.0, fail_red)))
@@ -7744,8 +7760,8 @@ fn said_entry(
         } else {
             Rgba(37, 99, 235, 0.11).color()
         };
-        let read_ink = if t.dark { Rgba(255, 255, 255, 0.48).color() } else { Rgba(0, 0, 0, 0.62).color() };
-        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.80).color() } else { Rgba(0, 0, 0, 0.84).color() };
+        let read_ink = if t.dark { Rgba(255, 255, 255, 0.58).color() } else { Rgba(0, 0, 0, 0.62).color() };
+        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.84).color() } else { Rgba(0, 0, 0, 0.84).color() };
         let valid_range = active_range
             .filter(|&(s, end)| s < end && end <= e.text.len() && e.text.is_char_boundary(s) && e.text.is_char_boundary(end))
             .or_else(|| crate::split_sentence_ranges(&e.text).into_iter().next());
@@ -7793,7 +7809,27 @@ fn said_entry(
             .child(text(copy_label).font(font(size::CAPTION, 500.0)).color(action_ink));
 
         let mut meta = row().key(format!("m{}-meta", e.id)).ml(-6.0).gap(4.0).center_y().child(copy_btn);
-        if !is_playing {
+        if is_playing {
+            // Subtle non-competing ownership indicator linking this reply to the tucked ReadAloudBar
+            // (and preventing row-width collapse when Read aloud starts).
+            let state_label = if is_paused { tr("panel.paused") } else { tr("panel.reading_short") };
+            let state_ink = if is_paused { action_ink } else { t.accent };
+            meta = meta.child(
+                row()
+                    .key(format!("m{}-playing", e.id))
+                    .role("button")
+                    .label(if is_paused { tr("panel.resume_speaking") } else { tr("panel.pause_speaking") })
+                    .h(22.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .gap(4.5)
+                    .center_y()
+                    .hover(t.hover)
+                    .on_press(|ui: &mut Ui| ui.toggle_pause_speaking())
+                    .child(glyph(&icons::SPEAKER, 13.0, state_ink))
+                    .child(text(state_label).font(font(size::CAPTION, 500.0)).color(state_ink)),
+            );
+        } else {
             let speak_text = e.text.clone();
             let listen_label = tr("panel.read_aloud");
             meta = meta.child(

@@ -185,7 +185,7 @@ pub const TABLE: super::Table = &[
     ("panel.try_again", "Tentar novamente"),
     ("panel.try_again_short", "Tentar"),
     ("panel.try_again_help", "Tentar o último pedido novamente"),
-    ("panel.error_banner_title", "Falha no pedido"),
+    ("panel.error_banner_title", "Não concluiu"),
     ("panel.dismiss_error", "Dispensar"),
     ("panel.dismiss_error_help", "Dispensar erro (Esc)"),
     ("panel.work_failed", "Falhou"),
