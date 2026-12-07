@@ -277,21 +277,23 @@ impl SpeechPlayer {
         shared.ui(move |ui, _| {
             ui.tts_speed_pct = next;
         });
-        // If actively speaking (and not paused), restart at the current sentence at the new speed.
+        // If actively speaking (and not paused), restart at the current sentence at the new speed
+        // without clearing any queued agent utterances.
         if let Some((text, idx)) = restart {
-            Self::speak_from(shared, &text, idx, true, true);
+            Self::speak_from(shared, &text, idx, true, true, false);
         }
         next
     }
 
-    /// Speaks `text`. `force = true` (user-triggered Read Aloud) interrupts any active speech;
-    /// `force = false` (agent-triggered) respects the voice-reply setting and queues sequentially
-    /// behind an in-progress utterance so consecutive agent announcements never cut each other off.
+    /// Speaks `text`. `force = true` (user-triggered Read Aloud) interrupts any active speech and
+    /// clears queued announcements; `force = false` (agent-triggered) respects the voice-reply
+    /// setting and queues sequentially behind an in-progress utterance so consecutive agent
+    /// announcements never cut each other off.
     pub fn speak(shared: &Arc<Shared>, text: &str, force: bool) {
-        Self::speak_from(shared, text, 0, force, force);
+        Self::speak_from(shared, text, 0, force, force, force);
     }
 
-    fn speak_from(shared: &Arc<Shared>, text: &str, start_idx: usize, force: bool, interrupt: bool) {
+    fn speak_from(shared: &Arc<Shared>, text: &str, start_idx: usize, force: bool, interrupt: bool, clear_queue: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -318,7 +320,7 @@ impl SpeechPlayer {
             st.epoch += 1;
             let my_epoch = st.epoch;
             let old_child = st.child.take();
-            if interrupt {
+            if clear_queue {
                 st.queue.clear();
             }
             st.current_text = trimmed.to_owned();
@@ -920,6 +922,16 @@ pub(crate) fn is_local_command(text: &str) -> bool {
 
 /// A request heard or typed: handled locally, steered mid-run, or queued for the agent.
 pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
+    request_inner(shared, text, voice, voice);
+}
+
+/// Retries a prior request from the UI (e.g. clicking Retry on the error banner): bypasses the
+/// microphone `listening` gate while preserving whether the assistant should speak its reply.
+pub fn retry_request(shared: &Arc<Shared>, text: &str, speak_reply: bool) {
+    request_inner(shared, text, speak_reply, false);
+}
+
+fn request_inner(shared: &Arc<Shared>, text: &str, voice: bool, from_mic: bool) {
     let listening = shared.listening.load(Ordering::Relaxed);
     let heard = text.to_owned();
     // Any new input from the user silences active TTS playback immediately.
@@ -934,7 +946,7 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             });
             shared.log(Role::Note, tr("status.listening_again"));
         }
-        _ if !listening && voice => {}
+        _ if !listening && from_mic => {}
         Some(Local::Pause) => {
             shared.listening.store(false, Ordering::Relaxed);
             shared.cancel.store(true, Ordering::Relaxed);
@@ -1101,7 +1113,6 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sen
         agent.memory = shared.memory.clone();
         agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::SeqCst);
-        shared.steer.lock().unwrap().take();
         shared.working.store(true, Ordering::SeqCst);
         shared.set_resumable(None);
         shared.ui(|ui, tx| {
@@ -2147,5 +2158,57 @@ mod tests {
         assert_eq!(super::SpeechPlayer::next_speed(125), 150);
         assert_eq!(super::SpeechPlayer::next_speed(150), 200);
         assert_eq!(super::SpeechPlayer::next_speed(200), 100);
+    }
+
+    #[test]
+    fn retry_request_dispatches_with_mic_off_and_request_never_strands_steer_during_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = std::sync::Arc::new(super::Shared {
+            config: Default::default(),
+            library: Default::default(),
+            listening: false.into(),
+            mic: Default::default(),
+            cancel: Default::default(),
+            working: false.into(),
+            loading: false.into(),
+            speech: Default::default(),
+            steer: Default::default(),
+            resumable: Default::default(),
+            tabs: Default::default(),
+            closed_groups: Default::default(),
+            login_origins: Default::default(),
+            pending_fill: Default::default(),
+            memory: Default::default(),
+            downloads: Default::default(),
+            commands: tx,
+            app: std::sync::OnceLock::new(),
+        });
+
+        // Voice input from mic is ignored when listening == false.
+        super::request(&shared, "open wikipedia", true);
+        assert!(rx.try_recv().is_err(), "mic input stays gated while listening is off");
+
+        // UI retry of a voice entry MUST dispatch even when listening == false, preserving voice = true.
+        super::retry_request(&shared, "open wikipedia", true);
+        assert!(
+            matches!(rx.try_recv(), Ok(super::AgentCommand::Run { ref command, voice: true }) if command == "open wikipedia"),
+            "retry_request must bypass mic listening gate and preserve voice flag"
+        );
+
+        // When working && cancel == true (Stop just pressed), a new request queues a Run instead of stranding in steer.
+        shared.working.store(true, std::sync::atomic::Ordering::SeqCst);
+        shared.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::request(&shared, "open gmail", false);
+        assert!(shared.steer.lock().unwrap().is_none(), "must not strand steer on a cancelling run");
+        assert!(
+            matches!(rx.try_recv(), Ok(super::AgentCommand::Run { ref command, voice: false }) if command == "open gmail"),
+            "new request while stopping must queue a fresh Run"
+        );
+
+        // When working && !cancel, request routes to steer cleanly.
+        shared.cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+        super::request(&shared, "actually open calendar", false);
+        assert_eq!(shared.steer.lock().unwrap().as_ref().map(|(s, _)| s.as_str()), Some("actually open calendar"));
+        assert!(rx.try_recv().is_err());
     }
 }

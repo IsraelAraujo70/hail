@@ -3075,7 +3075,7 @@ impl Ui {
             .or_else(|| self.log.iter().rev().find(|e| e.role == Role::User))
             .map(|e| (e.text.clone(), e.voice));
         if let Some((cmd, voice)) = target {
-            crate::request(&self.shared, &cmd, voice);
+            crate::retry_request(&self.shared, &cmd, voice);
         }
     }
 

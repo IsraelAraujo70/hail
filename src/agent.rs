@@ -655,22 +655,24 @@ impl Agent {
                     if name == "fill_login" && crate::fill::is_filled(&result) {
                         filled_persona = browser.active_persona().map(|(id, _, _)| id);
                     }
-                    // Invalidate cached page URL after any action that changes the active tab, persona, or history,
-                    // so a follow-up `navigate(url)` in the same turn (e.g. `new_tab` + `navigate`) is never blocked.
+                    // Invalidate cached page URL after any action that changes the active tab, persona,
+                    // history, or may trigger navigation, so a follow-up `navigate(url)` in the same
+                    // turn (e.g. `new_tab` + `navigate` or `click` + `navigate`) is never falsely blocked.
                     if !result.starts_with("error")
-                        && matches!(
-                            name,
-                            "navigate"
-                                | "new_tab"
-                                | "switch_tab"
-                                | "close_tab"
-                                | "go_back"
-                                | "go_forward"
-                                | "open_in_persona"
-                                | "switch_persona"
-                                | "open_group"
-                                | "close_group"
-                        )
+                        && (action_needs_settle(name, &args, &result)
+                            || matches!(
+                                name,
+                                "navigate"
+                                    | "new_tab"
+                                    | "switch_tab"
+                                    | "close_tab"
+                                    | "go_back"
+                                    | "go_forward"
+                                    | "open_in_persona"
+                                    | "switch_persona"
+                                    | "open_group"
+                                    | "close_group"
+                            ))
                     {
                         current_page_url.clear();
                     }
@@ -710,6 +712,11 @@ impl Agent {
                     && !cancel.load(Ordering::Relaxed)
                     && let Some(steer) = browser.take_steer()
                 {
+                    // Steps that had `finish: true` were deferred for the closing Done line; log them now
+                    // since the run is continuing under the redirect.
+                    for step in &finished_by {
+                        browser.log("step", &capitalize(step));
+                    }
                     steers.push(steer.clone());
                     messages.push(json!({
                         "role": "user",

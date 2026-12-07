@@ -30,8 +30,8 @@ const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(35);
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(450);
-const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(8);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const PROVIDER: Provider = Provider {
     id: "antigravity",
@@ -232,7 +232,7 @@ impl AcpProcess {
                 // Older ACP servers that do not expose `authenticate` return -32601.
                 Err(e) if e.contains("(-32601)") => {}
                 Err(e) if e.contains("timed out") => {
-                    return Err("Sign in to Antigravity CLI first (run `agy acp --login` in Terminal).".into());
+                    return Err("Antigravity authentication timed out (if not signed in, run `agy acp --login` in Terminal).".into());
                 }
                 Err(e) => return Err(e),
             }
