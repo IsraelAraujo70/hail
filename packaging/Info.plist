@@ -14,13 +14,65 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Hail listens to your voice so you can browse hands-free, and websites you allow can use the microphone for calls.</string>
   <key>NSCameraUsageDescription</key><string>Websites you allow, like video meetings, can use the camera.</string>
-  <!-- Lets Hail be picked as the default web browser (System Settings > Desktop & Dock). -->
+  <!-- Lets Hail be picked as the default web browser (System Settings > Desktop & Dock) and open
+       local web documents from Finder (Open With, double-click, Dock drop). macOS requires both
+       http/https URL schemes and public.html document types for default-browser eligibility. -->
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
       <key>CFBundleURLName</key><string>Web site URL</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>HTML document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.html</string>
+        <string>public.xhtml</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Web internet location</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.apple.web-internet-location</string>
+        <string>public.url</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>Web archive</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.apple.webarchive</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>SVG image</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.svg-image</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key><string>PDF document</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>com.adobe.pdf</string>
+      </array>
     </dict>
   </array>
   <key>NSAppTransportSecurity</key>
