@@ -14,6 +14,7 @@ mod audio;
 mod bitwarden;
 mod chrome;
 mod config;
+mod dialogs;
 mod downloads;
 mod fill;
 mod groups;

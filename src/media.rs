@@ -213,6 +213,22 @@ pub fn forget(site: &str) {
     }
 }
 
+thread_local! {
+    static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `ask` unless another native question is already up (this one or dialogs.rs's, from any
+/// tab), in which case None: a page must never put its question over one the user is answering,
+/// where the keys meant for the first (a password) would land in the second.
+pub fn one_at_a_time<T>(ask: impl FnOnce() -> T) -> Option<T> {
+    if ASKING.with(|a| a.replace(true)) {
+        return None;
+    }
+    let answer = ask();
+    ASKING.with(|a| a.set(false));
+    Some(answer)
+}
+
 #[cfg(target_os = "macos")]
 pub use mac::{Hooks, attach, prompt, stop};
 
@@ -307,21 +323,12 @@ mod mac {
         unsafe { super::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) }
     }
 
-    thread_local! {
-        static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
     /// The native question. Return answers "Don't Allow", so a key pressed for something else as
-    /// the alert appears can't hand a page a device; "Allow" takes a click. One question at a time:
-    /// a request from another tab while one is up is refused (not remembered), and the page can ask
-    /// again.
+    /// the alert appears can't hand a page a device; "Allow" takes a click. One question at a time
+    /// (`one_at_a_time`): a request while one is up is refused (not remembered), and the page can
+    /// ask again.
     pub fn prompt(question: &str) -> Option<bool> {
-        if ASKING.with(|a| a.replace(true)) {
-            return None;
-        }
-        let answer = ask(question);
-        ASKING.with(|a| a.set(false));
-        answer
+        super::one_at_a_time(|| ask(question)).flatten()
     }
 
     fn ask(question: &str) -> Option<bool> {

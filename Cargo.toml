@@ -38,15 +38,15 @@ codegen-units = 1
 strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSResponder", "NSWindow", "objc2-quartz-core"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSControl", "NSResponder", "NSSecureTextField", "NSTextField", "NSView", "NSWindow", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
 security-framework = "3.7"
 objc2 = "0.6"
-# Media permissions (media.rs) answer WebKit's UI delegate and watch capture state; the versions wry
-# already links. tests/page_js.rs drives page.js in a real WKWebView with them too.
+# Media permissions (media.rs) and page dialogs (dialogs.rs) answer WebKit's delegates and watch
+# capture state; the versions wry already links. tests/page_js.rs drives page.js in a real WKWebView with them too.
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSDictionary", "NSKeyValueObserving", "NSSet", "NSString", "NSURL", "NSUUID"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKFrameInfo", "WKNavigation", "WKSecurityOrigin", "WKUIDelegate", "WKWebView", "WKWebsiteDataStore"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSDictionary", "NSGeometry", "NSKeyValueObserving", "NSSet", "NSString", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLSession", "NSUUID"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKFrameInfo", "WKNavigation", "WKNavigationDelegate", "WKSecurityOrigin", "WKUIDelegate", "WKWebView", "WKWebsiteDataStore"] }
 
 [dev-dependencies]
 rune-bombadil = { path = "crates/rune-bombadil" }
@@ -55,8 +55,8 @@ rune-bombadil = { path = "crates/rune-bombadil" }
 # tests/media_webkit.rs puts its page in an on-screen window, as the app does.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSGraphics", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "objc2-core-foundation"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKPreferences", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSError", "NSRunLoop", "NSString", "NSURL", "NSURLAuthenticationChallenge", "NSURLProtectionSpace", "NSURLRequest"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKNavigation", "WKPreferences", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 is required so wry's WebKitGTK child window can embed inside Rune's window; embedded-fonts
@@ -73,6 +73,10 @@ harness = false
 
 [[test]]
 name = "media_webkit"
+harness = false
+
+[[test]]
+name = "dialogs_webkit"
 harness = false
 
 [[test]]
