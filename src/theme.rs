@@ -383,9 +383,8 @@ pub mod icons {
     // Assistant controls & T3-style work log icons.
     fill_icon!(STOP, r#"<rect x="6" y="6" width="12" height="12" rx="2.4"/>"#);
     fill_icon!(PLAY, r#"<path d="M7.5 5.2v13.6L19 12z"/>"#);
-    line_icon!(PAUSE, r#"<path d="M9 5.5v13M15 5.5v13"/>"#);
+    fill_icon!(PAUSE, r#"<rect x="6.5" y="5.5" width="3.8" height="13" rx="1.4"/><rect x="13.7" y="5.5" width="3.8" height="13" rx="1.4"/>"#);
     line_icon!(SPEAKER, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M18 6.8a7.8 7.8 0 0 1 0 10.4"/>"#);
-    line_icon!(SPEAKER_OFF, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="m15.5 9.5 5 5M20.5 9.5l-5 5"/>"#);
     line_icon!(REDIRECT, r#"<path d="m15 14 5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>"#);
     line_icon!(COPY, r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#);
     fill_icon!(CURSOR, r#"<path d="M5.5 3.2v15.4l3.9-3.9 2.5 5.2 2.1-1-2.5-5.2h5.4z"/>"#);
