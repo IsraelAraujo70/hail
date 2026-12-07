@@ -10,6 +10,7 @@ if ! mv "$source" "$target"; then mv "$backup" "$target"; rm -rf "$stage"; exit 
 # The new version writes $stage/healthy once its window is up. Until then the
 # previous version stays in $backup. `open -W` lives as long as the app.
 if [ "$platform" = macos ]; then
+  /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f "$target" >/dev/null 2>&1 || true
   /usr/bin/open -W "$target" &
 else
   "$target" >"$stage/restart.log" 2>&1 &

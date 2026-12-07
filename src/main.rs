@@ -767,15 +767,149 @@ fn web_link(url: &str) -> Option<String> {
     matches!(u.scheme(), "http" | "https").then(|| u.into())
 }
 
-/// `App::on_open_url`: links the system hands Hail as the default browser open in a new tab. The
-/// one that launched the app arrives before the first tabs open, so it joins them instead.
-fn open_link(ui: &mut Ui, url: &str, tx: &mut Tx) {
-    let Some(url) = web_link(url) else { return };
+fn open_incoming_url(ui: &mut Ui, url: String, tx: &mut Tx) {
     if ui.tabs.is_empty() {
         ui.launch_urls.push(url);
     } else {
         ui.open_tab(Some(url), false, tx);
     }
+}
+
+/// `App::on_open_url`: links the system hands Hail as the default browser open in a new tab. The
+/// one that launched the app arrives before the first tabs open, so it joins them instead.
+fn open_link(ui: &mut Ui, url: &str, tx: &mut Tx) {
+    let Some(url) = web_link(url) else { return };
+    open_incoming_url(ui, url, tx);
+}
+
+/// Decodes the standard XML character entities that appear in XML `.webloc` plists (especially
+/// `&amp;` in query strings).
+fn decode_xml_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &rest[..semi];
+        if entity.contains('&') {
+            out.push('&');
+            continue;
+        }
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32),
+            s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+        } else {
+            out.push('&');
+            out.push_str(entity);
+            out.push(';');
+        }
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Extracts the `http`/`https` URL from an XML `.webloc` plist (`<key>URL</key><string>...</string>`).
+fn parse_webloc_xml(xml: &str) -> Option<String> {
+    let after_key = xml.split_once("<key>URL</key>")?.1;
+    let after_open = after_key.trim_start().strip_prefix("<string>")?;
+    let raw = after_open.split_once("</string>")?.0.trim();
+    web_link(&decode_xml_entities(raw))
+}
+
+/// Extracts the `http`/`https` URL from a `.url` internet shortcut (`[InternetShortcut]\nURL=...`).
+fn parse_url_shortcut(contents: &str) -> Option<String> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("url=") {
+            return web_link(trimmed[4..].trim());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_webloc_plist(path: &std::path::Path) -> Option<String> {
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSDictionary, NSString};
+    let path_str = path.to_str()?;
+    objc2::rc::autoreleasepool(|_| {
+        let ns_path = NSString::from_str(path_str);
+        // SAFETY: reads a plist dictionary from `ns_path`; Apple plists use string keys and
+        // arbitrary Foundation values, checked via `downcast_ref::<NSString>()` before use.
+        #[allow(deprecated)]
+        let dict: objc2::rc::Retained<NSDictionary<NSString, AnyObject>> =
+            unsafe { NSDictionary::dictionaryWithContentsOfFile(&ns_path) }?;
+        let key = NSString::from_str("URL");
+        let val = dict.objectForKey(&key)?;
+        let url_str = val.downcast_ref::<NSString>()?;
+        web_link(&url_str.to_string())
+    })
+}
+
+/// Turns a local file opened with Hail into the URL to open: `.webloc` / `.url` shortcuts resolve
+/// to their `http(s)` target, and local documents (`.html`, `.svg`, `.pdf`, ...) become `file://`.
+fn file_target_url(path: &std::path::Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("webloc") => {
+            #[cfg(target_os = "macos")]
+            if let Some(url) = read_webloc_plist(path) {
+                return Some(url);
+            }
+            let xml = std::fs::read_to_string(path).ok()?;
+            return parse_webloc_xml(&xml);
+        }
+        Some("url") => {
+            let text = std::fs::read_to_string(path).ok()?;
+            return parse_url_shortcut(&text);
+        }
+        _ => {}
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    url::Url::from_file_path(&abs).ok().map(String::from)
+}
+
+/// `App::on_open_files`: local documents (HTML, PDF, SVG, `.webloc`, ...) opened from Finder
+/// (double-click, Open With, Dock drop, `open -a Hail <file>`) open in new tabs.
+fn open_files(ui: &mut Ui, paths: &[std::path::PathBuf], tx: &mut Tx) {
+    for path in paths {
+        if let Some(url) = file_target_url(path) {
+            open_incoming_url(ui, url, tx);
+        }
+    }
+}
+
+/// Resolves a CLI positional argument: existing local files open as `file://` (or `.webloc` target),
+/// everything else normalizes like an address-bar entry.
+fn cli_target_url(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if !trimmed.contains("://") && !trimmed.starts_with("about:") {
+        if let Some(url) = file_target_url(std::path::Path::new(trimmed)) {
+            return url;
+        }
+    }
+    agent::normalize_url(trimmed)
 }
 
 pub fn fmt_count(n: usize) -> String {
@@ -937,7 +1071,7 @@ fn main() {
                 "--simulate" => simulated.extend(it.by_ref()),
                 "--check-update" => updater::cli(false),
                 "--self-update" => updater::cli(true),
-                other => urls.push(agent::normalize_url(other)),
+                other => urls.push(cli_target_url(other)),
             }
         }
     }
@@ -1018,6 +1152,7 @@ fn main() {
         .macos_window(MacWindowOptions::default())
         .on_focus(|ui, focused, tx| ui.window_focus(focused, tx))
         .on_open_url(open_link)
+        .on_open_files(open_files)
         .on_quit(|ui, _| {
             ui.save_session();
             ui.shared.library.lock().unwrap().save();
@@ -1289,6 +1424,86 @@ mod tests {
         for other in ["file:///etc/passwd", "javascript:alert(1)", "vb://command/?q=x", "not a url"] {
             assert_eq!(super::web_link(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn info_plist_claims_web_schemes_and_html_documents() {
+        let plist = include_str!("../packaging/Info.plist");
+        for required in [
+            "<key>CFBundleURLTypes</key>",
+            "<string>http</string>",
+            "<string>https</string>",
+            "<key>CFBundleDocumentTypes</key>",
+            "<string>public.html</string>",
+            "<string>public.xhtml</string>",
+            "<string>com.apple.web-internet-location</string>",
+            "<key>LSHandlerRank</key><string>Alternate</string>",
+        ] {
+            assert!(plist.contains(required), "packaging/Info.plist missing {required}");
+        }
+    }
+
+    #[test]
+    fn opened_local_files_and_shortcuts_resolve_to_safe_urls() {
+        let dir = std::env::temp_dir().join(format!("hail-open-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let html = dir.join("interactive mega form.html");
+        std::fs::write(&html, "<!doctype html><title>Form</title>").unwrap();
+        let html_url = super::file_target_url(&html).expect("html file resolves");
+        assert!(html_url.starts_with("file:///"), "{html_url}");
+        assert!(html_url.ends_with("/interactive%20mega%20form.html"), "{html_url}");
+        assert_eq!(super::cli_target_url(html.to_str().unwrap()), html_url);
+
+        let webloc = dir.join("Example.webloc");
+        std::fs::write(
+            &webloc,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>URL</key>
+  <string>https://example.com/search?a=1&amp;b=2</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        assert_eq!(super::file_target_url(&webloc).as_deref(), Some("https://example.com/search?a=1&b=2"));
+        assert_eq!(super::cli_target_url(webloc.to_str().unwrap()), "https://example.com/search?a=1&b=2");
+
+        let bad_webloc = dir.join("Evil.webloc");
+        std::fs::write(&bad_webloc, "<plist><dict><key>URL</key><string>javascript:alert(1)</string></dict></plist>").unwrap();
+        assert_eq!(super::file_target_url(&bad_webloc), None);
+
+        let url_file = dir.join("Shortcut.url");
+        std::fs::write(&url_file, "[InternetShortcut]\r\nURL=https://example.com/docs\r\n").unwrap();
+        assert_eq!(super::file_target_url(&url_file).as_deref(), Some("https://example.com/docs"));
+
+        let bad_url_file = dir.join("Bad.url");
+        std::fs::write(&bad_url_file, "[InternetShortcut]\nURL=file:///etc/passwd\n").unwrap();
+        assert_eq!(super::file_target_url(&bad_url_file), None);
+
+        assert_eq!(super::file_target_url(&dir), None, "directories are ignored");
+        assert_eq!(super::file_target_url(&dir.join("missing.html")), None);
+        assert_eq!(super::cli_target_url("example.com"), "https://example.com");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_files_buffers_before_first_tabs_open() {
+        let dir = std::env::temp_dir().join(format!("hail-open-files-buf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = dir.join("hello.html");
+        std::fs::write(&html, "<h1>Hi</h1>").unwrap();
+
+        let mut ui = crate::ui::Ui::headless();
+        ui.tabs.clear();
+        let mut tx = rune::Tx::default();
+        super::open_files(&mut ui, &[html.clone(), dir.clone()], &mut tx);
+        assert_eq!(ui.launch_urls.len(), 1);
+        assert!(ui.launch_urls[0].starts_with("file:///") && ui.launch_urls[0].ends_with("/hello.html"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

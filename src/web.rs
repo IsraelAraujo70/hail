@@ -155,9 +155,15 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
         if register_vb {
             builder = builder.with_custom_protocol("vb".into(), move |_, req| crate::vb_page(&s1, &p_start, &req.uri().to_string()));
         }
+        #[cfg(target_os = "macos")]
+        let defer_file_load = file_url_path(url).is_some();
+        #[cfg(not(target_os = "macos"))]
+        let defer_file_load = false;
+        let mut builder = builder.with_bounds(bounds(rect));
+        if !defer_file_load {
+            builder = builder.with_url(url);
+        }
         let builder = builder
-            .with_bounds(bounds(rect))
-            .with_url(url)
             .with_user_agent(crate::USER_AGENT)
             .with_back_forward_navigation_gestures(true)
             .with_devtools(true)
@@ -215,9 +221,14 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
                     true
                 }
             })
-            // Links that ask for a new window open in a new tab (web pages only), in the opener's persona.
+            // Links that ask for a new window open in a new tab (web pages only, plus local files
+            // when opened from another local file), in the opener's persona.
             .with_new_window_req_handler(move |url, _| {
-                if let Some(url) = agent::web_url(&url) {
+                let allowed = agent::web_url(&url).or_else(|| {
+                    let opener_is_file = current_url(id).is_some_and(|u| file_url_path(&u).is_some());
+                    (opener_is_file && file_url_path(&url).is_some()).then(|| url.clone())
+                });
+                if let Some(url) = allowed {
                     let persona = p_open.clone();
                     a3.update(move |ui, tx| {
                         ui.open_tab_in(Some(url), &persona, false, tx);
@@ -263,6 +274,10 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
     #[cfg(not(target_os = "macos"))]
     let _ = app;
     WEB.with(|w| w.borrow_mut().views.push(Page { id, view }));
+    #[cfg(target_os = "macos")]
+    if file_url_path(url).is_some() {
+        load(id, url);
+    }
     Ok(())
 }
 
@@ -488,6 +503,46 @@ pub fn with<R>(id: u64, f: impl FnOnce(&WebView) -> R) -> Option<R> {
     WEB.with(|w| w.borrow().views.iter().find(|p| p.id == id).map(|p| f(&p.view)))
 }
 
+/// Extracts the local filesystem path from a `file://` URL.
+pub(crate) fn file_url_path(url: &str) -> Option<std::path::PathBuf> {
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.scheme() == "file").then(|| parsed.to_file_path().ok())?
+}
+
+/// Loads `url` in `view`. On macOS, `file://` URLs go through WKWebView's
+/// `loadFileURL:allowingReadAccessToURL:` so WebKit's sandboxed WebContent process gets read
+/// access to the file and its sibling assets (CSS, JS, images) in the same folder.
+fn load_on(view: &WebView, url: &str) {
+    #[cfg(target_os = "macos")]
+    if let Some(path) = file_url_path(url) {
+        use objc2_foundation::{NSString, NSURL};
+        use wry::WebViewExtMacOS;
+        objc2::rc::autoreleasepool(|_| {
+            let path_str = path.to_string_lossy();
+            let is_dir = path.is_dir();
+            let file_url = url::Url::parse(url)
+                .ok()
+                .filter(|u| u.query().is_some() || u.fragment().is_some())
+                .and_then(|u| NSURL::URLWithString(&NSString::from_str(u.as_str())))
+                .unwrap_or_else(|| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path_str), is_dir));
+            let access_dir = if is_dir { path.as_path() } else { path.parent().unwrap_or(path.as_path()) };
+            let access_str = access_dir.to_string_lossy();
+            let access_url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&access_str), true);
+            let wk = view.webview();
+            // SAFETY: WKWebView's `loadFileURL:allowingReadAccessToURL:` called on the main thread
+            // with valid file `NSURL`s.
+            let _ = unsafe { wk.loadFileURL_allowingReadAccessToURL(&file_url, &access_url) };
+        });
+        return;
+    }
+    let _ = view.load_url(url);
+}
+
+/// Loads `url` in tab `id`'s webview.
+pub fn load(id: u64, url: &str) {
+    with(id, |view| load_on(view, url));
+}
+
 /// Runs `js` in tab `id`'s page and sends back its result. If the page is gone the sender is
 /// dropped and the caller's wait times out.
 pub fn eval(id: u64, js: &str, reply: Sender<String>) {
@@ -707,5 +762,17 @@ mod tests {
         // The test binary is signed ad hoc, like Hail's own self-signed build, with no entitlements.
         assert!(!super::passkeys_allowed());
         assert!(!super::entitled("com.apple.security.app-sandbox"));
+    }
+
+    #[test]
+    fn file_url_path_decodes_local_files_and_rejects_other_schemes() {
+        assert_eq!(super::file_url_path("file:///tmp/hello.html"), Some(std::path::PathBuf::from("/tmp/hello.html")));
+        assert_eq!(
+            super::file_url_path("file:///tmp/my%20form.html?a=1#section"),
+            Some(std::path::PathBuf::from("/tmp/my form.html"))
+        );
+        for other in ["https://example.com/a.html", "http://localhost/a.html", "vb://start/", "not a url"] {
+            assert_eq!(super::file_url_path(other), None, "{other}");
+        }
     }
 }

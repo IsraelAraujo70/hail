@@ -1856,7 +1856,7 @@ impl Ui {
             }
         }
         let id = self.active_id();
-        web::with(id, |v| v.load_url(url));
+        web::load(id, url);
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.pending_login = None;
             t.line.start(web::progress(id));
@@ -3711,7 +3711,15 @@ pub fn is_start(url: &str) -> bool {
 }
 
 fn host_of(url: &str) -> String {
-    url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned())).unwrap_or_else(|| url.to_owned())
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            if u.scheme() == "file" {
+                return u.to_file_path().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+            u.host_str().map(|h| h.trim_start_matches("www.").to_owned())
+        })
+        .unwrap_or_else(|| url.to_owned())
 }
 
 fn tab_title(t: &Tab) -> String {
@@ -7507,5 +7515,12 @@ mod tests {
         r.click("tghead-1");
         r.frame(0.1);
         assert!(r.find("tab2").is_none(), "top capsule collapses its tabs");
+    }
+
+    #[test]
+    fn host_of_shows_filename_for_local_file_urls() {
+        assert_eq!(super::host_of("file:///Users/israel/Downloads/interactive_mega_form_english.html"), "interactive_mega_form_english.html");
+        assert_eq!(super::host_of("file:///tmp/my%20form.html"), "my form.html");
+        assert_eq!(super::host_of("https://www.example.com/path"), "example.com");
     }
 }
