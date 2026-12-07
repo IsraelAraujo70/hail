@@ -1955,4 +1955,28 @@ mod tests {
         assert_eq!(super::startup_settings_pane(false, false, 2, true), None);
         assert_eq!(super::startup_settings_pane(true, true, 2, false), None);
     }
+
+    #[test]
+    fn split_sentence_ranges_and_speed_cycle_work_cleanly() {
+        let text = "Opened logiforms.com at 1.25x speed. Você quer continuar? Tudo certo!\nÚltima linha sem ponto";
+        let ranges = super::split_sentence_ranges(text);
+        let slices: Vec<&str> = ranges.iter().map(|&(s, e)| &text[s..e]).collect();
+        assert_eq!(
+            slices,
+            vec![
+                "Opened logiforms.com at 1.25x speed.",
+                "Você quer continuar?",
+                "Tudo certo!",
+                "Última linha sem ponto",
+            ]
+        );
+
+        assert!(super::split_sentence_ranges("   \n\t ").is_empty());
+        assert_eq!(super::split_sentence_ranges("Single sentence without punctuation"), vec![(0, 35)]);
+
+        assert_eq!(super::SpeechPlayer::next_speed(100), 125);
+        assert_eq!(super::SpeechPlayer::next_speed(125), 150);
+        assert_eq!(super::SpeechPlayer::next_speed(150), 200);
+        assert_eq!(super::SpeechPlayer::next_speed(200), 100);
+    }
 }

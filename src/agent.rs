@@ -296,6 +296,7 @@ pub struct Agent {
     paused: Option<PausedRun>,
 }
 
+#[derive(Debug)]
 pub enum Outcome {
     Done(String),
     Said(String),
@@ -2307,5 +2308,191 @@ mod tests {
                 "close:Q4 planning",
             ]
         );
+    }
+
+    struct LifecycleBrowser {
+        url: RefCell<String>,
+        navigations: RefCell<Vec<String>>,
+        steer: RefCell<Option<String>>,
+        cancel_after_scroll: Option<(usize, Arc<AtomicBool>)>,
+        scroll_count: RefCell<usize>,
+    }
+
+    impl LifecycleBrowser {
+        fn new(url: &str) -> Self {
+            Self {
+                url: RefCell::new(url.to_owned()),
+                navigations: RefCell::default(),
+                steer: RefCell::default(),
+                cancel_after_scroll: None,
+                scroll_count: RefCell::default(),
+            }
+        }
+    }
+
+    impl Browser for LifecycleBrowser {
+        fn eval(&self, expr: &str) -> Result<Value, String> {
+            Ok(match expr {
+                "snapshot()" => json!({
+                    "url": self.url.borrow().clone(),
+                    "title": "Forms",
+                    "scroll": format!("{}/10", self.scroll_count.borrow()),
+                    "elements": ["[0] button \"Submit\""],
+                    "notes": [],
+                    "text": "Sample form page",
+                }),
+                e if e.starts_with("aim(") => json!(0),
+                "tookOver()" => json!(false),
+                e if e.starts_with("scrollPage(") => {
+                    let mut n = self.scroll_count.borrow_mut();
+                    *n += 1;
+                    if let Some((limit, ref flag)) = self.cancel_after_scroll
+                        && *n >= limit
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    json!(format!("scrolled down ({}/10)", *n))
+                }
+                _ => Value::Null,
+            })
+        }
+        fn navigate(&self, url: &str) {
+            self.navigations.borrow_mut().push(url.to_owned());
+            *self.url.borrow_mut() = url.to_owned();
+        }
+        fn settle(&self) {}
+        fn wait_if_loading(&self) {}
+        fn status(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn speak(&self, _: &str) {}
+        fn tabs(&self) -> (Vec<super::TabInfo>, usize) {
+            (vec![super::TabInfo { title: "Forms".into(), url: self.url.borrow().clone(), persona: "Personal".into(), pinned: false, group: None }], 0)
+        }
+        fn personas(&self) -> Vec<String> { vec!["Personal".into()] }
+        fn new_tab(&self, _: Option<&str>) {}
+        fn switch_tab(&self, _: usize) {}
+        fn close_tab(&self, _: Option<usize>) {}
+        fn pin_tab(&self, _: bool) -> String { String::new() }
+        fn open_in_persona(&self, _: &str, _: Option<&str>, _: bool) -> String { String::new() }
+        fn switch_persona(&self, _: &str) -> String { String::new() }
+        fn fill_login(&self, _: Option<&str>, _: Option<&str>, _: bool) -> super::FillOutcome { super::FillOutcome::Message(String::new()) }
+        fn pending_fill(&self) -> Option<(String, bool)> { None }
+        fn answer_fill(&self, _: crate::fill::CrossAnswer) -> Option<String> { None }
+        fn open_new_persona_settings(&self, _: Option<&str>) -> String { String::new() }
+        fn lock_passwords(&self) -> String { String::new() }
+        fn acting(&self, _: bool) {}
+        fn hands_off(&self) {}
+        fn take_steer(&self) -> Option<String> {
+            self.steer.borrow_mut().take()
+        }
+    }
+
+    #[test]
+    fn step_limit_pauses_cleanly_and_resume_continues_with_prior_steps() {
+        let mut turns: Vec<Vec<Value>> = (0..super::MAX_STEPS).map(|_| vec![call("scroll", json!({"direction": "down"}))]).collect();
+        turns.push(vec![call("done", json!({"summary": "Reached the bottom and submitted"}))]);
+        let (model, seen) = script(turns);
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let paused = agent.run("fill the long form", false, &browser, &cancel);
+        assert!(matches!(paused, Outcome::Paused(super::PauseReason::StepLimit(n)) if n == super::MAX_STEPS), "{paused:?}");
+        let checkpoint = agent.paused().expect("paused run saved");
+        assert_eq!(checkpoint.command, "fill the long form");
+        assert_eq!(checkpoint.steps.len(), super::MAX_STEPS);
+        assert_eq!(checkpoint.reason, super::PauseReason::StepLimit(super::MAX_STEPS));
+
+        let resumed = agent.resume(&browser, &cancel);
+        assert!(matches!(resumed, Outcome::Done(ref s) if s == "Reached the bottom and submitted"), "{resumed:?}");
+        assert!(agent.paused().is_none(), "resuming to completion clears paused checkpoint");
+
+        let resumed_prompt = text_of(&seen.lock().unwrap()[super::MAX_STEPS], "user");
+        assert!(resumed_prompt.contains("Resuming earlier request: \"fill the long form\"."), "{resumed_prompt}");
+        assert!(resumed_prompt.contains("Already completed before pausing:"), "{resumed_prompt}");
+    }
+
+    #[test]
+    fn mid_run_cancellation_checkpoints_and_resumes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut browser = LifecycleBrowser::new("https://example.com/forms");
+        browser.cancel_after_scroll = Some((1, Arc::clone(&cancel)));
+
+        let (model, _seen) = script(vec![
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Finished after resume"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let stopped = agent.run("scroll to the terms", false, &browser, &cancel);
+        assert!(matches!(stopped, Outcome::Cancelled), "{stopped:?}");
+        let checkpoint = agent.paused().expect("cancelled run saves resumable checkpoint");
+        assert_eq!(checkpoint.reason, super::PauseReason::Stopped);
+        assert_eq!(checkpoint.steps.len(), 1);
+
+        // Reset cancel and disable the test hook before resuming.
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        browser.cancel_after_scroll = None;
+        let resumed = agent.resume(&browser, &cancel);
+        assert!(matches!(resumed, Outcome::Done(ref s) if s == "Finished after resume"), "{resumed:?}");
+        assert!(agent.paused().is_none());
+    }
+
+    #[test]
+    fn mid_run_steer_redirects_agent_and_updates_active_command() {
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        *browser.steer.borrow_mut() = Some("open accounting form instead".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (model, seen) = script(vec![
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Switched to accounting form"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("fill the hr form", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Switched to accounting form"), "{outcome:?}");
+
+        let calls = seen.lock().unwrap();
+        let turn2_user = text_of(&calls[1], "user");
+        assert!(turn2_user.contains("User redirected mid-run: \"open accounting form instead\"."), "{turn2_user}");
+        let turn3_user = text_of(&calls[2], "user");
+        assert!(turn3_user.contains("Continue with: \"open accounting form instead\"."), "{turn3_user}");
+    }
+
+    #[test]
+    fn redundant_same_url_navigate_is_guarded_and_intermediate_snapshots_compact() {
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (model, seen) = script(vec![
+            vec![call("navigate", json!({"url": "https://www.example.com/forms/"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Done scrolling"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("check the form fields", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Done scrolling"), "{outcome:?}");
+        assert!(browser.navigations.borrow().is_empty(), "same-URL navigate should be guarded without reloading");
+
+        let calls = seen.lock().unwrap();
+        let turn2_tool = text_of(&calls[1], "tool");
+        assert!(turn2_tool.contains("already on this URL"), "{turn2_tool}");
+
+        // On turn 4 (index 3), earlier intermediate `Page now:` snapshots have been compacted.
+        let turn4_users: Vec<&str> = calls[3]
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(turn4_users.iter().any(|u| u.starts_with("[Earlier page state:")), "{turn4_users:?}");
+        assert_eq!(turn4_users.iter().filter(|u| u.starts_with("Page now:")).count(), 1, "only latest snapshot stays full: {turn4_users:?}");
     }
 }
