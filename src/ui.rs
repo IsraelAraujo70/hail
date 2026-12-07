@@ -282,6 +282,8 @@ pub struct Ui {
     pub tts_active_range: Option<(usize, usize)>,
     /// Unfinished run that can be resumed from the composer or resume banner.
     pub resumable: Option<ResumableRun>,
+    /// Trailing `Role::Error` entry id explicitly dismissed from the tucked composer error banner.
+    pub dismissed_error_id: Option<u64>,
     /// Work-log groups explicitly toggled open by the user (keyed by first entry id).
     pub expanded_groups: HashSet<u64>,
     /// Entry id briefly showing "Copied" feedback until the given frame clock time.
@@ -372,6 +374,7 @@ impl Ui {
             tts_text: String::new(),
             tts_active_range: None,
             resumable: None,
+            dismissed_error_id: None,
             expanded_groups: HashSet::new(),
             copied_entry: None,
             flash: None,
@@ -3041,10 +3044,27 @@ impl Ui {
         self.shared.dismiss_resumable();
     }
 
+    pub fn active_error(&self) -> Option<(u64, &str)> {
+        if self.busy || self.resumable.is_some() {
+            return None;
+        }
+        let last = self.log.last()?;
+        (last.role == Role::Error && self.dismissed_error_id != Some(last.id)).then_some((last.id, last.text.as_str()))
+    }
+
+    pub fn dismiss_active_error(&mut self) -> bool {
+        if let Some((id, _)) = self.active_error() {
+            self.dismissed_error_id = Some(id);
+            return true;
+        }
+        false
+    }
+
     pub fn retry_last_request(&mut self) {
         if self.busy {
             return;
         }
+        self.dismissed_error_id = None;
         if let Some(cmd) = self.log.iter().rev().find(|e| e.role == Role::User).map(|e| e.text.clone()) {
             crate::request(&self.shared, &cmd, false);
         }
@@ -3121,6 +3141,7 @@ impl Ui {
     }
 
     fn push_log_entry(&mut self, role: Role, text: String, voice: bool, steered: bool) {
+        self.dismissed_error_id = None;
         if role == Role::User {
             let site = self.active_tab().filter(|t| !is_start(&t.url)).map(|t| host_of(&t.url)).unwrap_or_default();
             self.shared.memory.lock().unwrap().record(role.name(), &text, voice, &site);
@@ -3138,6 +3159,7 @@ impl Ui {
     /// Shows these lines as the conversation (a continued one), without saving them again.
     pub fn set_log(&mut self, entries: Vec<Entry>) {
         self.log.clear();
+        self.dismissed_error_id = None;
         for mut e in entries.into_iter().rev().take(200).rev() {
             e.id = self.next_entry;
             self.next_entry += 1;
@@ -3150,6 +3172,8 @@ impl Ui {
         if text.is_empty() {
             if !self.busy && self.resumable.is_some() {
                 self.resume_agent();
+            } else if self.active_error().is_some() {
+                self.retry_last_request();
             }
             return;
         }
@@ -4376,6 +4400,13 @@ pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
         }
         if ui.busy || ui.hud != Hud::Hidden {
             ui.cancel();
+            return true;
+        }
+        if ui.prefs.panel && ui.resumable.is_some() {
+            ui.dismiss_resumable();
+            return true;
+        }
+        if ui.prefs.panel && ui.dismiss_active_error() {
             return true;
         }
         if ui.dismiss_save_offer() {
@@ -6485,6 +6516,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .child(tool_button(t, "pclose", &icons::CLOSE, tr("panel.close"), |ui, tx| ui.toggle_panel(tx))),
         );
 
+    let active_error = ui.active_error().map(|(id, text)| (id, text.to_owned()));
+    let docked_error_id = active_error.as_ref().map(|(id, _)| *id);
+
     let mut log = col().key("log").w_full().gap(10.0).px(16.0).pt(12.0).pb(10.0);
     if is_empty {
         let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
@@ -6501,8 +6535,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             &ui.expanded_groups,
             live_tail,
             ui.tts_speaking,
+            ui.tts_paused,
             &ui.tts_text,
             ui.tts_active_range,
+            docked_error_id,
             ui.copied_entry.map(|(id, _)| id),
             bubble_max_w,
             t,
@@ -6525,7 +6561,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     };
 
     // ── Tucked-Drawer Banners + Elevated Opaque Composer Card (matches T3 Code ComposerBanner.tsx) ──
-    let mut attached_banners: Vec<(El, bool)> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BannerTone {
+        Neutral,
+        Warning,
+        Error,
+    }
+    let mut attached_banners: Vec<(El, BannerTone)> = Vec::new();
 
     // 1. Compact single-row Read-Aloud bar (matches T3 Code ReadAloudBar.tsx: 32px height, matched
     //    12.5px optical Pause & Stop icons, compact "Reading" label at 260px for localization headroom).
@@ -6582,7 +6624,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| ui.cycle_tts_speed())
             .child(text(speed_label).font(font(11.0, 500.0)).color(t.text))
             .child(glyph(&icons::CHEVRON_DOWN, 10.5, speed_chev_ink));
-        let speed_slot = row().w(if narrow { 50.0 } else { 62.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
+        let speed_slot = row().w(if narrow { 44.0 } else { 62.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
 
         // Matched 12.5px Square stop icon matching Pause in optical size and secondary tone.
         let stop_speak = el()
@@ -6601,8 +6643,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(glyph(&icons::STOP, 12.5, bar_icon_ink));
 
         // Use concise localized label ("Reading" / "Lendo") at narrow widths (<292px) and group the
-        // live waveform cleanly with the label on the left so open breathing room sits between status
-        // and playback controls instead of cramming the waveform against "1.25×".
+        // live waveform cleanly with the label on the left with balanced breathing room before controls.
         let read_title = if ui.tts_paused {
             tr("panel.paused")
         } else if narrow {
@@ -6620,7 +6661,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .center_y()
                 .child(pause_resume_btn)
                 .child(text(read_title).font(font(11.5, 500.0)).color(t.text).truncate())
-                .child(el().pl(2.0).child(wave))
+                .child(el().pl(4.0).child(wave))
                 .child(el().grow(1.0))
                 .child(speed_slot)
                 .child(stop_speak)
@@ -6645,11 +6686,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .child(speed_slot)
                 .child(stop_speak)
         };
-        attached_banners.push((bar, false));
+        attached_banners.push((bar, BannerTone::Neutral));
     }
 
     // 2. Calm amber Paused banner: states the concrete reason ("step limit (25)") at standard width
-    //    and compacts cleanly to "25 steps" at 260px narrow for localization headroom.
+    //    and preserves the reason ("step limit") at 260px narrow instead of repeating step count.
     if !ui.busy
         && let Some(res) = &ui.resumable
     {
@@ -6657,7 +6698,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             agent::PauseReason::StepLimit(n) => (
                 tr("panel.paused"),
                 if narrow {
-                    tr_with("panel.steps_detail", &[("count", &n)])
+                    tr("panel.paused_step_limit_short").to_owned()
                 } else {
                     tr_with("panel.paused_step_limit", &[("count", &n)])
                 },
@@ -6712,7 +6753,42 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                         .child(status_row),
                 )
                 .child(dismiss_btn),
-            true,
+            BannerTone::Warning,
+        ));
+    }
+
+    // 2b. Tucked crimson Error ComposerBanner (mirrors T3 Code `ComposerBanner` `variant="error"`),
+    //     paired with the primary `Try again` pill in the composer and `Enter / Esc` keyboard affordance.
+    if let Some((_, err_text)) = &active_error {
+        let err_red = if t.dark { Rgba(248, 113, 113, 1.0).color() } else { Rgba(200, 42, 42, 1.0).color() };
+        let dismiss_err = el()
+            .key("error-dismiss")
+            .role("button")
+            .label(tr("panel.dismiss_error"))
+            .help(tr("panel.dismiss_error"))
+            .size(22.0, 22.0)
+            .corners([6.0, 7.5, 6.0, 6.0])
+            .center()
+            .hover(t.hover)
+            .press(t.press)
+            .on_press(|ui: &mut Ui| {
+                ui.dismiss_active_error();
+            })
+            .child(glyph(&icons::CLOSE, 11.5, aa_muted));
+
+        attached_banners.push((
+            row()
+                .key("error-banner")
+                .w_full()
+                .min_h(32.0)
+                .px(9.0)
+                .py(6.5)
+                .gap(7.0)
+                .center_y()
+                .child(glyph(&icons::WARN, 12.5, err_red))
+                .child(text(err_text.clone()).font(font(11.5, 450.0)).color(t.text).wrap().grow(1.0).min_w(0.0))
+                .child(dismiss_err),
+            BannerTone::Error,
         ));
     }
 
@@ -6740,7 +6816,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .center_y()
                 .child(button("confirm-yes", tr("confirm.yes"), tr("confirm.yes"), true))
                 .child(button("confirm-no", tr("confirm.no"), tr("confirm.no"), false)),
-            false,
+            BannerTone::Neutral,
         ));
     }
 
@@ -6773,14 +6849,14 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         choices = choices
             .child(pill("cross-fill", tr("fill.fill_anyway").into(), fill::CrossAnswer::FillHere, !pending.crossing))
             .child(pill("cross-cancel", tr("fill.cancel").into(), fill::CrossAnswer::Cancel, false));
-        attached_banners.push((choices, false));
+        attached_banners.push((choices, BannerTone::Neutral));
     }
 
     // ── Two-tier T3 Code Composer Card (100% browser-agent native, voice-first) ──
     let can_send = !ui.composer.text.trim().is_empty();
     let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
     let has_partial_voice = is_hearing && !ui.heard.trim().is_empty();
-    let last_is_error = ui.log.last().is_some_and(|e| e.role == Role::Error);
+    let last_is_error = active_error.is_some();
     let placeholder = if has_partial_voice {
         ui.heard.as_str()
     } else if is_hearing {
@@ -6836,19 +6912,19 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         }
         let rec_fill = if t.dark { t.accent.alpha(0.14) } else { t.accent.alpha(0.09) };
         let rec_edge = if t.dark { t.accent.alpha(0.36) } else { t.accent.alpha(0.28) };
-        let inner_sep = if t.dark { t.accent.alpha(0.26) } else { t.accent.alpha(0.22) };
+        let inner_sep = if t.dark { t.accent.alpha(0.34) } else { t.accent.alpha(0.30) };
         let cancel_voice = el()
             .key("voice-cancel")
             .role("button")
             .label(tr("panel.close"))
             .help(tr("panel.close"))
-            .size(22.0, 22.0)
-            .radius(11.0)
+            .size(24.0, 24.0)
+            .radius(12.0)
             .center()
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| ui.cancel())
-            .child(glyph(&icons::CLOSE, 11.5, bar_icon_ink));
+            .child(glyph(&icons::CLOSE, 13.0, bar_icon_ink));
         let stop_capture = row()
             .key("pmic")
             .role("button")
@@ -7017,6 +7093,24 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(glyph(&icons::PLAY, 9.0, t.on_accent))
             .child(text(tr("panel.resume")).font(font(if narrow { 11.0 } else { 11.5 }, 600.0)).color(t.on_accent));
         right_actions = right_actions.child(resume_cta);
+    } else if active_error.is_some() {
+        let retry_text = if narrow { tr("panel.try_again_short") } else { tr("panel.try_again") };
+        let retry_cta = row()
+            .key("banner-retry")
+            .role("button")
+            .label(tr("panel.try_again"))
+            .help(tr("panel.try_again_help"))
+            .h(if narrow { 26.0 } else { 28.0 })
+            .px(if narrow { 8.5 } else { 11.0 })
+            .radius(14.0)
+            .gap(4.5)
+            .center_y()
+            .fill(t.accent)
+            .hover_brightness(1.06)
+            .on_press(|ui: &mut Ui| ui.retry_last_request())
+            .child(glyph(&icons::RELOAD, 10.5, t.on_accent))
+            .child(text(retry_text).font(font(if narrow { 11.0 } else { 11.5 }, 600.0)).color(t.on_accent));
+        right_actions = right_actions.child(retry_cta);
     } else {
         right_actions = right_actions.child(
             el().key("send")
@@ -7102,6 +7196,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                             ui.dismiss_resumable();
                             return true;
                         }
+                        if ui.dismiss_active_error() {
+                            return true;
+                        }
                     }
                     false
                 }),
@@ -7134,24 +7231,32 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         composer_card = composer_card.mt(-12.0);
     }
 
-    // T3 Code tucked-drawer attachment: 12px horizontal inset matches composer's 12px corner radius
-    // so the drawer's walls tuck cleanly behind the flat top edge with zero corner gaps.
+    // T3 Code tucked-drawer attachment: 14px horizontal inset clears composer's 12px corner radius
+    // + 1px border so drawer walls tuck seamlessly behind the flat top edge with zero corner steps.
     let mut composer_dock = col().key("composer-dock").w_full().gap(0.0);
     if has_banners {
-        let is_warning = attached_banners.iter().any(|(_, warn)| *warn) && attached_banners.len() == 1;
-        let drawer_fill = if is_warning {
-            if t.dark { Rgba(46, 39, 28, 1.0).color() } else { Rgba(254, 248, 235, 1.0).color() }
-        } else if t.dark {
-            Rgba(33, 33, 37, 1.0).color()
-        } else {
-            Rgba(236, 238, 243, 1.0).color()
+        let drawer_tone = if attached_banners.len() == 1 { attached_banners[0].1 } else { BannerTone::Neutral };
+        let drawer_fill = match drawer_tone {
+            BannerTone::Warning => {
+                if t.dark { Rgba(46, 39, 28, 1.0).color() } else { Rgba(254, 248, 235, 1.0).color() }
+            }
+            BannerTone::Error => {
+                if t.dark { Rgba(49, 29, 31, 1.0).color() } else { Rgba(254, 242, 242, 1.0).color() }
+            }
+            BannerTone::Neutral => {
+                if t.dark { Rgba(33, 33, 37, 1.0).color() } else { Rgba(236, 238, 243, 1.0).color() }
+            }
         };
-        let drawer_edge = if is_warning {
-            if t.dark { Rgba(251, 191, 36, 0.30).color() } else { Rgba(217, 119, 6, 0.30).color() }
-        } else if t.dark {
-            Rgba(255, 255, 255, 0.11).color()
-        } else {
-            Rgba(0, 0, 0, 0.15).color()
+        let drawer_edge = match drawer_tone {
+            BannerTone::Warning => {
+                if t.dark { Rgba(251, 191, 36, 0.30).color() } else { Rgba(217, 119, 6, 0.30).color() }
+            }
+            BannerTone::Error => {
+                if t.dark { Rgba(248, 113, 113, 0.34).color() } else { Rgba(220, 38, 38, 0.28).color() }
+            }
+            BannerTone::Neutral => {
+                if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.15).color() }
+            }
         };
         let mut drawer = col()
             .key("banner-drawer")
@@ -7178,13 +7283,19 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             tr_with("panel.hint_listening", &[("key", &key)])
         }
     } else if ui.tts_speaking {
-        tr("panel.hint_esc_silence").to_owned()
+        if ui.tts_paused {
+            tr("panel.hint_esc_stop_reading").to_owned()
+        } else {
+            tr("panel.hint_esc_silence").to_owned()
+        }
     } else if ui.busy && can_send {
         tr_with("panel.hint_redirect", &[("enter", &enter_key_name())])
     } else if ui.busy {
         tr("panel.hint_esc_stop").to_owned()
     } else if ui.resumable.is_some() {
         tr_with("panel.hint_resume", &[("enter", &enter_key_name())])
+    } else if active_error.is_some() {
+        tr_with("panel.hint_retry", &[("enter", &enter_key_name())])
     } else {
         tr_with("panel.hint_idle_talk", &[("key", &key)])
     };
@@ -7291,8 +7402,10 @@ fn timeline_rows(
     expanded: &HashSet<u64>,
     live_tail: Option<(&str, Option<Instant>, bool)>,
     tts_speaking: bool,
+    tts_paused: bool,
     tts_text: &str,
     tts_active_range: Option<(usize, usize)>,
+    docked_error_id: Option<u64>,
     copied_id: Option<u64>,
     bubble_max_w: f32,
     t: &Theme,
@@ -7339,10 +7452,24 @@ fn timeline_rows(
             }
         } else {
             let e = &entries[i];
+            if e.role == Role::Error && docked_error_id == Some(e.id) {
+                // Active failure is docked in the tucked crimson ComposerBanner above the composer
+                // (never duplicated as a floating card in the timeline).
+                i += 1;
+                continue;
+            }
             if e.role == Role::Said {
                 let is_playing = tts_speaking && tts_text == e.text;
                 let is_last = last_said_id == Some(e.id);
-                out.push(said_entry(t, e, is_playing, if is_playing { tts_active_range } else { None }, is_last, copied_id == Some(e.id)));
+                out.push(said_entry(
+                    t,
+                    e,
+                    is_playing,
+                    is_playing && tts_paused,
+                    if is_playing { tts_active_range } else { None },
+                    is_last,
+                    copied_id == Some(e.id),
+                ));
             } else {
                 out.push(entry_with_width(t, e, bubble_max_w));
             }
@@ -7430,12 +7557,12 @@ fn work_group_el(
     let chev = if expanded { &icons::CHEVRON_DOWN } else { &icons::EXPAND };
     let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
     let done_green = if t.dark { Rgba(52, 211, 153, 1.0).color() } else { Rgba(15, 118, 56, 1.0).color() };
-    let fail_red = if t.dark { Rgba(248, 113, 113, 0.80).color() } else { Rgba(200, 42, 42, 0.78).color() };
+    let fail_red = if t.dark { Rgba(248, 113, 113, 0.86).color() } else { Rgba(200, 42, 42, 0.84).color() };
+    let pause_amber = if t.dark { Rgba(251, 191, 36, 0.92).color() } else { Rgba(180, 83, 9, 0.92).color() };
 
     let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.68).color() };
-    // Fixed-width 13px status glyph slot across EVERY WorkLog state so step counts align
-    // pixel-for-pixel vertically; amber stays reserved exclusively for the tucked Paused banner
-    // (paused WorkLog uses a quiet neutral dot instead of repeating the banner's `||` glyph).
+    // Fixed-width 13px semantic status glyph slot across EVERY WorkLog state so step counts align
+    // pixel-for-pixel vertically and each status icon echoes its docked lifecycle banner.
     let status_glyph = if is_live_tail {
         let mut dot = el().size(6.5, 6.5).radius(3.25).fill(if is_stopping { t.text3 } else { working_ink });
         if !is_stopping {
@@ -7447,7 +7574,7 @@ fn work_group_el(
     } else if is_failed {
         el().size(13.0, 13.0).center().child(glyph(&icons::CLOSE, 12.5, fail_red))
     } else if is_paused_tail {
-        el().size(13.0, 13.0).center().child(el().size(5.5, 5.5).radius(2.75).fill(aa_muted))
+        el().size(13.0, 13.0).center().child(glyph(&icons::PAUSE, 11.0, pause_amber))
     } else if is_redirected {
         el().size(13.0, 13.0).center().child(glyph(&icons::REDIRECT, 11.5, aa_muted))
     } else {
@@ -7479,12 +7606,16 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Show concise summary on collapsed groups (and paused peek groups), omitting redundant
-    // trailing summary when the full step list is manually expanded right underneath.
-    if !is_live_tail
-        && (!expanded || is_paused_tail)
-        && let Some(preview) = work_group_summary(steps)
-    {
+    // Keep the semantic summary consistent across collapsed AND expanded headers; failed runs show
+    // a crisp "Failed" outcome instead of truncating the last succeeded step before the error.
+    let preview = if is_live_tail {
+        None
+    } else if is_failed {
+        Some(tr("panel.work_failed").to_owned())
+    } else {
+        work_group_summary(steps)
+    };
+    if let Some(preview) = preview {
         header = header
             .child(text("·").font(font(size::SMALL, 400.0)).color(t.text3))
             .child(label(preview, size::CAPTION, aa_muted).truncate().grow(1.0).min_w(0.0));
@@ -7553,18 +7684,32 @@ fn work_group_el(
     group
 }
 
-fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usize, usize)>, is_last: bool, is_copied: bool) -> El {
+fn said_entry(
+    t: &Theme,
+    e: &Entry,
+    is_playing: bool,
+    is_paused: bool,
+    active_range: Option<(usize, usize)>,
+    is_last: bool,
+    is_copied: bool,
+) -> El {
     let key = format!("m{}", e.id);
     // Clean three-state WCAG AA read-aloud spotlight with ZERO font-weight reflow and ZERO
     // hyperlink-like underlines:
-    // - already-read prefix (`0..start`): clearly stepped-back muted ink (~48% dark / ~52% light)
+    // - already-read prefix (`0..start`): stepped-back muted ink (~48% dark / ~62% light >= 4.5:1 AA)
     // - active sentence (`start..end`): 100% crisp primary ink (400 weight, zero reflow) on a
-    //   whisper-soft translucent accent wash (~12% dark / ~11% light)
-    // - upcoming unread suffix (`end..len`): distinct calm ~80% ink (brighter than read, softer than active)
+    //   soft translucent accent wash while speaking, calming to neutral slate when paused
+    // - upcoming unread suffix (`end..len`): calm ~80% dark / ~84% light ink
     let prose = if is_playing {
-        let hl_bg = if t.dark { Rgba(96, 165, 250, 0.13).color() } else { Rgba(37, 99, 235, 0.11).color() };
-        let read_ink = if t.dark { Rgba(255, 255, 255, 0.48).color() } else { Rgba(0, 0, 0, 0.52).color() };
-        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.80).color() } else { Rgba(0, 0, 0, 0.78).color() };
+        let hl_bg = if is_paused {
+            if t.dark { Rgba(148, 163, 184, 0.12).color() } else { Rgba(100, 116, 139, 0.10).color() }
+        } else if t.dark {
+            Rgba(96, 165, 250, 0.13).color()
+        } else {
+            Rgba(37, 99, 235, 0.11).color()
+        };
+        let read_ink = if t.dark { Rgba(255, 255, 255, 0.48).color() } else { Rgba(0, 0, 0, 0.62).color() };
+        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.80).color() } else { Rgba(0, 0, 0, 0.84).color() };
         let valid_range = active_range
             .filter(|&(s, end)| s < end && end <= e.text.len() && e.text.is_char_boundary(s) && e.text.is_char_boundary(end))
             .or_else(|| crate::split_sentence_ranges(&e.text).into_iter().next());
@@ -7573,7 +7718,7 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
             if start > 0 {
                 spans.push(Span::new(0, start).color(read_ink));
             }
-            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 1.0));
+            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 2.0));
             if end < e.text.len() {
                 spans.push(Span::new(end, e.text.len()).color(upcoming_ink));
             }
@@ -7676,47 +7821,21 @@ fn entry_with_width(t: &Theme, e: &Entry, bubble_max_w: f32) -> El {
         }
         Role::Said => text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.5)).color(t.text).key(key).wrap().w_full().px(4.0),
         Role::Error => {
-            // Calm T3 Code error card: restrained tint/border, readable primary prose, and a
-            // translucent surface Try again button harmonizing with the tinted card in dark mode.
-            let err_red = if t.dark { Rgba(248, 113, 113, 1.0).color() } else { Rgba(200, 42, 42, 1.0).color() };
-            let btn_fill = if t.dark { Rgba(255, 255, 255, 0.10).color() } else { Rgba(255, 255, 255, 0.96).color() };
-            let btn_edge = if t.dark { Rgba(255, 255, 255, 0.20).color() } else { Rgba(0, 0, 0, 0.14).color() };
-            let btn_fg = if t.dark { Color::WHITE } else { t.text };
-            let retry_btn = row()
-                .key(format!("m{}-retry", e.id))
-                .role("button")
-                .label(tr("panel.try_again"))
-                .h(26.0)
-                .px(10.5)
-                .radius(6.5)
-                .gap(5.0)
-                .center_y()
-                .fill(btn_fill)
-                .border(0.75, btn_edge)
-                .shadow(0.0, 1.0, Rgba(0, 0, 0, if t.dark { 0.22 } else { 0.07 }).color())
-                .hover(t.hover)
-                .press(t.press)
-                .on_press(|ui: &mut Ui| ui.retry_last_request())
-                .child(glyph(&icons::RELOAD, 11.5, btn_fg))
-                .child(text(tr("panel.try_again")).font(font(11.5, 500.0)).color(btn_fg));
-            col()
+            // Historical or dismissed failure stays in the transcript as a compact inline error
+            // row (active failures dock in the tucked crimson ComposerBanner above the composer).
+            let err_red = if t.dark { Rgba(248, 113, 113, 0.90).color() } else { Rgba(200, 42, 42, 0.90).color() };
+            row()
                 .key(key)
                 .w_full()
-                .pl(15.0)
-                .pr(12.0)
-                .py(9.5)
-                .radius(10.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
                 .fill(err_red.alpha(if t.dark { 0.07 } else { 0.055 }))
-                .border(0.75, err_red.alpha(0.28))
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(el().pt(2.0).child(glyph(&icons::WARN, 13.5, err_red)))
-                        .child(text(e.text.clone()).font(font(size::SMALL, 400.0).lh(18.5)).color(t.text).wrap().grow(1.0).min_w(0.0)),
-                )
-                .child(row().pl(21.5).child(retry_btn))
+                .border(0.75, err_red.alpha(0.24))
+                .gap(7.0)
+                .center_y()
+                .child(glyph(&icons::WARN, 12.5, err_red))
+                .child(text(e.text.clone()).font(font(size::SMALL, 400.0).lh(18.0)).color(t.text).wrap().grow(1.0).min_w(0.0))
         }
         Role::Ask => col()
             .key(key)
@@ -8088,8 +8207,14 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         demo_logiforms_tab(ui);
         ui.prefs.theme = "light".into();
         ui.prefs.panel = true;
-        ui.prefs.agent_provider = "antigravity".into();
-        ui.prefs.model = "gemini-4-hydrogen-low".into();
+        demo_multistep_log(ui);
+        let reply = "I reached the Logiforms sample forms page. Which demo form would you like me to open and fill out?";
+        ui.add_log(Role::Said, reply.into(), false);
+    }),
+    ("panel-light-speaking", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.theme = "light".into();
+        ui.prefs.panel = true;
         demo_multistep_log(ui);
         let reply = "I reached the Logiforms sample forms page. Which demo form would you like me to open and fill out?";
         ui.add_log(Role::Said, reply.into(), false);
@@ -8102,6 +8227,14 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.panel = true;
     }),
     ("panel-narrow", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.panel = true;
+        ui.prefs.panel_width = PANEL_MIN;
+        demo_multistep_log(ui);
+        let reply = "I reached the Logiforms sample forms page. Which demo form would you like me to open and fill out?";
+        ui.add_log(Role::Said, reply.into(), false);
+    }),
+    ("panel-narrow-paused", |ui| {
         demo_logiforms_tab(ui);
         ui.prefs.panel = true;
         ui.prefs.panel_width = PANEL_MIN;
@@ -8942,6 +9075,27 @@ mod tests {
         assert!(r.state.expanded_groups.contains(&first_id));
         // Meaningful summary prefers "Filled 2 fields" over trailing scroll.
         assert_eq!(work_group_summary(&r.state.log[1..]).as_deref(), Some("Filled 2 fields"));
+    }
+
+    #[test]
+    fn tucked_error_banner_supports_retry_and_escape_dismiss() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        ui.add_log(Role::User, "Open the form".into(), false);
+        ui.add_log(Role::Step, "Opened logiforms.com".into(), false);
+        ui.add_log(Role::Error, "The form page timed out before loading.".into(), false);
+        let err_id = ui.log.last().unwrap().id;
+        let mut r = rt(ui);
+        assert!(r.find("error-banner").is_some(), "active error docks as tucked ComposerBanner");
+        assert!(r.find("banner-retry").is_some(), "primary Try again CTA appears in composer");
+        assert!(r.find(&format!("m{err_id}")).is_none(), "docked error is not duplicated in timeline");
+        // Escape dismisses the docked error banner and preserves the error inline in history.
+        r.key(Key::Escape.into());
+        r.frame(0.1);
+        assert!(r.find("error-banner").is_none());
+        assert!(r.find("banner-retry").is_none());
+        assert!(r.find(&format!("m{err_id}")).is_some());
     }
 
     #[test]
