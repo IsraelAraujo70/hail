@@ -6366,11 +6366,21 @@ fn enter_key_name() -> &'static str {
 fn live_activity_row(live_status: &str, working_started: Option<Instant>, stopping: bool, nested: bool, t: &Theme) -> El {
     let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
     let live_label = if live_status.is_empty() { tr("status.thinking").to_owned() } else { live_status.to_owned() };
-    let mut live_dot = el().size(6.5, 6.5).radius(3.25).fill(if stopping { t.text3 } else { working_ink });
+    // Use the semantic browser-action icon for the active step row (differentiating it cleanly
+    // from the WorkLog header's pulsing blue dot so two identical blue dots never stack).
+    let lower = live_label.to_ascii_lowercase();
+    let live_icon = if lower.starts_with("reading") || lower.starts_with("lendo") || lower.starts_with("opening") || lower.starts_with("abrindo") {
+        &icons::GLOBE
+    } else if lower.starts_with("thinking") || lower.starts_with("pensando") {
+        &icons::SPARKLES
+    } else {
+        step_icon(&live_label)
+    };
+    let mut active_glyph = glyph(live_icon, if nested { 12.5 } else { 13.0 }, if stopping { t.text3 } else { working_ink });
     if !stopping {
-        live_dot = live_dot.looping(LoopSpec::opacity(1.1, 0.55, 0.55, 1.0));
+        active_glyph = active_glyph.looping(LoopSpec::opacity(1.2, 0.6, 0.65, 1.0));
     }
-    let dot_slot = el().size(if nested { 12.5 } else { 13.0 }, 13.0).center().child(live_dot);
+    let icon_slot = el().size(if nested { 12.5 } else { 13.0 }, 13.0).center().child(active_glyph);
     let mut live = row()
         .key("thinking")
         .w_full()
@@ -6379,7 +6389,7 @@ fn live_activity_row(live_status: &str, working_started: Option<Instant>, stoppi
         .py(1.5)
         .gap(if nested { 7.0 } else { 8.0 })
         .center_y()
-        .child(dot_slot)
+        .child(icon_slot)
         .child(
             row()
                 .grow(1.0)
@@ -6538,12 +6548,12 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             ));
 
         let bars: &[f32] = if narrow { &[0.55, 0.95, 0.7] } else { &[0.5, 0.95, 0.65, 0.85] };
-        let mut wave = row().key("tts-wave").center_y().gap(2.0).h(12.0);
+        let mut wave = row().key("tts-wave").center_y().gap(if narrow { 1.5 } else { 2.0 }).h(12.0);
         for (i, amp) in bars.iter().enumerate() {
             let h = if ui.tts_paused { 3.5 } else { (3.5 + 8.0 * amp).round() };
             let mut b = el()
                 .key(format!("tts-b{i}"))
-                .w(2.0)
+                .w(if narrow { 1.8 } else { 2.0 })
                 .h(h)
                 .radius(1.0)
                 .fill(if ui.tts_paused { t.text3 } else { speaking_ink });
@@ -6570,7 +6580,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| ui.cycle_tts_speed())
             .child(text(speed_label).font(font(11.0, 500.0)).color(bar_icon_ink))
             .child(glyph(&icons::CHEVRON_DOWN, 10.0, bar_icon_ink));
-        let speed_slot = row().w(if narrow { 50.0 } else { 56.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
+        let speed_slot = row().w(if narrow { 46.0 } else { 56.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
 
         // Matched 12.5px Square stop icon matching Pause in optical size and secondary tone.
         let stop_speak = el()
@@ -6588,17 +6598,16 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             })
             .child(glyph(&icons::STOP, 12.5, bar_icon_ink));
 
-        // Consistent terminology ("Reading aloud"); hide decorative waveform below narrow
-        // threshold so Reading aloud, fixed-width speed, and Stop keep generous breathing room
-        // even in longer locales (e.g. PT-BR "Lendo em voz alta").
+        // Keep a compact 3-bar live audio indicator even at 260px when the localized label fits
+        // cleanly (<=14 chars); drop waveform only for longer translations like "Lendo em voz alta".
         let read_title = if ui.tts_paused { tr("panel.paused") } else { tr("panel.reading_aloud") };
-        let show_wave = !narrow;
+        let show_wave = !narrow || read_title.chars().count() <= 14;
         let mut bar = row()
             .key("read-aloud-bar")
             .w_full()
             .h(32.0)
-            .px(8.0)
-            .gap(6.0)
+            .px(if narrow { 6.5 } else { 8.0 })
+            .gap(if narrow { 5.0 } else { 6.0 })
             .center_y()
             .child(pause_resume_btn)
             .child(
@@ -6740,6 +6749,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     let can_send = !ui.composer.text.trim().is_empty();
     let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
     let has_partial_voice = is_hearing && !ui.heard.trim().is_empty();
+    let last_is_error = ui.log.last().is_some_and(|e| e.role == Role::Error);
     let placeholder = if has_partial_voice {
         ui.heard.as_str()
     } else if is_hearing {
@@ -6748,6 +6758,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         tr("panel.ask_placeholder_steer")
     } else if ui.resumable.is_some() {
         tr("panel.ask_placeholder_paused")
+    } else if last_is_error {
+        tr("panel.ask_placeholder_error")
     } else {
         tr("panel.ask_placeholder")
     };
@@ -6777,9 +6789,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         left_slot = left_slot.child(page_chip);
     }
 
-    // Clean circular 28×28 ghost Mic button when idle/armed; while actively capturing speech,
-    // expands into a prominent soft-red live recording pill with crisp recording dot and waveform
-    // bars (unmistakable active capture without a competing bright-blue Send button).
+    // Clean circular ghost Mic button when idle/armed; while actively capturing speech,
+    // expands into a calm accent-tinted live voice pill (reserving red strictly for agent Stop)
+    // paired with a secondary `×` cancel button to its left and the primary blue Send `↑` on the far right.
     let live_red = if t.dark { Rgba(255, 86, 78, 1.0).color() } else { Rgba(220, 38, 38, 1.0).color() };
     let voice_ctl = if is_hearing {
         let l = (ui.level * 30.0).min(1.0).max(0.45);
@@ -6787,25 +6799,25 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         let mut wave = row().center_y().gap(2.0).h(14.0);
         for (i, s) in shape.iter().enumerate() {
             let h = 4.0 + (10.0 * l * s).round();
-            let mut b = el().key(format!("pmic-b{i}")).w(2.5).h(h).radius(1.25).fill(if t.dark { Color::WHITE } else { live_red });
+            let mut b = el().key(format!("pmic-b{i}")).w(2.5).h(h).radius(1.25).fill(speaking_ink);
             b = b.looping(LoopSpec::opacity(0.85 + i as f64 * 0.12, 0.4 + i as f64 * 0.1, 0.72, 1.0));
             wave = wave.child(b);
         }
-        let rec_fill = if t.dark { Rgba(239, 68, 68, 0.18).color() } else { Rgba(220, 38, 38, 0.10).color() };
-        let rec_edge = if t.dark { Rgba(248, 113, 113, 0.44).color() } else { Rgba(220, 38, 38, 0.34).color() };
+        let rec_fill = if t.dark { t.accent.alpha(0.14) } else { t.accent.alpha(0.09) };
+        let rec_edge = if t.dark { t.accent.alpha(0.36) } else { t.accent.alpha(0.28) };
         row()
             .key("pmic")
             .role("button")
             .label(tr("mic.hearing"))
             .help(tr("mic.hearing"))
             .h(28.0)
-            .px(11.0)
+            .px(10.0)
             .radius(14.0)
-            .gap(6.5)
+            .gap(6.0)
             .center_y()
             .fill(rec_fill)
             .border(0.75, rec_edge)
-            .hover(live_red.alpha(0.24))
+            .hover(t.accent.alpha(0.20))
             .on_press(|ui: &mut Ui| {
                 if ui.prefs.mic_mode == "push" {
                     ui.push(false);
@@ -6813,7 +6825,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                     ui.toggle_listening();
                 }
             })
-            .child(el().size(7.0, 7.0).radius(3.5).fill(live_red))
+            .child(el().size(6.5, 6.5).radius(3.25).fill(live_red))
             .child(wave)
     } else {
         let look = ui.mic_look();
@@ -6852,7 +6864,28 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // - paused + empty draft → labelled `▶ Resume` blue pill at BOTH 360px and 260px narrow
     //   while keeping the full domain and mic button intact.
     let disabled_send_fill = if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.08).color() };
-    let mut right_actions = row().center_y().gap(if narrow { 4.0 } else { 5.5 }).child(voice_ctl);
+    let mut right_actions = row().center_y().gap(if narrow { 4.0 } else { 5.5 });
+    if is_hearing && !ui.busy && !can_send {
+        // Secondary quiet cancel `×` sits left of the live recording pill, keeping the far-right
+        // primary slot reserved for blue Send `↑` (100% consistent with T3 `ComposerPrimaryActions`).
+        right_actions = right_actions
+            .child(
+                el().key("voice-cancel")
+                    .role("button")
+                    .label(tr("panel.close"))
+                    .help(tr("panel.close"))
+                    .size(26.0, 26.0)
+                    .radius(13.0)
+                    .center()
+                    .hover(t.hover)
+                    .press(t.press)
+                    .on_press(|ui: &mut Ui| ui.cancel())
+                    .child(glyph(&icons::CLOSE, 12.5, bar_icon_ink)),
+            )
+            .child(voice_ctl);
+    } else {
+        right_actions = right_actions.child(voice_ctl);
+    }
     if ui.busy && !can_send {
         right_actions = right_actions.child(
             el().key("stop")
@@ -6908,7 +6941,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                     .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
                     .child(glyph(&icons::REDIRECT, 13.5, t.on_accent)),
             );
-    } else if can_send {
+    } else if can_send || is_hearing {
+        // Matches T3 `ComposerPrimaryActions` (`voiceInputActive`): primary blue Send stays in the
+        // far-right slot so click-to-talk users have an unmistakable "Send now" button.
         right_actions = right_actions.child(
             el().key("send")
                 .role("button")
@@ -6919,25 +6954,14 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .center()
                 .fill(t.accent)
                 .hover_brightness(1.06)
-                .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
+                .on_press_tx(move |ui: &mut Ui, tx| {
+                    if is_hearing && ui.composer.text.trim().is_empty() {
+                        ui.push(false);
+                    } else {
+                        ui.submit(tx);
+                    }
+                })
                 .child(glyph(&icons::UP, 14.5, t.on_accent)),
-        );
-    } else if is_hearing {
-        // Quiet circular mouse-cancel `×` beside the live recording pill so mouse-triggered
-        // listening can be cancelled cleanly without a competing Send arrow.
-        right_actions = right_actions.child(
-            el().key("voice-cancel")
-                .role("button")
-                .label(tr("panel.close"))
-                .help(tr("panel.close"))
-                .size(26.0, 26.0)
-                .radius(13.0)
-                .center()
-                .fill(disabled_send_fill)
-                .hover(t.hover)
-                .press(t.press)
-                .on_press(|ui: &mut Ui| ui.cancel())
-                .child(glyph(&icons::CLOSE, 12.0, bar_icon_ink)),
         );
     } else if ui.resumable.is_some() {
         let resume_cta = row()
@@ -7379,6 +7403,7 @@ fn work_group_el(
         .child(status_glyph)
         .child(text(summary.clone()).font(font(size::SMALL, 500.0)).color(if is_live_tail { t.text } else { aa_muted }));
 
+    let chev_ink = if t.dark { Rgba(235, 235, 245, 0.72).color() } else { Rgba(0, 0, 0, 0.72).color() };
     // Align disclosure chevron flush with the 16px left margin of assistant prose (single clean column).
     let mut header = row()
         .key(format!("wg-{group_id}"))
@@ -7395,13 +7420,12 @@ fn work_group_el(
         .hover(t.hover)
         .press(t.press)
         .on_press(move |ui: &mut Ui| ui.toggle_work_group(group_id))
-        .child(glyph(chev, 11.0, aa_muted))
+        .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Show concise summary on collapsed completed/paused/redirected groups; omit redundant text on
-    // failed runs so the error card directly below stays the sole source of truth for the failure.
+    // Show concise last-step summary on ALL collapsed groups (including failed runs, naming the
+    // attempted action rather than repeating the error card's message right below).
     if !is_live_tail
-        && !is_failed
         && (!expanded || is_paused_tail)
         && let Some(preview) = work_group_summary(steps)
     {
@@ -7475,20 +7499,26 @@ fn work_group_el(
 
 fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usize, usize)>, is_last: bool, is_copied: bool) -> El {
     let key = format!("m{}", e.id);
-    // Single restrained read-aloud spotlight (zero text shift, zero jagged per-line highlight
-    // boxes, zero duplicate left rail): keeps prose flush at the 16px WorkLog column while
-    // illuminating the active sentence in full primary ink with a soft accent underline and
-    // stepping surrounding sentences gently back — unmistakably live speech, never OS selection.
+    // Three-state WCAG AA read-aloud progression (zero hyperlink underline, zero bold jump, zero
+    // horizontal shift):
+    // - already-read prefix (`0..start`): calm medium-muted ink (>=4.5:1 AA in both themes)
+    // - active sentence (`start..end`): full primary ink on a whisper-soft tinted wash
+    // - upcoming unread text (`end..len`): normal primary ink
     let prose = if is_playing {
-        let active_line = if t.dark { Rgba(96, 165, 250, 0.58).color() } else { Rgba(37, 99, 235, 0.52).color() };
-        let quiet_ink = if t.dark { Rgba(255, 255, 255, 0.56).color() } else { Rgba(0, 0, 0, 0.48).color() };
+        let hl_bg = if t.dark { Rgba(96, 165, 250, 0.14).color() } else { Rgba(37, 99, 235, 0.09).color() };
+        let read_ink = if t.dark { Rgba(255, 255, 255, 0.66).color() } else { Rgba(0, 0, 0, 0.58).color() };
         let valid_range = active_range
             .filter(|&(s, end)| s < end && end <= e.text.len() && e.text.is_char_boundary(s) && e.text.is_char_boundary(end))
             .or_else(|| crate::split_sentence_ranges(&e.text).into_iter().next());
         if let Some((start, end)) = valid_range {
-            rich(e.text.clone(), vec![Span::new(start, end).color(t.text).weight(500.0).underline(active_line)])
-                .font(font(size::BODY, 400.0).lh(20.5))
-                .color(quiet_ink)
+            let mut spans = Vec::with_capacity(2);
+            if start > 0 {
+                spans.push(Span::new(0, start).color(read_ink));
+            }
+            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 0.0));
+            rich(e.text.clone(), spans)
+                .font(font(size::BODY, 400.0).lh(20.0))
+                .color(t.text)
                 .wrap()
                 .w_full()
         } else {
@@ -7499,8 +7529,7 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
     };
     let mut block = col().key(key).w_full().gap(6.0).child(prose);
 
-    // Tucked Read-Aloud bar is the single playback control while speaking (no duplicate Pause/Stop
-    // below the reply); show Copy cleanly while speaking, or Read aloud + Copy when idle.
+    // Keep Copy pinned in the first slot so starting/stopping Read aloud NEVER shifts Copy horizontally.
     if is_last || is_playing {
         let action_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.72).color() };
         let copy_text = e.text.clone();
@@ -7521,7 +7550,7 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
             .child(glyph(copy_icon, 13.0, action_ink))
             .child(text(copy_label).font(font(size::CAPTION, 500.0)).color(action_ink));
 
-        let mut meta = row().key(format!("m{}-meta", e.id)).ml(-6.0).gap(4.0).center_y();
+        let mut meta = row().key(format!("m{}-meta", e.id)).ml(-6.0).gap(4.0).center_y().child(copy_btn);
         if !is_playing {
             let speak_text = e.text.clone();
             let listen_label = tr("panel.read_aloud");
@@ -7541,7 +7570,6 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
                     .child(text(listen_label).font(font(size::CAPTION, 500.0)).color(action_ink)),
             );
         }
-        meta = meta.child(copy_btn);
         block = block.child(meta);
     }
     block
@@ -7611,8 +7639,9 @@ fn entry_with_width(t: &Theme, e: &Entry, bubble_max_w: f32) -> El {
             col()
                 .key(key)
                 .w_full()
-                .px(11.0)
-                .py(9.0)
+                .pl(15.0)
+                .pr(12.0)
+                .py(9.5)
                 .radius(10.0)
                 .fill(err_red.alpha(if t.dark { 0.07 } else { 0.055 }))
                 .border(0.75, err_red.alpha(0.28))

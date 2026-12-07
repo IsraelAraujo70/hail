@@ -159,6 +159,7 @@ pub const TABLE: super::Table = &[
     ("panel.ask_placeholder_listening", "Listening…"),
     ("panel.ask_placeholder_steer", "Redirect or add an instruction…"),
     ("panel.ask_placeholder_paused", "Tell me what to adjust…"),
+    ("panel.ask_placeholder_error", "Tell me what to try instead…"),
     ("panel.send", "Send"),
     ("panel.send_help", "Send (Return)"),
     ("panel.redirect", "Redirect"),

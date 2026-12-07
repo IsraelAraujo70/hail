@@ -390,7 +390,7 @@ pub mod icons {
     line_icon!(CURSOR, r#"<path d="M5 4l6.2 15.2 2.4-5.4 5.4-2.4z"/><path d="M13.5 13.5l5.5 5.5"/>"#);
     line_icon!(SCROLL, r#"<path d="M12 4.5v15M8.5 8 12 4.5 15.5 8M8.5 16 12 19.5 15.5 16"/>"#);
     line_icon!(TYPE, r#"<rect x="3" y="6.5" width="18" height="11" rx="2.5"/><path d="M7.5 12h6"/>"#);
-    line_icon!(CHAT_LIST, r#"<path d="M5 6.5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H7a2 2 0 0 1-2-2z"/><path d="M8.5 9h7M8.5 12h4.5"/>"#);
+    line_icon!(CHAT_LIST, r#"<path d="M9 7h10M9 12h10M9 17h7"/><circle cx="5" cy="7" r="1"/><circle cx="5" cy="12" r="1"/><circle cx="5" cy="17" r="1"/>"#);
     pub static LOCK: Icon = Icon {
         name: "LOCK",
         view: 24.0,
