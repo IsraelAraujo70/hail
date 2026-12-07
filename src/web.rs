@@ -40,9 +40,10 @@ struct Web {
     radius: f64,
     /// The microphone stream lives here too: cpal streams must stay on the thread that made them.
     stream: Option<cpal::Stream>,
-    /// Each page's camera and microphone prompt and capture observer (media.rs).
+    /// Each page's camera and microphone prompt and capture observer (media.rs), and its dialogs
+    /// and login question (dialogs.rs). Media's go first: they sit in front of the dialogs'.
     #[cfg(target_os = "macos")]
-    media: Vec<(u64, crate::media::Hooks)>,
+    media: Vec<(u64, crate::media::Hooks, crate::dialogs::Hooks)>,
 }
 
 /// The registry is never dropped. A quit ends the process without running destructors (Rune's
@@ -265,11 +266,12 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
     {
         use wry::WebViewExtMacOS;
         let a4 = app.clone();
+        let dialogs = crate::dialogs::attach(&view.webview(), crate::dialogs::show).ok_or("couldn't set up page dialogs")?;
         let on_capture = move |c: crate::media::Capture| app.update(move |ui, tx| ui.page_capture(id, c, tx));
         let hooks = crate::media::attach(&view.webview(), crate::media::prompt, on_capture, move || a4.update(|ui, _| ui.settings.sites = crate::media::sites()));
         // Without its hooks a page would get every device silently (wry's default), so no page.
         let hooks = hooks.ok_or("couldn't set up camera and microphone permissions")?;
-        WEB.with(|w| w.borrow_mut().media.push((id, hooks)));
+        WEB.with(|w| w.borrow_mut().media.push((id, hooks, dialogs)));
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
@@ -391,7 +393,7 @@ pub fn remove(id: u64) {
     let view = WEB.with(|w| {
         let mut w = w.borrow_mut();
         #[cfg(target_os = "macos")]
-        w.media.retain(|(v, _)| *v != id);
+        w.media.retain(|(v, ..)| *v != id);
         let i = w.views.iter().position(|p| p.id == id)?;
         let page = w.views.remove(i);
         if !w.downloads.contains(&id) {
