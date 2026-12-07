@@ -6418,7 +6418,13 @@ fn live_activity_row(live_status: &str, working_started: Option<Instant>, stoppi
     // Use the semantic browser-action icon for the active step row (differentiating it cleanly
     // from the WorkLog header's pulsing blue dot so two identical blue dots never stack).
     let lower = live_label.to_ascii_lowercase();
-    let live_icon = if lower.starts_with("reading") || lower.starts_with("lendo") || lower.starts_with("opening") || lower.starts_with("abrindo") {
+    let live_icon = if lower.starts_with("scanning")
+        || lower.starts_with("examinando")
+        || lower.starts_with("reading")
+        || lower.starts_with("lendo")
+        || lower.starts_with("opening")
+        || lower.starts_with("abrindo")
+    {
         &icons::GLOBE
     } else if lower.starts_with("thinking") || lower.starts_with("pensando") {
         &icons::SPARKLES
@@ -7131,7 +7137,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .fill(t.accent)
             .hover_brightness(1.06)
             .on_press(|ui: &mut Ui| ui.resume_agent())
-            .child(glyph(&icons::PLAY, 9.0, t.on_accent))
+            .child(glyph(&icons::PLAY, 11.5, t.on_accent))
             .child(text(tr("panel.resume")).font(font(if narrow { 11.0 } else { 11.5 }, 600.0)).color(t.on_accent));
         right_actions = right_actions.child(resume_cta);
     } else if active_error.is_some() {
@@ -7149,7 +7155,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .fill(t.accent)
             .hover_brightness(1.06)
             .on_press(|ui: &mut Ui| ui.retry_last_request())
-            .child(glyph(&icons::RELOAD, 10.5, t.on_accent))
+            .child(glyph(&icons::RELOAD, 12.5, t.on_accent))
             .child(text(retry_text).font(font(if narrow { 11.0 } else { 11.5 }, 600.0)).color(t.on_accent));
         right_actions = right_actions.child(retry_cta);
     } else {
@@ -7188,7 +7194,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // Live voice partial transcripts render in a calm neutral-muted draft ink (distinct from
     // committed typed text without looking like a blue link or text selection).
     let placeholder_ink = if has_partial_voice {
-        if t.dark { Rgba(235, 235, 245, 0.78).color() } else { Rgba(0, 0, 0, 0.70).color() }
+        if t.dark { Rgba(235, 235, 245, 0.70).color() } else { Rgba(0, 0, 0, 0.62).color() }
     } else if t.dark {
         t.text3
     } else {
@@ -7610,7 +7616,7 @@ fn work_group_el(
     // so the header number matches the exact visible row count without an off-by-one double-take.
     let step_count = steps.iter().filter(|e| matches!(e.role, Role::Step | Role::Done)).count().max(1);
     let summary = if is_live_tail {
-        tr_with("panel.working_step", &[("n", &(step_count + 1))])
+        tr("panel.working").to_owned()
     } else {
         tr_n("panel.steps_count.one", "panel.steps_count.other", step_count)
     };
@@ -7669,7 +7675,7 @@ fn work_group_el(
     // error three times). When manually collapsed, promote the concise reason into the header.
     let fill_count = steps.iter().filter(|e| e.role == Role::Step && is_fill_step(&e.text)).count();
     let preview = if is_live_tail {
-        None
+        Some(tr_with("panel.working_step", &[("n", &(step_count + 1))]))
     } else if let Some(reason) = failed_reason {
         if expanded {
             None
@@ -8144,7 +8150,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.busy = true;
         ui.acting = false;
         ui.working_started = Some(Instant::now() - Duration::from_secs(14));
-        ui.live_status = "Reading Financial Services Application…".into();
+        ui.live_status = "Scanning Financial Services Application…".into();
     }),
     ("panel-working-steer", |ui| {
         demo_logiforms_tab(ui);
@@ -8158,7 +8164,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.add_log(Role::Step, "Clicked \"Accounting Month-End Form\"".into(), false);
         ui.busy = true;
         ui.working_started = Some(Instant::now() - Duration::from_secs(8));
-        ui.live_status = "Reading Accounting Month-End Form…".into();
+        ui.live_status = "Scanning Accounting Month-End Form…".into();
         ui.composer = TextEdit::new("Use Jane Doe for the contact fields");
         ui.composer_focus = true;
     }),
@@ -8212,7 +8218,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.busy = true;
         ui.acting = false;
         ui.working_started = Some(Instant::now() - Duration::from_secs(14));
-        ui.live_status = "Reading Financial Services Application…".into();
+        ui.live_status = "Scanning Financial Services Application…".into();
     }),
     ("panel-light-steer", |ui| {
         demo_logiforms_tab(ui);
@@ -8225,7 +8231,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.add_log(Role::Step, "Clicked \"Accounting Month-End Form\"".into(), false);
         ui.busy = true;
         ui.working_started = Some(Instant::now() - Duration::from_secs(8));
-        ui.live_status = "Reading Accounting Month-End Form…".into();
+        ui.live_status = "Scanning Accounting Month-End Form…".into();
         ui.composer = TextEdit::new("Use Jane Doe for the contact fields");
         ui.composer_focus = true;
     }),
@@ -8270,7 +8276,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.add_log(Role::Step, "Clicked \"Accounting Month-End Form\"".into(), false);
         ui.busy = true;
         ui.working_started = Some(Instant::now() - Duration::from_secs(8));
-        ui.live_status = "Reading Accounting Month-End Form…".into();
+        ui.live_status = "Scanning Accounting Month-End Form…".into();
         ui.composer = TextEdit::new("Use Jane Doe for the contact fields");
         ui.composer_focus = true;
     }),

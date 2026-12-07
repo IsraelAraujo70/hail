@@ -196,7 +196,7 @@ pub const TABLE: super::Table = &[
     ("panel.page_context_help", "Current tab context"),
     ("panel.steps_count.one", "1 step"),
     ("panel.steps_count.other", "{n} steps"),
-    ("panel.working_step", "Working · step {n}"),
+    ("panel.working_step", "step {n}"),
     ("panel.steps_earlier.one", "Show 1 earlier step"),
     ("panel.steps_earlier.other", "Show {n} earlier steps"),
     ("panel.filled_fields.one", "Filled 1 field"),
