@@ -451,10 +451,10 @@ function scrollPage(direction) {
     if (direction === 'up' || direction === 'top') return 'already at the top of the page';
   }
   if ((direction === 'down' || direction === 'bottom') && after >= max - 2 && max > 0) {
-    return 'scrolled ' + direction + ' (reached bottom)';
+    return 'scrolled to bottom';
   }
   if ((direction === 'up' || direction === 'top') && after <= 2) {
-    return 'scrolled ' + direction + ' (reached top)';
+    return 'scrolled to top';
   }
   return 'scrolled ' + direction;
 }
