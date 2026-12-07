@@ -12,6 +12,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -99,6 +101,19 @@ struct ClaudeCodeChat {
 
 impl ChatProvider for ClaudeCodeChat {
     fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
+        self.run_chat(model, messages, tools, None)
+    }
+
+    fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        self.run_chat(model, messages, tools, Some(cancel))
+    }
+}
+
+impl ClaudeCodeChat {
+    fn run_chat(&self, model: &str, messages: &[Value], tools: &Value, cancel: Option<&AtomicBool>) -> Result<Value, String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("cancelled".into());
+        }
         let (system_prompt, prompt_text) = format_prompt(messages, tools);
         fs::create_dir_all(&self.cwd)
             .map_err(|e| tr_with("providers.claude_code.spawn_failed", &[("path", &self.cwd.display()), ("error", &e)]))?;
@@ -129,8 +144,8 @@ impl ChatProvider for ClaudeCodeChat {
             .spawn()
             .map_err(|e| tr_with("providers.claude_code.spawn_failed", &[("path", &self.binary.display()), ("error", &e)]))?;
 
-        // Write prompt on a separate thread and drain stderr concurrently so large prompts or early
-        // exits never deadlock on OS pipe buffers.
+        // Write prompt and drain both pipes on worker threads so the caller can poll `cancel` and
+        // kill the child immediately without deadlocking on pipe buffers.
         let stdin_writer = child.stdin.take().map(|mut stdin| {
             std::thread::spawn(move || {
                 let _ = stdin.write_all(prompt_text.as_bytes());
@@ -138,15 +153,48 @@ impl ChatProvider for ClaudeCodeChat {
             })
         });
         let stderr_reader = child.stderr.take().map(|err_pipe| std::thread::spawn(move || read_capped(err_pipe, MAX_STDERR_BYTES)));
-        let stdout_text = child.stdout.take().map(|out_pipe| read_capped(out_pipe, MAX_OUTPUT_BYTES)).unwrap_or_default();
+        let stdout_reader = child.stdout.take().map(|out_pipe| std::thread::spawn(move || read_capped(out_pipe, MAX_OUTPUT_BYTES)));
+
+        let status = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdin_writer {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
+                return Err("cancelled".into());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(Duration::from_millis(35)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdin_writer {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(tr_with("providers.claude_code.cli_error", &[("error", &e)]));
+                }
+            }
+        };
 
         if let Some(h) = stdin_writer {
             let _ = h.join();
         }
+        let stdout_text = stdout_reader.and_then(|h| h.join().ok()).unwrap_or_default();
         let stderr_text = stderr_reader.and_then(|h| h.join().ok()).unwrap_or_default();
-        let status = child
-            .wait()
-            .map_err(|e| tr_with("providers.claude_code.cli_error", &[("error", &e)]))?;
 
         handle_cli_output(status.success(), status.code(), &stdout_text, &stderr_text)
     }

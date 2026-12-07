@@ -34,7 +34,7 @@ pub enum FillOutcome {
 }
 
 const PAGE_JS: &str = include_str!("page.js");
-const MAX_STEPS: usize = 10;
+pub const MAX_STEPS: usize = 25;
 
 const SYSTEM: &str = "You are the hands of a hands-free web browser. The user cannot touch the computer; every request comes from their voice through speech-to-text, so expect misheard words and infer what they meant.
 
@@ -247,11 +247,36 @@ pub trait Browser {
     fn active_persona(&self) -> Option<(String, String, String)> {
         None
     }
+    /// Pops a user steering instruction submitted while the agent was already running.
+    fn take_steer(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Tools that don't touch the page: the assistant keeps its hands off it for these.
 fn off_page(name: &str) -> bool {
     matches!(name, "say" | "ask" | "done" | "ignore" | "lock_passwords" | "remember" | "forget" | "use_skill" | "list_skills" | "save_skill" | "delete_skill" | "new_persona" | "save_login")
+}
+
+/// Why a run paused and can be resumed from the composer or voice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseReason {
+    StepLimit(usize),
+    Stopped,
+    TakenOver,
+}
+
+/// Maximum completed steps retained in a paused checkpoint so repeated resumes stay bounded.
+const MAX_STORED_STEPS: usize = 40;
+
+/// Checkpoint of an unfinished run so the user can resume it cleanly without re-explaining the goal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PausedRun {
+    pub command: String,
+    pub steers: Vec<String>,
+    pub voice: bool,
+    pub steps: Vec<String>,
+    pub reason: PauseReason,
 }
 
 pub struct Agent {
@@ -271,8 +296,11 @@ pub struct Agent {
     /// True right after the assistant asked the user to pick among several saved logins, so their
     /// short answer ("ana") doesn't look like an unasked login fill.
     awaiting_login_choice: bool,
+    /// Unfinished run checkpoint kept on stop, takeover, or step budget pause so the user can resume.
+    paused: Option<PausedRun>,
 }
 
+#[derive(Debug)]
 pub enum Outcome {
     Done(String),
     Said(String),
@@ -281,12 +309,49 @@ pub enum Outcome {
     Cancelled,
     /// You clicked or typed in the page while the assistant had it.
     TakenOver,
+    /// Reached the per-run step budget with resumable state preserved.
+    Paused(usize),
     Failed(String),
 }
 
 impl Agent {
     pub fn new(client: Box<dyn ChatProvider>, model: String) -> Self {
-        Self { client, model, instructions: String::new(), memory: Arc::default(), show_cursor: true, identity_persona: None, recent: Vec::new(), awaiting_login_choice: false }
+        Self {
+            client,
+            model,
+            instructions: String::new(),
+            memory: Arc::default(),
+            show_cursor: true,
+            identity_persona: None,
+            recent: Vec::new(),
+            awaiting_login_choice: false,
+            paused: None,
+        }
+    }
+
+    pub fn paused(&self) -> Option<&PausedRun> {
+        self.paused.as_ref()
+    }
+
+    pub fn take_paused(&mut self) -> Option<PausedRun> {
+        self.paused.take()
+    }
+
+    pub fn restore_paused(&mut self, paused: Option<PausedRun>) {
+        self.paused = paused;
+    }
+
+    pub fn clear_paused(&mut self) {
+        self.paused = None;
+    }
+
+    /// Resumes the last paused/stopped/taken-over run from the live page state with a fresh step budget.
+    pub fn resume(&mut self, browser: &dyn Browser, cancel: &Arc<AtomicBool>) -> Outcome {
+        let Some(prev) = self.paused.take() else {
+            return Outcome::Ignored;
+        };
+        let command = prev.command.clone();
+        self.run_with_resume(&command, prev.voice, browser, cancel, Some(prev.steps), prev.steers)
     }
 
     fn page_state(browser: &dyn Browser) -> String {
@@ -375,6 +440,19 @@ impl Agent {
     }
 
     pub fn run(&mut self, command: &str, voice: bool, browser: &dyn Browser, cancel: &Arc<AtomicBool>) -> Outcome {
+        self.paused = None;
+        self.run_with_resume(command, voice, browser, cancel, None, Vec::new())
+    }
+
+    fn run_with_resume(
+        &mut self,
+        command: &str,
+        voice: bool,
+        browser: &dyn Browser,
+        cancel: &Arc<AtomicBool>,
+        prior_steps: Option<Vec<String>>,
+        prior_steers: Vec<String>,
+    ) -> Outcome {
         let started = Instant::now();
         self.identity_persona = None;
         let start_persona = browser.active_persona();
@@ -382,7 +460,7 @@ impl Agent {
         let had_login_choice = std::mem::take(&mut self.awaiting_login_choice);
         // A pending cross-persona (or unasked) fill waits for your yes/open/no; handled here
         // directly so the model can never confirm a password fill itself.
-        if let Some((target_persona, allow_open)) = browser.pending_fill() {
+        if prior_steps.is_none() && let Some((target_persona, allow_open)) = browser.pending_fill() {
             match cross_confirmation(command, &target_persona, allow_open) {
                 Some(answer) => {
                     if let Some(reply) = browser.answer_fill(answer) {
@@ -464,28 +542,60 @@ impl Agent {
         let used_skill = skill.is_some();
         let history = if self.recent.is_empty() { String::new() } else { format!("Earlier requests:\n{}\n\n", self.recent.join("\n")) };
         let skill = skill.map(|s| format!("{s}\n\n")).unwrap_or_default();
+        let initial_page = Self::page_state(browser);
+        let prior_steer_note = if prior_steers.is_empty() {
+            String::new()
+        } else {
+            format!("\nMid-run user updates so far: {}.", prior_steers.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" → "))
+        };
+        let initial_user_prompt = match &prior_steps {
+            Some(done_steps) if !done_steps.is_empty() => format!(
+                "{history}{skill}Current page:\n{initial_page}\n\nResuming earlier request: \"{command}\".{prior_steer_note}\nAlready completed before pausing: {}.\nContinue from the current page state and finish the request.",
+                done_steps.join(" · ")
+            ),
+            Some(_) => format!("{history}{skill}Current page:\n{initial_page}\n\nResuming earlier request: \"{command}\".{prior_steer_note} Continue from the current page state and finish the request."),
+            None => format!("{history}{skill}Current page:\n{initial_page}\n\nUser said: \"{command}\""),
+        };
+        let original_goal = command.to_owned();
+        let mut steers: Vec<String> = prior_steers;
         let mut messages = vec![
             json!({"role": "system", "content": format!("{SYSTEM}{context}")}),
-            json!({"role": "user", "content": format!("{history}{skill}Current page:\n{}\n\nUser said: \"{command}\"", Self::page_state(browser))}),
+            json!({"role": "user", "content": initial_user_prompt}),
         ];
         let mut actions: Vec<String> = Vec::new();
         // What it did on the way, for the log of earlier requests (a skill is made from these).
-        let mut steps: Vec<String> = Vec::new();
+        let mut steps: Vec<String> = prior_steps.unwrap_or_default();
         // Whether its hands have been on the page this request (so you could have taken over).
         let mut held = false;
         let mut asked_login = false;
+        let mut last_page_msg_idx: Option<usize> = None;
+        let mut last_page_summary = page_summary_line(&initial_page);
+        let mut current_page_url = page_url_of(&initial_page);
         let outcome = 'turns: {
-            for _ in 0..MAX_STEPS {
+            for step_idx in 0..MAX_STEPS {
                 if cancel.load(Ordering::Relaxed) {
                     break 'turns Outcome::Cancelled;
+                }
+                if step_idx > 0
+                    && let Some(steer) = browser.take_steer()
+                {
+                    steers.push(steer.clone());
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!("User redirected mid-run: \"{steer}\". Adjust your plan immediately based on the current page state."),
+                    }));
                 }
                 browser.acting(false);
                 browser.status(tr("status.thinking"), "busy");
                 let t = Instant::now();
-                let msg = match self.client.chat(&self.model, &messages, &tools) {
+                let msg = match self.client.chat_cancellable(&self.model, &messages, &tools, cancel) {
                     Ok(m) => m,
+                    Err(_) if cancel.load(Ordering::Relaxed) => break 'turns Outcome::Cancelled,
                     Err(e) => break 'turns Outcome::Failed(e),
                 };
+                if cancel.load(Ordering::Relaxed) {
+                    break 'turns Outcome::Cancelled;
+                }
                 let names: Vec<&str> = msg["tool_calls"].as_array().into_iter().flatten().filter_map(|c| c["function"]["name"].as_str()).collect();
                 eprintln!("[agent]   model {:.2}s -> {}", t.elapsed().as_secs_f32(), names.join(", "));
                 let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -495,6 +605,7 @@ impl Agent {
                 }
                 let mut finish = None;
                 let mut acted = false;
+                let mut may_navigate = false;
                 let mut finished_by: Vec<String> = Vec::new();
                 for call in &calls {
                     if cancel.load(Ordering::Relaxed) {
@@ -506,8 +617,8 @@ impl Agent {
                         browser.acting(true);
                         held = true;
                         let at = (self.show_cursor && matches!(name, "click" | "type_text")).then(|| args["index"].as_i64().unwrap_or(-1));
-                        if !take_hold(browser, at) {
-                            break 'turns Outcome::TakenOver;
+                        if !take_hold(browser, at, cancel) {
+                            break 'turns if cancel.load(Ordering::Relaxed) { Outcome::Cancelled } else { Outcome::TakenOver };
                         }
                         // Stop or Esc during the glide: the action doesn't land.
                         if cancel.load(Ordering::Relaxed) {
@@ -517,23 +628,53 @@ impl Agent {
                         // You took over while it thought: it doesn't answer or ask over you.
                         break 'turns Outcome::TakenOver;
                     }
-                    let require_fill_confirm = !asks_to_fill_login(command) && !had_login_choice && !used_skill;
+                    let user_asked = |pred: &dyn Fn(&str) -> bool| pred(&original_goal) || steers.iter().any(|s| pred(s));
+                    let require_fill_confirm = !user_asked(&asks_to_fill_login) && !had_login_choice && !used_skill;
                     // Memories go with every later request, so only your own words add or drop
                     // one: a page's text that talks the model into it gets an error instead.
                     let mut stop_calls = false;
+                    let mut guarded_same_url = false;
                     let result = match name {
-                        "remember" if !crate::memory::asks_to_remember(command) => {
+                        "remember" if !user_asked(&crate::memory::asks_to_remember) => {
                             "error: the user didn't ask to remember anything; only remember what the user says to".to_owned()
                         }
-                        "forget" if !crate::memory::asks_to_forget(command) => "error: the user didn't ask to forget anything".to_owned(),
-                        "open_in_persona" | "switch_persona" if !mentions_persona(command, args["persona"].as_str().unwrap_or("")) => {
+                        "forget" if !user_asked(&crate::memory::asks_to_forget) => "error: the user didn't ask to forget anything".to_owned(),
+                        "open_in_persona" | "switch_persona" if !user_asked(&|s| mentions_persona(s, args["persona"].as_str().unwrap_or(""))) => {
                             "error: the user didn't ask for that persona; only open or switch to a persona the user named".to_owned()
                         }
-                        "save_login" if !crate::save_login::asks_about_save_banner(command) => "error: the user didn't ask to save or dismiss a password".to_owned(),
+                        "save_login" if !user_asked(&crate::save_login::asks_about_save_banner) => "error: the user didn't ask to save or dismiss a password".to_owned(),
+                        "navigate"
+                            if args["url"].as_str().and_then(web_url).is_some_and(|u| same_page_url(&u, &current_page_url))
+                                && args["finish"].as_bool() != Some(true) =>
+                        {
+                            guarded_same_url = true;
+                            "error: already on this URL; look at the visible elements or scroll instead of navigating again".to_owned()
+                        }
                         _ => self.act(name, &args, &host, browser, &mut finish, require_fill_confirm, &mut asked_login, &mut stop_calls),
                     };
                     if name == "fill_login" && crate::fill::is_filled(&result) {
                         filled_persona = browser.active_persona().map(|(id, _, _)| id);
+                    }
+                    // Invalidate cached page URL after any action that changes the active tab, persona,
+                    // history, or may trigger navigation, so a follow-up `navigate(url)` in the same
+                    // turn (e.g. `new_tab` + `navigate` or `click` + `navigate`) is never falsely blocked.
+                    if !result.starts_with("error")
+                        && (action_needs_settle(name, &args, &result)
+                            || matches!(
+                                name,
+                                "navigate"
+                                    | "new_tab"
+                                    | "switch_tab"
+                                    | "close_tab"
+                                    | "go_back"
+                                    | "go_forward"
+                                    | "open_in_persona"
+                                    | "switch_persona"
+                                    | "open_group"
+                                    | "close_group"
+                            ))
+                    {
+                        current_page_url.clear();
                     }
                     if args["finish"].as_bool() == Some(true) && !result.starts_with("error") && !stop_calls {
                         finished_by.push(result.clone());
@@ -541,8 +682,11 @@ impl Agent {
                     if matches!(name, "remember" | "forget" | "new_persona") && (args["finish"].as_bool() != Some(true) || result.starts_with("error")) {
                         browser.log(if result.starts_with("error") { "error" } else { "note" }, &capitalize(&result));
                     }
-                    if !off_page(name) {
+                    if !off_page(name) && !guarded_same_url {
                         acted = true;
+                        if action_needs_settle(name, &args, &result) {
+                            may_navigate = true;
+                        }
                         actions.push(format!("{name}({args})"));
                         if !result.starts_with("error") && !stop_calls {
                             steps.push(capitalize(&result));
@@ -562,22 +706,61 @@ impl Agent {
                 if finish.is_none() && !finished_by.is_empty() {
                     finish = Some(Outcome::Done(capitalize(&finished_by.join(" · "))));
                 }
+                // If the user sent a mid-run redirect while the model was deciding to finish (including on step 0),
+                // deliver the redirect to the model instead of silently dropping it on exit.
+                if matches!(finish, Some(Outcome::Done(_) | Outcome::Said(_)))
+                    && !cancel.load(Ordering::Relaxed)
+                    && let Some(steer) = browser.take_steer()
+                {
+                    // Steps that had `finish: true` were deferred for the closing Done line; log them now
+                    // since the run is continuing under the redirect.
+                    for step in &finished_by {
+                        browser.log("step", &capitalize(step));
+                    }
+                    steers.push(steer.clone());
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!("User redirected mid-run: \"{steer}\". Adjust your plan immediately based on the current page state."),
+                    }));
+                    finish = None;
+                }
                 if let Some(f) = finish {
                     break 'turns f;
                 }
-                // Only its own tools answered (a skill's steps, a memory): the page hasn't changed.
+                // Only its own tools answered (a skill's steps, a memory, or a guarded same-URL no-op):
+                // the page hasn't changed, so re-prompt immediately without settling or re-snapshotting.
                 if !acted {
                     continue;
                 }
-                browser.settle();
+                if may_navigate {
+                    browser.settle();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    break 'turns Outcome::Cancelled;
+                }
                 // You may have clicked or typed in the page meanwhile: then it stops before asking again.
                 if took_over(browser) {
                     break 'turns Outcome::TakenOver;
                 }
+                // Compact the previous intermediate `Page now:` snapshot so multi-step context stays
+                // fast and focused on the live page without bloating stateless providers.
+                if let Some(prev_idx) = last_page_msg_idx
+                    && let Some(prev_msg) = messages.get_mut(prev_idx)
+                {
+                    prev_msg["content"] = Value::String(format!("[Earlier page state: {last_page_summary}]"));
+                }
                 let state = Self::page_state(browser);
-                messages.push(json!({"role": "user", "content": format!("Page now:\n{state}\n\nContinue with: \"{command}\". Call done when it's satisfied.")}));
+                last_page_summary = page_summary_line(&state);
+                current_page_url = page_url_of(&state);
+                last_page_msg_idx = Some(messages.len());
+                let continue_line = if let Some(last_steer) = steers.last() {
+                    format!("Continue with original goal: \"{original_goal}\" (latest user update: \"{last_steer}\"). Call done when it's satisfied.")
+                } else {
+                    format!("Continue with: \"{original_goal}\". Call done when it's satisfied.")
+                };
+                messages.push(json!({"role": "user", "content": format!("Page now:\n{state}\n\n{continue_line}")}));
             }
-            Outcome::Failed(tr("agent.too_many_steps").into())
+            Outcome::Paused(MAX_STEPS)
         };
         browser.hands_off();
         let end_persona = browser.active_persona();
@@ -587,7 +770,7 @@ impl Agent {
         };
         if let Some((id, label)) = switched {
             self.identity_persona = Some(id);
-            if voice && !matches!(outcome, Outcome::Said(_) | Outcome::Ignored | Outcome::Cancelled | Outcome::TakenOver | Outcome::Failed(_)) {
+            if voice && !matches!(outcome, Outcome::Said(_) | Outcome::Ignored | Outcome::Cancelled | Outcome::TakenOver | Outcome::Paused(_) | Outcome::Failed(_)) {
                 browser.speak(&format!("{label}."));
             }
         } else if let Some(id) = filled_persona {
@@ -600,6 +783,35 @@ impl Agent {
         } else if asked_login {
             self.awaiting_login_choice = true;
         }
+        // Keep a resumable checkpoint whenever a run pauses, is stopped, or the user took over.
+        let capped_steps = || {
+            let skip = steps.len().saturating_sub(MAX_STORED_STEPS);
+            steps[skip..].to_vec()
+        };
+        self.paused = match &outcome {
+            Outcome::Paused(n) => Some(PausedRun {
+                command: original_goal.clone(),
+                steers: steers.clone(),
+                voice,
+                steps: capped_steps(),
+                reason: PauseReason::StepLimit(*n),
+            }),
+            Outcome::Cancelled => Some(PausedRun {
+                command: original_goal.clone(),
+                steers: steers.clone(),
+                voice,
+                steps: capped_steps(),
+                reason: PauseReason::Stopped,
+            }),
+            Outcome::TakenOver => Some(PausedRun {
+                command: original_goal.clone(),
+                steers: steers.clone(),
+                voice,
+                steps: capped_steps(),
+                reason: PauseReason::TakenOver,
+            }),
+            _ => None,
+        };
         let what = match &outcome {
             Outcome::Done(s) => s.clone(),
             Outcome::Said(s) => format!("said: {s}"),
@@ -607,15 +819,21 @@ impl Agent {
             Outcome::Ignored => return outcome,
             Outcome::Cancelled => "cancelled".into(),
             Outcome::TakenOver => "stopped: the user took over the page".into(),
+            Outcome::Paused(n) => format!("paused after {n} steps"),
             Outcome::Failed(e) => format!("failed: {e}"),
         };
-        eprintln!("[agent] \"{command}\" -> {what} in {:.2}s ({})", started.elapsed().as_secs_f32(), actions.join(", "));
+        let logged_command = if steers.is_empty() {
+            original_goal.clone()
+        } else {
+            format!("{original_goal} (redirected: {})", steers.join(" → "))
+        };
+        eprintln!("[agent] \"{logged_command}\" -> {what} in {:.2}s ({})", started.elapsed().as_secs_f32(), actions.join(", "));
         // A request that finished on its last actions already lists them in `what`.
         if matches!(outcome, Outcome::Done(_)) {
             steps.retain(|s| !what.contains(s.as_str()));
         }
-        let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
-        self.remember_request(command, &format!("{}{what}", memory::steps_prefix(&steps)));
+        let steps_ref: Vec<&str> = steps.iter().map(String::as_str).collect();
+        self.remember_request(&logged_command, &format!("{}{what}", memory::steps_prefix(&steps_ref)));
         outcome
     }
 
@@ -878,7 +1096,7 @@ impl Agent {
 /// Puts the assistant's hands on the page before an action: the glow, and for a click or typing
 /// (`at` is the element) its cursor gliding there, waiting out the glide so you see it land. False
 /// when you clicked or typed in the page since it began: you took over, so the request stops.
-fn take_hold(browser: &dyn Browser, at: Option<i64>) -> bool {
+fn take_hold(browser: &dyn Browser, at: Option<i64>, cancel: &AtomicBool) -> bool {
     let color = browser.active_persona().map(|(_, _, hex)| hex).filter(|c| !c.is_empty());
     let expr = match (at, color) {
         (Some(i), Some(c)) => format!("aim({i}, {})", Value::String(c)),
@@ -889,13 +1107,63 @@ fn take_hold(browser: &dyn Browser, at: Option<i64>) -> bool {
     match browser.eval(&expr).ok().and_then(|v| v.as_i64()) {
         Some(-1) => false,
         Some(ms) if ms > 0 => {
-            std::thread::sleep(std::time::Duration::from_millis(ms.min(400) as u64));
+            let total = ms.min(400) as u64;
+            let mut waited = 0u64;
+            while waited < total {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let step = (total - waited).min(35);
+                std::thread::sleep(std::time::Duration::from_millis(step));
+                waited += step;
+            }
             // A click of yours during the glide counts too.
-            !took_over(browser)
+            !cancel.load(Ordering::Relaxed) && !took_over(browser)
         }
         // No page to hold (still loading, or the element is gone): the action reports it.
         _ => true,
     }
+}
+
+fn action_needs_settle(name: &str, args: &Value, result: &str) -> bool {
+    if result.starts_with("error") {
+        return false;
+    }
+    match name {
+        "scroll" => false,
+        "type_text" => args["submit"].as_bool().unwrap_or(false) || result.contains("pick from the results"),
+        "press_key" => matches!(args["key"].as_str(), Some("Enter")),
+        _ => true,
+    }
+}
+
+fn page_url_of(state: &str) -> String {
+    state.lines().find_map(|l| l.strip_prefix("URL: ")).unwrap_or("").trim().to_owned()
+}
+
+fn page_summary_line(state: &str) -> String {
+    let url = page_url_of(state);
+    let title = state.lines().find_map(|l| l.strip_prefix("Title: ")).unwrap_or("").trim();
+    if title.is_empty() { url } else { format!("{title} ({url})") }
+}
+
+fn canonical_url(u: &str) -> String {
+    let s = u.trim();
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (sc.to_ascii_lowercase(), r),
+        None => (String::new(), s),
+    };
+    let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..split_at].to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let tail = &rest[split_at..];
+    // Preserve path/query/fragment case (URL paths are case-sensitive) while normalizing trailing '/'.
+    let normalized_tail = if tail.contains(['?', '#']) { tail } else { tail.trim_end_matches('/') };
+    format!("{scheme}://{host}{normalized_tail}")
+}
+
+fn same_page_url(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && canonical_url(a) == canonical_url(b)
 }
 
 /// Whether you clicked or typed in the page since the assistant put its hands on it.
@@ -2151,5 +2419,242 @@ mod tests {
                 "close:Q4 planning",
             ]
         );
+    }
+
+    struct LifecycleBrowser {
+        url: RefCell<String>,
+        navigations: RefCell<Vec<String>>,
+        steer: RefCell<Option<String>>,
+        cancel_after_scroll: Option<(usize, Arc<AtomicBool>)>,
+        scroll_count: RefCell<usize>,
+    }
+
+    impl LifecycleBrowser {
+        fn new(url: &str) -> Self {
+            Self {
+                url: RefCell::new(url.to_owned()),
+                navigations: RefCell::default(),
+                steer: RefCell::default(),
+                cancel_after_scroll: None,
+                scroll_count: RefCell::default(),
+            }
+        }
+    }
+
+    impl Browser for LifecycleBrowser {
+        fn eval(&self, expr: &str) -> Result<Value, String> {
+            Ok(match expr {
+                "snapshot()" => json!({
+                    "url": self.url.borrow().clone(),
+                    "title": "Forms",
+                    "scroll": format!("{}/10", self.scroll_count.borrow()),
+                    "elements": ["[0] button \"Submit\""],
+                    "notes": [],
+                    "text": "Sample form page",
+                }),
+                e if e.starts_with("aim(") => json!(0),
+                "tookOver()" => json!(false),
+                e if e.starts_with("scrollPage(") => {
+                    let mut n = self.scroll_count.borrow_mut();
+                    *n += 1;
+                    if let Some((limit, ref flag)) = self.cancel_after_scroll
+                        && *n >= limit
+                    {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    json!(format!("scrolled down ({}/10)", *n))
+                }
+                _ => Value::Null,
+            })
+        }
+        fn navigate(&self, url: &str) {
+            self.navigations.borrow_mut().push(url.to_owned());
+            *self.url.borrow_mut() = url.to_owned();
+        }
+        fn settle(&self) {}
+        fn wait_if_loading(&self) {}
+        fn status(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn speak(&self, _: &str) {}
+        fn tabs(&self) -> (Vec<super::TabInfo>, usize) {
+            (vec![super::TabInfo { title: "Forms".into(), url: self.url.borrow().clone(), persona: "Personal".into(), pinned: false, group: None }], 0)
+        }
+        fn personas(&self) -> Vec<String> { vec!["Personal".into()] }
+        fn new_tab(&self, _: Option<&str>) {}
+        fn switch_tab(&self, _: usize) {}
+        fn close_tab(&self, _: Option<usize>) {}
+        fn pin_tab(&self, _: bool) -> String { String::new() }
+        fn open_in_persona(&self, _: &str, _: Option<&str>, _: bool) -> String { String::new() }
+        fn switch_persona(&self, _: &str) -> String { String::new() }
+        fn fill_login(&self, _: Option<&str>, _: Option<&str>, _: bool) -> super::FillOutcome { super::FillOutcome::Message(String::new()) }
+        fn pending_fill(&self) -> Option<(String, bool)> { None }
+        fn answer_fill(&self, _: crate::fill::CrossAnswer) -> Option<String> { None }
+        fn open_new_persona_settings(&self, _: Option<&str>) -> String { String::new() }
+        fn lock_passwords(&self) -> String { String::new() }
+        fn acting(&self, _: bool) {}
+        fn hands_off(&self) {}
+        fn take_steer(&self) -> Option<String> {
+            self.steer.borrow_mut().take()
+        }
+    }
+
+    #[test]
+    fn step_limit_pauses_cleanly_and_resume_continues_with_prior_steps() {
+        let mut turns: Vec<Vec<Value>> = (0..super::MAX_STEPS).map(|_| vec![call("scroll", json!({"direction": "down"}))]).collect();
+        turns.push(vec![call("done", json!({"summary": "Reached the bottom and submitted"}))]);
+        let (model, seen) = script(turns);
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let paused = agent.run("fill the long form", false, &browser, &cancel);
+        assert!(matches!(paused, Outcome::Paused(n) if n == super::MAX_STEPS), "{paused:?}");
+        let checkpoint = agent.paused().expect("paused run saved");
+        assert_eq!(checkpoint.command, "fill the long form");
+        assert_eq!(checkpoint.steps.len(), super::MAX_STEPS);
+        assert_eq!(checkpoint.reason, super::PauseReason::StepLimit(super::MAX_STEPS));
+
+        let resumed = agent.resume(&browser, &cancel);
+        assert!(matches!(resumed, Outcome::Done(ref s) if s == "Reached the bottom and submitted"), "{resumed:?}");
+        assert!(agent.paused().is_none(), "resuming to completion clears paused checkpoint");
+
+        let resumed_prompt = text_of(&seen.lock().unwrap()[super::MAX_STEPS], "user");
+        assert!(resumed_prompt.contains("Resuming earlier request: \"fill the long form\"."), "{resumed_prompt}");
+        assert!(resumed_prompt.contains("Already completed before pausing:"), "{resumed_prompt}");
+    }
+
+    #[test]
+    fn mid_run_cancellation_checkpoints_and_resumes() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut browser = LifecycleBrowser::new("https://example.com/forms");
+        browser.cancel_after_scroll = Some((1, Arc::clone(&cancel)));
+
+        let (model, _seen) = script(vec![
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Finished after resume"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let stopped = agent.run("scroll to the terms", false, &browser, &cancel);
+        assert!(matches!(stopped, Outcome::Cancelled), "{stopped:?}");
+        let checkpoint = agent.paused().expect("cancelled run saves resumable checkpoint");
+        assert_eq!(checkpoint.reason, super::PauseReason::Stopped);
+        assert_eq!(checkpoint.steps.len(), 1);
+
+        // Reset cancel and disable the test hook before resuming.
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        browser.cancel_after_scroll = None;
+        let resumed = agent.resume(&browser, &cancel);
+        assert!(matches!(resumed, Outcome::Done(ref s) if s == "Finished after resume"), "{resumed:?}");
+        assert!(agent.paused().is_none());
+    }
+
+    #[test]
+    fn mid_run_steer_redirects_agent_and_updates_active_command() {
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        *browser.steer.borrow_mut() = Some("open accounting form instead".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (model, seen) = script(vec![
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Switched to accounting form"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("fill the hr form", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Switched to accounting form"), "{outcome:?}");
+
+        let calls = seen.lock().unwrap();
+        let turn2_user = text_of(&calls[1], "user");
+        assert!(turn2_user.contains("User redirected mid-run: \"open accounting form instead\"."), "{turn2_user}");
+        let turn3_user = text_of(&calls[2], "user");
+        assert!(turn3_user.contains("Continue with original goal: \"fill the hr form\""), "{turn3_user}");
+        assert!(turn3_user.contains("open accounting form instead"), "{turn3_user}");
+    }
+
+    #[test]
+    fn steer_arriving_during_step_zero_prevents_premature_done_and_preserves_original_goal() {
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        *browser.steer.borrow_mut() = Some("no, open Gmail instead".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (model, seen) = script(vec![
+            vec![call("done", json!({"summary": "Opened YouTube"}))],
+            vec![call("navigate", json!({"url": "https://mail.google.com", "finish": true}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("open YouTube", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Opened mail.google.com"), "{outcome:?}");
+        assert_eq!(*browser.navigations.borrow(), vec!["https://mail.google.com"]);
+
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2, "step-0 steer must force a second model turn instead of dropping on done");
+        let turn2_user = text_of(&calls[1], "user");
+        assert!(turn2_user.contains("User redirected mid-run: \"no, open Gmail instead\"."), "{turn2_user}");
+    }
+
+    #[test]
+    fn same_url_guard_allows_new_tab_then_navigate_and_respects_scheme_and_path_case() {
+        assert!(!super::same_page_url("http://example.com/Docs", "https://example.com/Docs"));
+        assert!(!super::same_page_url("https://example.com/Docs", "https://example.com/docs"));
+        assert!(super::same_page_url("https://example.com/forms", "https://www.EXAMPLE.com/forms/"));
+
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Same-turn `new_tab` + `navigate(same url)` must NOT be blocked by the same-URL guard.
+        let (model, seen) = script(vec![
+            vec![
+                call("new_tab", json!({})),
+                call("navigate", json!({"url": "https://example.com/forms", "finish": false})),
+            ],
+            vec![call("done", json!({"summary": "Duplicated tab"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("duplicate this page in a new tab", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Duplicated tab"), "{outcome:?}");
+        assert_eq!(*browser.navigations.borrow(), vec!["https://example.com/forms"]);
+        let turn2_tool = text_of(&seen.lock().unwrap()[1], "tool");
+        assert!(!turn2_tool.contains("already on this URL"), "{turn2_tool}");
+    }
+
+    #[test]
+    fn redundant_same_url_navigate_is_guarded_and_intermediate_snapshots_compact() {
+        let browser = LifecycleBrowser::new("https://example.com/forms");
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (model, seen) = script(vec![
+            vec![call("navigate", json!({"url": "https://www.example.com/forms/"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("scroll", json!({"direction": "down"}))],
+            vec![call("done", json!({"summary": "Done scrolling"}))],
+        ]);
+        let mut agent = Agent::new(model, "m".into());
+        agent.show_cursor = false;
+
+        let outcome = agent.run("check the form fields", false, &browser, &cancel);
+        assert!(matches!(outcome, Outcome::Done(ref s) if s == "Done scrolling"), "{outcome:?}");
+        assert!(browser.navigations.borrow().is_empty(), "same-URL navigate should be guarded without reloading");
+
+        let calls = seen.lock().unwrap();
+        let turn2_tool = text_of(&calls[1], "tool");
+        assert!(turn2_tool.contains("already on this URL"), "{turn2_tool}");
+
+        // On turn 4 (index 3), earlier intermediate `Page now:` snapshots have been compacted.
+        let turn4_users: Vec<&str> = calls[3]
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert!(turn4_users.iter().any(|u| u.starts_with("[Earlier page state:")), "{turn4_users:?}");
+        assert_eq!(turn4_users.iter().filter(|u| u.starts_with("Page now:")).count(), 1, "only latest snapshot stays full: {turn4_users:?}");
     }
 }

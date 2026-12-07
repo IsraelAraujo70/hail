@@ -3,6 +3,8 @@
 //! `OpenAiCompat` is a plain OpenAI-style client (base URL + bearer token), so any endpoint that
 //! speaks `/chat/completions` can reuse it; OpenRouter just adds its routing options on top.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -51,6 +53,7 @@ fn client(config: &Config) -> Result<OpenAiCompat, String> {
     }
 }
 
+#[derive(Clone)]
 pub struct OpenAiCompat {
     agent: ureq::Agent,
     base_url: String,
@@ -135,22 +138,47 @@ impl OpenAiCompat {
 
 struct OpenRouterChat(OpenAiCompat);
 
-impl ChatProvider for OpenRouterChat {
-    fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
-        let extra = json!({
+impl OpenRouterChat {
+    fn routing_extra() -> Value {
+        json!({
             "reasoning": { "enabled": false },
             // Of the providers serving the model, take the one generating fastest right now.
             "provider": { "sort": "throughput" },
+        })
+    }
+}
+
+impl ChatProvider for OpenRouterChat {
+    fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
+        self.0.chat_completion(model, messages, tools, Self::routing_extra())
+    }
+
+    fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let client = self.0.clone();
+        let model = model.to_owned();
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.chat_completion(&model, &messages, &tools, Self::routing_extra()));
         });
-        self.0.chat_completion(model, messages, tools, extra)
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(35)) {
+                Ok(res) => return res,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("request aborted".into()),
+            }
+        }
     }
 
     fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
-        let extra = json!({
-            "reasoning": { "enabled": false },
-            "provider": { "sort": "throughput" },
-        });
-        self.0.text_completion(model, system, user, extra)
+        self.0.text_completion(model, system, user, Self::routing_extra())
     }
 }
 

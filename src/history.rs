@@ -21,7 +21,7 @@ pub struct History {
 
 /// A conversation's lines as the panel draws them.
 pub fn entries(lines: &[Line]) -> Vec<Entry> {
-    lines.iter().enumerate().map(|(i, l)| Entry { id: i as u64 + 1, role: Role::parse(&l.role), text: l.text.clone(), voice: l.voice }).collect()
+    lines.iter().enumerate().map(|(i, l)| Entry { id: i as u64 + 1, role: Role::parse(&l.role), text: l.text.clone(), voice: l.voice, steered: false }).collect()
 }
 
 impl Ui {
@@ -31,6 +31,9 @@ impl Ui {
 
     /// The panel starts empty and the next request starts a new conversation.
     pub fn new_conversation(&mut self) {
+        self.stop_speaking();
+        self.dismiss_resumable();
+        self.expanded_groups.clear();
         self.log.clear();
         self.shared.pending_fill.lock().unwrap().take();
         self.shared.memory.lock().unwrap().new_conversation();

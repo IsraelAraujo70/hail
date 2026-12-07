@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -119,6 +121,7 @@ fn thinking_level_for(model: &str) -> Option<&'static str> {
 
 // ── Chat (native generateContent) ────────────────────────────────────────────
 
+#[derive(Clone)]
 struct GoogleChat {
     agent: ureq::Agent,
     base_url: String,
@@ -147,6 +150,30 @@ impl ChatProvider for GoogleChat {
             .map_err(|e| e.to_string())?;
         let v = check_response(resp)?;
         parse_chat_response(&v)
+    }
+
+    fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let client = self.clone();
+        let model = model.to_owned();
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(client.chat(&model, &messages, &tools));
+        });
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(35)) {
+                Ok(res) => return res,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("request aborted".into()),
+            }
+        }
     }
 }
 
