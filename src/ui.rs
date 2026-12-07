@@ -6485,8 +6485,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     let on_start = is_start(&tab.url);
     let page_host = if on_start { tr("start.title").to_owned() } else { host_of(&tab.url) };
 
-    // Single unified accent blue across voice, audio, and primary actions (zero cyan vs blue clash).
-    let speaking_ink = t.accent;
+    // High-contrast foreground accent blue for small text, icons, and audio waveforms (distinct
+    // from solid button fills so dark-mode Reading/waveforms and light-mode waveforms both pass AA).
+    let speaking_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(29, 78, 216, 1.0).color() };
     let pause_ink = if t.dark { Rgba(251, 191, 36, 1.0).color() } else { Rgba(180, 83, 9, 1.0).color() };
     // Restrained T3 Code `bg-destructive/90` Stop button: unmistakable halt semantics without neon glare.
     let stop_agent_fill = if ui.stopping {
@@ -6748,48 +6749,50 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         ));
     }
 
-    // 2b. Calm single-line 32px crimson Error ComposerBanner (exact same geometry & 8% tint weight
-    //     as the amber Paused banner — zero height jump, zero 2-line overflow). The full error
-    //     explanation stays permanently in the conversation timeline (inside the failed WorkLog
-    //     rail or inline for step-0 failures), so dismissing this banner never loses why it failed.
-    if active_error.is_some() {
-        let err_red = if t.dark { Rgba(248, 113, 113, 0.92).color() } else { Rgba(200, 42, 42, 0.94).color() };
-        let dismiss_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.84).color() };
-        let dismiss_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(200, 42, 42, 0.22).color() };
-        let dismiss_err = row()
+    // 2b. Single-line 32px crimson Error ComposerBanner (exact same geometry & calm 8% tint as
+    //     Paused and ReadAloudBar) displaying the real concise failure reason directly beside a
+    //     quiet T3 ghost `×` dismiss icon — zero 2-line wrap, zero API jargon, and the full
+    //     explanation ALSO stays permanently inside the WorkLog rail above.
+    if let Some((_, err_text)) = &active_error {
+        let err_red = if t.dark { Rgba(248, 113, 113, 0.94).color() } else { Rgba(200, 42, 42, 0.94).color() };
+        let dismiss_ink = if t.dark { Rgba(235, 235, 245, 0.78).color() } else { Rgba(0, 0, 0, 0.66).color() };
+        let banner_msg = if err_text.trim().is_empty() {
+            tr("panel.work_failed").to_owned()
+        } else {
+            err_text.trim().to_owned()
+        };
+        let dismiss_err = el()
             .key("error-dismiss")
             .role("button")
             .label(tr("panel.dismiss_error"))
             .help(tr("panel.dismiss_error_help"))
-            .h(22.0)
-            .px(8.5)
+            .size(22.0, 22.0)
             .corners([6.0, 7.5, 6.0, 6.0])
-            .center_y()
-            .fill(dismiss_fill)
-            .border(0.75, dismiss_edge)
+            .center()
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| {
                 ui.dismiss_active_error();
             })
-            .child(text(tr("panel.dismiss_error")).font(font(11.0, 500.0)).color(t.text));
+            .child(glyph(&icons::CLOSE, 12.5, dismiss_ink));
 
         attached_banners.push((
             row()
                 .key("error-banner")
                 .w_full()
                 .h(32.0)
-                .px(8.0)
-                .gap(6.0)
+                .pl(8.0)
+                .pr(4.5)
+                .gap(5.0)
                 .center_y()
                 .child(
                     row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(6.0)
+                        .gap(5.5)
                         .center_y()
                         .child(glyph(&icons::WARN, 12.0, err_red))
-                        .child(text(tr("panel.error_banner_title")).font(font(11.5, 600.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
+                        .child(text(banner_msg).font(font(11.5, 450.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
                 )
                 .child(dismiss_err),
             BannerTone::Error,
@@ -7033,9 +7036,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     } else if ui.busy && can_send {
         // Crisp ghost-outline Stop button with full-opacity red square (clearly enabled & from the
         // exact same family as primary Stop, while keeping solid blue Redirect as the single primary CTA).
-        let secondary_stop_bg = if t.dark { Rgba(239, 68, 68, 0.16).color() } else { Rgba(220, 38, 38, 0.09).color() };
-        let secondary_stop_edge = if t.dark { Rgba(248, 113, 113, 0.68).color() } else { Rgba(220, 38, 38, 0.50).color() };
-        let secondary_stop_fg = if t.dark { Rgba(255, 114, 110, 1.0).color() } else { Rgba(212, 42, 40, 1.0).color() };
+        let secondary_stop_bg = if t.dark { Rgba(239, 68, 68, 0.24).color() } else { Rgba(220, 38, 38, 0.10).color() };
+        let secondary_stop_edge = if t.dark { Rgba(248, 113, 113, 0.78).color() } else { Rgba(220, 38, 38, 0.54).color() };
+        let secondary_stop_fg = if t.dark { Rgba(255, 138, 134, 1.0).color() } else { Rgba(212, 42, 40, 1.0).color() };
         right_actions = right_actions
             .child(
                 el().key("stop")
@@ -7302,6 +7305,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         tr_with("panel.hint_redirect", &[("enter", &enter_key_name())])
     } else if ui.busy {
         tr("panel.hint_esc_stop").to_owned()
+    } else if can_send {
+        tr_with("panel.hint_send", &[("enter", &enter_key_name())])
     } else if ui.resumable.is_some() {
         tr_with("panel.hint_resume", &[("enter", &enter_key_name())])
     } else if active_error.is_some() {
@@ -7811,9 +7816,10 @@ fn said_entry(
         let mut meta = row().key(format!("m{}-meta", e.id)).ml(-6.0).gap(4.0).center_y().child(copy_btn);
         if is_playing {
             // Subtle non-competing ownership indicator linking this reply to the tucked ReadAloudBar
-            // (and preventing row-width collapse when Read aloud starts).
+            // using lifted AA foreground blue in dark mode and rich royal blue in light mode.
             let state_label = if is_paused { tr("panel.paused") } else { tr("panel.reading_short") };
-            let state_ink = if is_paused { action_ink } else { t.accent };
+            let active_blue = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(29, 78, 216, 1.0).color() };
+            let state_ink = if is_paused { action_ink } else { active_blue };
             meta = meta.child(
                 row()
                     .key(format!("m{}-playing", e.id))
@@ -8272,7 +8278,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         if let Some(first_step) = ui.log.iter().find(|e| e.role == Role::Step) {
             ui.expanded_groups.insert(first_step.id);
         }
-        ui.add_log(Role::Done, "Filled contact details on Financial Services Application".into(), false);
+        ui.add_log(Role::Done, "Ready to review form".into(), false);
         ui.add_log(Role::Said, "I opened the Financial Services Application form and filled in your sample contact details. Ready to review before submitting.".into(), false);
     }),
     ("panel-light", |ui| {
