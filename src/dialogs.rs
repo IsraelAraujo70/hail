@@ -22,16 +22,28 @@ pub enum Ask {
     Alert { message: String },
     Confirm { message: String },
     Prompt { message: String, default: String },
-    /// `retry` after a user name and password the site turned down; `insecure` when the password
-    /// would travel unencrypted (plain http with Basic).
+    /// `retry` after a user name and password the site turned down; `insecure` when the login
+    /// would travel without TLS (plain http, Digest included: its hash can be cracked offline).
     Login { user: String, retry: bool, insecure: bool },
 }
 
-/// One question: who asks (as people read it, see `media::display`), what, and whether to offer
-/// "Prevent this page from creating more dialogs".
+/// Who asks, as people read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum From {
+    /// "example.com", or "frame.example (on page.example)" (see `media::display`).
+    Site(String),
+    /// A page that isn't a web site (a local file, about:blank): it has no name to give.
+    ThisPage,
+    /// A frame with no name of its own (a data: or sandboxed iframe) inside the page named here.
+    /// Never "this page": that would let an ad in a bank's page speak as the bank.
+    FrameIn(String),
+}
+
+/// One question: who asks, what, and whether to offer "Prevent this page from creating more
+/// dialogs".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
-    pub from: String,
+    pub from: From,
     pub ask: Ask,
     pub offer_block: bool,
 }
@@ -58,14 +70,15 @@ pub struct PageState {
     blocked: bool,
 }
 
-/// Answers one question from a page: Cancel without asking for a page the user stopped, otherwise
-/// whatever `show` gets from the user (None when it couldn't show, which is Cancel too).
-pub fn answer(state: &mut PageState, from: String, ask: Ask, show: impl FnOnce(&Question) -> Option<Reply>) -> Answer {
+/// Answers one question from a page: Cancel without asking for a page the user stopped or while
+/// another question is up (`media::one_at_a_time`), otherwise whatever `show` gets from the user
+/// (None when it couldn't show, which is Cancel too).
+pub fn answer(state: &mut PageState, from: From, ask: Ask, show: impl FnOnce(&Question) -> Option<Reply>) -> Answer {
     if state.blocked {
         return Answer::Ok(false);
     }
     let question = Question { from, ask: clip(ask), offer_block: state.shown > 0 };
-    let Some(reply) = show(&question) else { return Answer::Ok(false) };
+    let Some(Some(reply)) = crate::media::one_at_a_time(|| show(&question)) else { return Answer::Ok(false) };
     state.shown += 1;
     state.blocked = reply.block;
     reply.answer
@@ -81,6 +94,17 @@ fn clip(ask: Ask) -> Ask {
     }
 }
 
+/// The site a login goes to, when it's one this module asks about: Basic or Digest (by the names
+/// Foundation gives them) from a web server. Certificates (server trust, client certificates),
+/// NTLM and Negotiate, proxies and anything that isn't http(s) stay WebKit's.
+pub fn login_server(method: &str, proxy: bool, protocol: &str, host: &str, port: isize) -> Option<String> {
+    let login = matches!(method, "NSURLAuthenticationMethodHTTPBasic" | "NSURLAuthenticationMethodHTTPDigest");
+    if !login || proxy {
+        return None;
+    }
+    crate::media::origin(protocol, host, default_port(protocol, port))
+}
+
 /// "https" + "example.com" + 443 → port 0, the way WebKit's security origins say "the scheme's
 /// own port", so `media::origin` names it the same way for both.
 pub fn default_port(protocol: &str, port: isize) -> isize {
@@ -90,14 +114,32 @@ pub fn default_port(protocol: &str, port: isize) -> isize {
     }
 }
 
+/// Who a frame's question comes from, given its own site, the page's, and whether it's the page's
+/// own (main) frame.
+pub fn from(own: Option<String>, page: Option<String>, main: bool) -> From {
+    match (own, page) {
+        (Some(own), Some(page)) => From::Site(crate::media::display(&crate::media::site(&own, &page))),
+        (Some(own), None) => From::Site(crate::media::display(&own)),
+        (None, Some(page)) if !main => From::FrameIn(crate::media::display(&page)),
+        (None, _) => From::ThisPage,
+    }
+}
+
 /// The question's bold line and the line under it.
 pub fn texts(q: &Question) -> (String, String) {
-    // A page that isn't a web site (a local file, about:blank) has no name to give.
-    let says = || if q.from.is_empty() { tr("dialogs.this_page_says").to_owned() } else { crate::i18n::tr_with("dialogs.says", &[("site", &q.from)]) };
+    let says = || match &q.from {
+        From::Site(site) => crate::i18n::tr_with("dialogs.says", &[("site", site)]),
+        From::ThisPage => tr("dialogs.this_page_says").to_owned(),
+        From::FrameIn(page) => crate::i18n::tr_with("dialogs.frame_says", &[("page", page)]),
+    };
     match &q.ask {
         Ask::Alert { message } | Ask::Confirm { message } | Ask::Prompt { message, .. } => (says(), message.clone()),
         Ask::Login { retry, insecure, .. } => {
-            let title = crate::i18n::tr_with("dialogs.login_title", &[("site", &q.from)]);
+            let site = match &q.from {
+                From::Site(site) | From::FrameIn(site) => site.as_str(),
+                From::ThisPage => tr("media.this_page"),
+            };
+            let title = crate::i18n::tr_with("dialogs.login_title", &[("site", &site)]);
             let mut detail = Vec::new();
             if *retry {
                 detail.push(tr("dialogs.login_retry"));
@@ -124,12 +166,12 @@ mod mac {
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSControlStateValueOn, NSSecureTextField, NSTextField, NSView};
     use objc2_foundation::{
-        NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize, NSString, NSURLAuthenticationChallenge, NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLCredential, NSURLCredentialPersistence,
+        NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize, NSString, NSURLAuthenticationChallenge, NSURLCredential, NSURLCredentialPersistence,
         NSURLSessionAuthChallengeDisposition,
     };
     use objc2_web_kit::{WKFrameInfo, WKNavigationDelegate, WKUIDelegate, WKWebView};
 
-    use super::{Answer, Ask, PageState, Question, Reply};
+    use super::{Answer, Ask, From, PageState, Question, Reply};
     use crate::i18n::tr;
 
     type Show = fn(&Question) -> Option<Reply>;
@@ -148,9 +190,9 @@ mod mac {
     }
 
     impl UiDelegate {
-        fn ask(&self, from: String, ask: Ask) -> Answer {
-            // A question that comes in while another is up (another tab's, from inside the modal
-            // run loop) is answered Cancel rather than shown on top.
+        fn ask(&self, from: From, ask: Ask) -> Answer {
+            // `answer` turns away a question that comes in while another is up; this borrow can only
+            // be taken then, so it gives the same answer.
             let Ok(mut state) = self.ivars().state.try_borrow_mut() else { return Answer::Ok(false) };
             super::answer(&mut state, from, ask, self.ivars().show)
         }
@@ -233,22 +275,19 @@ mod mac {
             #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
             fn challenge(&self, web_view: &WKWebView, challenge: &NSURLAuthenticationChallenge, done: &Block<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
                 let space = challenge.protectionSpace();
-                let method = space.authenticationMethod();
-                // SAFETY: Foundation's constant strings.
-                let login = unsafe { *method == *NSURLAuthenticationMethodHTTPBasic || *method == *NSURLAuthenticationMethodHTTPDigest };
                 let protocol = space.protocol().map(|p| p.to_string()).unwrap_or_default();
-                let server = crate::media::origin(&protocol, &space.host().to_string(), super::default_port(&protocol, space.port()));
-                // Certificates, proxies and the rest stay WebKit's.
-                let (true, false, Some(server)) = (login, space.isProxy(), server) else {
+                let server = super::login_server(&space.authenticationMethod().to_string(), space.isProxy(), &protocol, &space.host().to_string(), space.port());
+                let Some(server) = server else {
                     done.call((NSURLSessionAuthChallengeDisposition::PerformDefaultHandling, null_mut()));
                     return;
                 };
-                let from = match page_origin(web_view) {
+                // Named by the server that gets the password, never only by the page around it.
+                let from = From::Site(match page_origin(web_view) {
                     Some(page) => crate::media::display(&crate::media::site(&server, &page)),
                     None => crate::media::display(&server),
-                };
+                });
                 let user = challenge.proposedCredential().and_then(|c| c.user()).map(|u| u.to_string()).unwrap_or_default();
-                let ask = Ask::Login { user, retry: challenge.previousFailureCount() > 0, insecure: !space.receivesCredentialSecurely() };
+                let ask = Ask::Login { user, retry: challenge.previousFailureCount() > 0, insecure: protocol != "https" || !space.receivesCredentialSecurely() };
                 match self.ivars().ui.ask(from, ask) {
                     Answer::Login { user, password } => {
                         // Kept for this run only, as Safari does until you save it.
@@ -269,17 +308,13 @@ mod mac {
         crate::media::origin(url.scheme(), url.host_str().unwrap_or(""), url.port().map_or(0, |p| p as isize))
     }
 
-    /// "example.com", or "frame.example (on page.example)" for a frame from another site. A page
-    /// that isn't a web site (a local file, about:blank) is nameless: "".
-    fn frame_site(web_view: &WKWebView, frame: &WKFrameInfo) -> String {
+    /// Who a frame's question comes from (`From`).
+    fn frame_site(web_view: &WKWebView, frame: &WKFrameInfo) -> From {
         // SAFETY: property reads on objects WebKit hands us, on the main thread.
         let o = unsafe { frame.securityOrigin() };
-        let frame = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
-        match (frame, page_origin(web_view)) {
-            (Some(frame), Some(page)) => crate::media::display(&crate::media::site(&frame, &page)),
-            (Some(frame), None) => crate::media::display(&frame),
-            (None, _) => String::new(),
-        }
+        let main = unsafe { frame.isMainFrame() };
+        let own = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
+        super::from(own, page_origin(web_view), main)
     }
 
     const WIDTH: f64 = 260.0;
@@ -401,7 +436,7 @@ mod tests {
         let mut state = PageState::default();
         let mut offered = Vec::new();
         for _ in 0..2 {
-            answer(&mut state, "example.com".into(), Ask::Alert { message: "hi".into() }, |q| {
+            answer(&mut state, From::Site("example.com".into()), Ask::Alert { message: "hi".into() }, |q| {
                 offered.push(q.offer_block);
                 reply(Answer::Ok(true), false)
             });
@@ -413,10 +448,10 @@ mod tests {
     fn a_blocked_page_gets_cancel_without_asking() {
         let mut state = PageState::default();
         let confirm = || Ask::Confirm { message: "Delete?".into() };
-        assert_eq!(answer(&mut state, "a".into(), confirm(), |_| reply(Answer::Ok(true), true)), Answer::Ok(true), "the ticked answer still counts");
+        assert_eq!(answer(&mut state, From::Site("a".into()), confirm(), |_| reply(Answer::Ok(true), true)), Answer::Ok(true), "the ticked answer still counts");
         let asked = std::cell::Cell::new(false);
         assert_eq!(
-            answer(&mut state, "a".into(), confirm(), |_| {
+            answer(&mut state, From::Site("a".into()), confirm(), |_| {
                 asked.set(true);
                 reply(Answer::Ok(true), false)
             }),
@@ -428,8 +463,8 @@ mod tests {
     #[test]
     fn a_question_that_cannot_show_is_cancel_and_is_not_counted() {
         let mut state = PageState::default();
-        assert_eq!(answer(&mut state, "a".into(), Ask::Prompt { message: "Name?".into(), default: String::new() }, |_| None), Answer::Ok(false));
-        answer(&mut state, "a".into(), Ask::Alert { message: "x".into() }, |q| {
+        assert_eq!(answer(&mut state, From::Site("a".into()), Ask::Prompt { message: "Name?".into(), default: String::new() }, |_| None), Answer::Ok(false));
+        answer(&mut state, From::Site("a".into()), Ask::Alert { message: "x".into() }, |q| {
             assert!(!q.offer_block);
             reply(Answer::Ok(true), false)
         });
@@ -438,7 +473,7 @@ mod tests {
     #[test]
     fn long_page_text_is_cut() {
         let mut state = PageState::default();
-        answer(&mut state, "a".into(), Ask::Alert { message: "x".repeat(5000) }, |q| {
+        answer(&mut state, From::Site("a".into()), Ask::Alert { message: "x".repeat(5000) }, |q| {
             let Ask::Alert { message } = &q.ask else { unreachable!() };
             assert_eq!(message.chars().count(), LONGEST + 1);
             assert!(message.ends_with('…'));
@@ -456,14 +491,57 @@ mod tests {
 
     #[test]
     fn a_page_without_a_site_says_so_without_naming_one() {
-        let q = |from: &str| Question { from: from.into(), ask: Ask::Alert { message: "hi".into() }, offer_block: false };
-        assert_eq!(texts(&q("")).0, tr("dialogs.this_page_says"));
-        assert!(texts(&q("example.com")).0.contains("example.com"));
+        let q = |from: From| Question { from, ask: Ask::Alert { message: "hi".into() }, offer_block: false };
+        assert_eq!(texts(&q(From::ThisPage)).0, tr("dialogs.this_page_says"));
+        assert!(texts(&q(From::Site("example.com".into()))).0.contains("example.com"));
+    }
+
+    #[test]
+    fn a_frame_without_a_site_is_named_by_the_page_around_it() {
+        let site = |s: &str| Some(s.to_owned());
+        assert_eq!(from(None, site("https://bank.example"), false), From::FrameIn("bank.example".into()), "a data: or sandboxed iframe");
+        assert_eq!(from(None, site("https://bank.example"), true), From::ThisPage);
+        assert_eq!(from(None, None, true), From::ThisPage, "a local file");
+        assert_eq!(from(site("https://ads.example"), site("https://bank.example"), false), From::Site("ads.example (on bank.example)".into()));
+        assert_eq!(from(site("https://bank.example"), site("https://bank.example"), true), From::Site("bank.example".into()));
+        let q = Question { from: From::FrameIn("bank.example".into()), ask: Ask::Alert { message: "hi".into() }, offer_block: false };
+        let title = texts(&q).0;
+        assert!(title.contains("bank.example") && title != tr("dialogs.this_page_says"), "{title}");
+    }
+
+    #[test]
+    fn only_basic_and_digest_logins_from_web_servers_are_asked_about() {
+        let basic = "NSURLAuthenticationMethodHTTPBasic";
+        assert_eq!(login_server(basic, false, "https", "api.example.com", 443), Some("https://api.example.com".into()));
+        assert_eq!(login_server("NSURLAuthenticationMethodHTTPDigest", false, "http", "intra.example", 8080), Some("http://intra.example:8080".into()));
+        for other in ["NSURLAuthenticationMethodServerTrust", "NSURLAuthenticationMethodClientCertificate", "NSURLAuthenticationMethodNTLM", "NSURLAuthenticationMethodNegotiate", "NSURLAuthenticationMethodDefault"] {
+            assert_eq!(login_server(other, false, "https", "api.example.com", 443), None, "{other}");
+        }
+        assert_eq!(login_server(basic, true, "https", "proxy.example", 3128), None, "a proxy's login");
+        assert_eq!(login_server(basic, false, "ftp", "files.example", 21), None);
+    }
+
+    #[test]
+    fn a_question_is_turned_away_while_another_is_up() {
+        let mut first = PageState::default();
+        let mut second = PageState::default();
+        let mut nested = None;
+        answer(&mut first, From::Site("bank.example".into()), Ask::Login { user: String::new(), retry: false, insecure: false }, |_| {
+            nested = Some(answer(&mut second, From::Site("evil.example".into()), Ask::Prompt { message: "Password?".into(), default: String::new() }, |_| panic!("shown over the login")));
+            reply(Answer::Ok(false), false)
+        });
+        assert_eq!(nested, Some(Answer::Ok(false)));
+        let mut shown = false;
+        answer(&mut second, From::Site("evil.example".into()), Ask::Alert { message: "hi".into() }, |_| {
+            shown = true;
+            reply(Answer::Ok(true), false)
+        });
+        assert!(shown, "asks again once the first is answered");
     }
 
     #[test]
     fn login_text_names_the_site_and_warns_about_plain_http() {
-        let q = |retry, insecure| Question { from: "api.example.com".into(), ask: Ask::Login { user: String::new(), retry, insecure }, offer_block: false };
+        let q = |retry, insecure| Question { from: From::Site("api.example.com".into()), ask: Ask::Login { user: String::new(), retry, insecure }, offer_block: false };
         let (title, detail) = texts(&q(false, false));
         assert!(title.contains("api.example.com"), "{title}");
         assert_eq!(detail, tr("dialogs.login_secure"));

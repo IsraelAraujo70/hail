@@ -54,10 +54,10 @@ mod webkit {
     use objc2::runtime::AnyObject;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSRunLoop, NSString, NSURL, NSURLRequest};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSError, NSRunLoop, NSString, NSURL, NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLRequest};
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 
-    use crate::dialogs::{self, Answer, Ask, Question, Reply};
+    use crate::dialogs::{self, Answer, Ask, From, Question, Reply};
     use crate::media;
 
     const GOOD: &str = "Basic YW5hOnMzY3JldA=="; // ana:s3cret
@@ -76,7 +76,9 @@ mod webkit {
                 let authorized = head.lines().any(|l| l.eq_ignore_ascii_case(&format!("authorization: {GOOD}")));
                 let (status, extra, body) = match path.as_str() {
                     "/" => ("200 OK", String::new(), "<!doctype html><title>Docs</title><p>Docs</p>".to_owned()),
+                    "/alerting" => ("200 OK", String::new(), "<!doctype html><script>alert('from the frame')</script>".to_owned()),
                     _ if authorized => ("200 OK", String::new(), format!("inside {path}")),
+                    "/digest" => ("401 Unauthorized", "WWW-Authenticate: Digest realm=\"d\", nonce=\"abc123\", qop=\"auth\", algorithm=MD5\r\n".to_owned(), "nope".to_owned()),
                     _ => ("401 Unauthorized", format!("WWW-Authenticate: Basic realm=\"realm {path}\"\r\n"), "nope".to_owned()),
                 };
                 let mut out = &stream;
@@ -192,10 +194,15 @@ mod webkit {
         let media = media::attach(&view, |_| None, |_| {}, || {}).expect("media attaches on the main thread");
         load(&view, &format!("http://{site}/"));
 
+        // dialogs::login_server knows Basic and Digest by these names.
+        // SAFETY: Foundation's constant strings.
+        let names = unsafe { (NSURLAuthenticationMethodHTTPBasic.to_string(), NSURLAuthenticationMethodHTTPDigest.to_string()) };
+        check("Foundation names Basic and Digest as login_server expects", names == ("NSURLAuthenticationMethodHTTPBasic".into(), "NSURLAuthenticationMethodHTTPDigest".into()));
+
         will(Answer::Ok(true), false);
         check("alert() returns once answered", eval(&view, "(alert('Hello'), 'done')") == "\"done\"");
         let q = asked();
-        check("the alert names the site and shows the page's text", q.len() == 1 && q[0].from == site && q[0].ask == Ask::Alert { message: "Hello".into() });
+        check("the alert names the site and shows the page's text", q.len() == 1 && q[0].from == From::Site(site.clone()) && q[0].ask == Ask::Alert { message: "Hello".into() });
         check("the first question doesn't offer to block the page", !q[0].offer_block);
 
         will(Answer::Ok(true), false);
@@ -216,7 +223,12 @@ mod webkit {
             fetch(&view, "/other") == "401 nope"
         });
         let q = asked();
-        check("the login question names the site, never the realm, and says http isn't encrypted", q.len() == 1 && q[0].from == site && matches!(&q[0].ask, Ask::Login { retry: false, insecure: true, .. }));
+        check("the login question names the site, never the realm, and says http isn't encrypted", q.len() == 1 && q[0].from == From::Site(site.clone()) && matches!(&q[0].ask, Ask::Login { retry: false, insecure: true, .. }));
+
+        // Before any login is kept for this host (WebKit would send it unasked). Digest keeps the password off the wire, but over http its answer can be cracked offline.
+        REPLIES.with(|r| r.borrow_mut().push_back(None));
+        fetch(&view, "/digest");
+        check("a Digest login over http is said to travel unencrypted too", matches!(asked()[..], [Question { ask: Ask::Login { insecure: true, .. }, .. }]));
 
         will(login("ana", "wrong"), false);
         will(login("ana", "s3cret"), false);
@@ -225,13 +237,41 @@ mod webkit {
         check("a refused login is asked again, saying so", q.len() == 2 && matches!(&q[1].ask, Ask::Login { retry: true, .. }));
         check("the login is kept for the session", fetch(&view, "/spec") == "200 inside /spec" && asked().is_empty());
 
+        // A frame from another site: localhost is another host name for the same server.
+        let embedded = From::Site(format!("localhost:{port} (on {site})"));
+        let frame = |src: &str| eval(&view, &format!("(document.body.insertAdjacentHTML('beforeend', '<iframe src=\"{src}\"></iframe>'), 0)"));
+        will(Answer::Ok(true), false);
+        frame(&format!("http://localhost:{port}/alerting"));
+        let mut q = Vec::new();
+        wait_for("the frame's alert", || {
+            q.extend(asked());
+            !q.is_empty()
+        });
+        check("a frame's alert names the frame's site and the page's", q[0].from == embedded);
+        will(Answer::Ok(true), false);
+        frame("data:text/html,<script>alert(1)</script>");
+        let mut q = Vec::new();
+        wait_for("the data: frame's alert", || {
+            q.extend(asked());
+            !q.is_empty()
+        });
+        check("a frame with no site of its own never speaks as the page", q[0].from == From::FrameIn(site.clone()));
+        will(Answer::Ok(false), false);
+        frame(&format!("http://localhost:{port}/framed"));
+        let mut q = Vec::new();
+        wait_for("the frame's login", || {
+            q.extend(asked());
+            !q.is_empty()
+        });
+        check("a frame's login names the server that gets the password", q[0].from == embedded && matches!(q[0].ask, Ask::Login { .. }));
+
         // Another host name for the same server: WebKit sends a kept login to the rest of its host
         // without asking.
         will(login("ana", "s3cret"), false);
         load(&view, &format!("http://localhost:{port}/page"));
         check("a page behind a password opens once logged in", eval(&view, "document.body.innerText") == "\"inside /page\"");
         let q = asked();
-        check("asking for its own host", q.len() == 1 && q[0].from == format!("localhost:{port}"));
+        check("asking for its own host", q.len() == 1 && q[0].from == From::Site(format!("localhost:{port}")));
 
         will(Answer::Ok(true), true);
         eval(&view, "alert('again')");
