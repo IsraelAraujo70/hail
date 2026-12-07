@@ -17,6 +17,8 @@ pub mod google;
 pub mod local_speech;
 pub mod openrouter;
 
+use std::sync::atomic::AtomicBool;
+
 use serde_json::Value;
 
 use crate::config::Config;
@@ -26,6 +28,12 @@ use crate::i18n::{tr, tr_with};
 /// the assistant message (with `tool_calls`) out. Providers translate to their own wire format.
 pub trait ChatProvider: Send {
     fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String>;
+
+    /// Like [`ChatProvider::chat`], but polls `cancel` so Stop / Esc interrupts in-flight turns.
+    fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        let _ = cancel;
+        self.chat(model, messages, tools)
+    }
 
     /// Plain text completion with no tool calling (used e.g. for optional transcript cleanup).
     fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {

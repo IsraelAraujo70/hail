@@ -3,6 +3,8 @@
 //! `OpenAiCompat` is a plain OpenAI-style client (base URL + bearer token), so any endpoint that
 //! speaks `/chat/completions` can reuse it; OpenRouter just adds its routing options on top.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -51,6 +53,7 @@ fn client(config: &Config) -> Result<OpenAiCompat, String> {
     }
 }
 
+#[derive(Clone)]
 pub struct OpenAiCompat {
     agent: ureq::Agent,
     base_url: String,
@@ -143,6 +146,34 @@ impl ChatProvider for OpenRouterChat {
             "provider": { "sort": "throughput" },
         });
         self.0.chat_completion(model, messages, tools, extra)
+    }
+
+    fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let client = self.0.clone();
+        let model = model.to_owned();
+        let messages = messages.to_vec();
+        let tools = tools.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let extra = json!({
+                "reasoning": { "enabled": false },
+                "provider": { "sort": "throughput" },
+            });
+            let _ = tx.send(client.chat_completion(&model, &messages, &tools, extra));
+        });
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(35)) {
+                Ok(res) => return res,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Err("request aborted".into()),
+            }
+        }
     }
 
     fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {

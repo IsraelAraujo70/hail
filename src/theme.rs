@@ -380,6 +380,16 @@ pub mod icons {
     line_icon!(APPEARANCE, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 7.5h4.6M12 11.5h7.4M12 15.5h5.6"/>"#);
     line_icon!(BOOK, r#"<path d="M12 6.5c-2.2-1.6-4.9-2-7.5-1.5v13c2.6-.5 5.3-.1 7.5 1.5 2.2-1.6 4.9-2 7.5-1.5V5c-2.6-.5-5.3-.1-7.5 1.5zM12 6.5v13"/>"#);
     line_icon!(IMPORT, r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>"#);
+    // Assistant controls & T3-style work log icons.
+    fill_icon!(STOP, r#"<rect x="6" y="6" width="12" height="12" rx="2.4"/>"#);
+    fill_icon!(PLAY, r#"<path d="M7.5 5.2v13.6L19 12z"/>"#);
+    line_icon!(PAUSE, r#"<path d="M9 5.5v13M15 5.5v13"/>"#);
+    line_icon!(SPEAKER, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M18 6.8a7.8 7.8 0 0 1 0 10.4"/>"#);
+    line_icon!(SPEAKER_OFF, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="m15.5 9.5 5 5M20.5 9.5l-5 5"/>"#);
+    line_icon!(STEER, r#"<path d="m15 14 5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>"#);
+    line_icon!(CURSOR, r#"<path d="M5.5 3.5 11 19l2.4-5.4L19 11.2z"/>"#);
+    line_icon!(SCROLL, r#"<path d="M12 4.5v15M8.5 8 12 4.5 15.5 8M8.5 16 12 19.5 15.5 16"/>"#);
+    line_icon!(TYPE, r#"<path d="M5 7h14M12 7v11M9 18h6"/>"#);
     pub static LOCK: Icon = Icon {
         name: "LOCK",
         view: 24.0,

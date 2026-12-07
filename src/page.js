@@ -442,7 +442,20 @@ function scrollPage(direction) {
   }
   const page = box.clientHeight * 0.8;
   const by = { down: page, up: -page, top: -1e9, bottom: 1e9 }[direction] || page;
+  const before = Math.round(box.scrollTop);
+  const max = Math.max(0, Math.round(box.scrollHeight - box.clientHeight));
   box.scrollBy({ top: by, behavior: 'instant' });
+  const after = Math.round(box.scrollTop);
+  if (after === before) {
+    if (direction === 'down' || direction === 'bottom') return 'already at the bottom of the page';
+    if (direction === 'up' || direction === 'top') return 'already at the top of the page';
+  }
+  if ((direction === 'down' || direction === 'bottom') && after >= max - 2 && max > 0) {
+    return 'scrolled ' + direction + ' (reached bottom)';
+  }
+  if ((direction === 'up' || direction === 'top') && after <= 2) {
+    return 'scrolled ' + direction + ' (reached top)';
+  }
   return 'scrolled ' + direction;
 }
 

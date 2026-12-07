@@ -31,6 +31,9 @@ impl Ui {
 
     /// The panel starts empty and the next request starts a new conversation.
     pub fn new_conversation(&mut self) {
+        self.stop_speaking();
+        self.dismiss_resumable();
+        self.expanded_groups.clear();
         self.log.clear();
         self.shared.pending_fill.lock().unwrap().take();
         self.shared.memory.lock().unwrap().new_conversation();

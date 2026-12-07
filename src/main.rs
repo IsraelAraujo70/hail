@@ -41,7 +41,7 @@ mod bombadil_tests;
 mod webkit_store;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -61,6 +61,135 @@ pub const START: &str = "vb://start/";
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What the UI or voice thread sends to the agent thread.
+pub enum AgentCommand {
+    Run { command: String, voice: bool },
+    Resume,
+    ClearPaused,
+}
+
+/// Summary of a paused/stopped run surfaced in the UI so the user can resume with one click or by voice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumableRun {
+    pub command: String,
+    pub steps_done: usize,
+    pub reason: agent::PauseReason,
+}
+
+/// Interruptible text-to-speech controller (`say` on macOS, `spd-say`/`espeak-ng`/`espeak` on Linux).
+/// Killing the child process silences speech immediately on Stop, Escape, mic press, or new input.
+#[derive(Default)]
+pub struct SpeechPlayer {
+    pub speaking: AtomicBool,
+    child: Mutex<Option<std::process::Child>>,
+    epoch: AtomicU64,
+}
+
+impl SpeechPlayer {
+    fn spawn_tts(text: &str) -> Option<std::process::Child> {
+        use std::io::Write;
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, &[&str])] = &[("say", &[])];
+        #[cfg(not(target_os = "macos"))]
+        let candidates: &[(&str, &[&str])] = &[("espeak-ng", &["--stdin"]), ("espeak", &["--stdin"])];
+
+        for &(bin, args) in candidates {
+            // Text goes in on stdin so text starting with "-" is never parsed as a CLI flag.
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    pub fn stop(&self, shared: &Shared) -> bool {
+        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        shared.mic.muted.store(false, Ordering::Relaxed);
+        shared.ui(|ui, _| {
+            ui.tts_speaking = false;
+            ui.tts_text.clear();
+        });
+        was_speaking
+    }
+
+    pub fn speak(shared: &Arc<Shared>, text: &str, force: bool) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        eprintln!("[speak] at {}: {trimmed}", epoch.as_millis());
+        if !force && !shared.config.lock().unwrap().speak {
+            return;
+        }
+        let player = &shared.speech;
+        // Stop any earlier speech cleanly before starting the new utterance.
+        player.stop(shared);
+        let my_epoch = player.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(child) = Self::spawn_tts(trimmed) else {
+            return;
+        };
+        *player.child.lock().unwrap() = Some(child);
+        player.speaking.store(true, Ordering::SeqCst);
+        shared.mic.muted.store(true, Ordering::Relaxed);
+        let ui_text = trimmed.to_owned();
+        shared.ui(move |ui, _| {
+            ui.tts_speaking = true;
+            ui.tts_text = ui_text;
+        });
+
+        let shared_bg = Arc::clone(shared);
+        std::thread::spawn(move || {
+            loop {
+                if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
+                    return;
+                }
+                let done = {
+                    let mut slot = shared_bg.speech.child.lock().unwrap();
+                    match slot.as_mut() {
+                        Some(ch) => match ch.try_wait() {
+                            Ok(Some(_)) | Err(_) => {
+                                *slot = None;
+                                true
+                            }
+                            Ok(None) => false,
+                        },
+                        None => true,
+                    }
+                };
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            // Short acoustic tail so always-listening VAD doesn't catch room echo.
+            std::thread::sleep(Duration::from_millis(180));
+            if shared_bg.speech.epoch.load(Ordering::SeqCst) == my_epoch {
+                shared_bg.speech.speaking.store(false, Ordering::SeqCst);
+                shared_bg.mic.muted.store(false, Ordering::Relaxed);
+                shared_bg.ui(|ui, _| {
+                    ui.tts_speaking = false;
+                    ui.tts_text.clear();
+                });
+            }
+        });
+    }
+}
+
 /// State shared by the threads. The UI's own state lives in `Ui` on the UI thread; other threads
 /// reach it through `ui(..)`.
 pub struct Shared {
@@ -73,6 +202,12 @@ pub struct Shared {
     /// The agent is working on a request.
     pub working: AtomicBool,
     pub loading: AtomicBool,
+    /// Interruptible text-to-speech playback state.
+    pub speech: SpeechPlayer,
+    /// Latest steering instruction sent by the user while the agent is already working.
+    pub steer: Mutex<Option<String>>,
+    /// Unfinished run that can be resumed with one click or by voice.
+    pub resumable: Mutex<Option<ResumableRun>>,
     /// Title, URL, persona, pin and group state of each tab and the active index, for the agent.
     pub tabs: Mutex<(Vec<agent::TabInfo>, usize)>,
     /// Closed tab groups published for `agent::Agent::page_state`.
@@ -86,7 +221,7 @@ pub struct Shared {
     pub memory: Arc<Mutex<memory::Store>>,
     /// Files pages downloaded (the Downloads page).
     pub downloads: Mutex<downloads::Downloads>,
-    pub commands: Sender<(String, bool)>,
+    pub commands: Sender<AgentCommand>,
     pub app: OnceLock<AppHandle<Ui>>,
 }
 
@@ -117,6 +252,30 @@ impl Shared {
 
     pub fn config(&self) -> Config {
         self.config.lock().unwrap().clone()
+    }
+
+    pub fn stop_speaking(&self) -> bool {
+        self.speech.stop(self)
+    }
+
+    pub fn has_resumable(&self) -> bool {
+        self.resumable.lock().unwrap().is_some()
+    }
+
+    pub fn set_resumable(&self, next: Option<ResumableRun>) {
+        *self.resumable.lock().unwrap() = next.clone();
+        self.ui(move |ui, _| ui.resumable = next);
+    }
+
+    pub fn resume_agent(&self) {
+        self.stop_speaking();
+        self.set_resumable(None);
+        let _ = self.commands.send(AgentCommand::Resume);
+    }
+
+    pub fn dismiss_resumable(&self) {
+        self.set_resumable(None);
+        let _ = self.commands.send(AgentCommand::ClearPaused);
     }
 }
 
@@ -191,9 +350,17 @@ impl Browser for PageHandle {
 
     fn settle(&self) {
         let start = Instant::now();
-        // Give a click that navigates time to report the load starting.
-        std::thread::sleep(Duration::from_millis(150));
+        // Give a click that navigates time to report the load starting, checking cancel in small slices.
+        for _ in 0..3 {
+            if self.0.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         while start.elapsed() < Duration::from_secs(6) {
+            if self.0.cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let st = self.eval("pageState()").unwrap_or_default();
             let ready = st["ready"].as_str().unwrap_or("loading");
             let searching = st["searching"].as_bool().unwrap_or(false);
@@ -206,7 +373,7 @@ impl Browser for PageHandle {
             {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(75));
         }
     }
 
@@ -225,23 +392,7 @@ impl Browser for PageHandle {
     }
 
     fn speak(&self, text: &str) {
-        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        eprintln!("[speak] at {}: {text}", epoch.as_millis());
-        if !self.0.config.lock().unwrap().speak {
-            return;
-        }
-        self.0.mic.muted.store(true, Ordering::Relaxed);
-        // Text goes in on stdin: as an argument, text starting with "-" would be read as an option
-        // (`-o path` overwrites a file).
-        if let Ok(mut child) = std::process::Command::new("say").stdin(std::process::Stdio::piped()).spawn() {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        self.0.mic.muted.store(false, Ordering::Relaxed);
+        SpeechPlayer::speak(&self.0, text, false);
     }
 
     fn tabs(&self) -> (Vec<agent::TabInfo>, usize) {
@@ -407,6 +558,10 @@ impl Browser for PageHandle {
         });
         rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
     }
+
+    fn take_steer(&self) -> Option<String> {
+        self.0.steer.lock().unwrap().take()
+    }
 }
 
 /// Requests handled on the spot, without the model.
@@ -414,6 +569,8 @@ enum Local {
     Pause,
     Resume,
     Cancel,
+    StopSpeaking,
+    ResumeAgent,
     LockPasswords,
 }
 
@@ -426,18 +583,23 @@ fn local_command(text: &str) -> Option<Local> {
         "parar de ouvir" | "pare de ouvir" | "pausar a escuta" | "pausar escuta" | "silenciar" | "dormir" => Some(Local::Pause),
         "start listening" | "resume listening" | "wake up" | "unmute" => Some(Local::Resume),
         "voltar a ouvir" | "volte a ouvir" | "comecar a ouvir" | "começar a ouvir" | "continuar ouvindo" | "acordar" | "ativar o som" => Some(Local::Resume),
+        "stop talking" | "be quiet" | "quiet" | "shut up" | "silence" | "stop reading" => Some(Local::StopSpeaking),
+        "parar de falar" | "pare de falar" | "para de falar" | "silêncio" | "silencio" | "quieta" | "quieto" | "cala a boca" => Some(Local::StopSpeaking),
         "stop" | "cancel" | "never mind" | "nevermind" | "wait stop" => Some(Local::Cancel),
         "parar" | "pare" | "cancelar" | "cancela" | "deixa pra lá" | "deixa pra la" | "esquece" => Some(Local::Cancel),
+        "resume" | "continue" | "keep going" | "retomar" | "retoma" | "continuar" | "continua" | "pode continuar" => Some(Local::ResumeAgent),
         "lock passwords" | "lock my passwords" | "lock bitwarden" | "lock vault" => Some(Local::LockPasswords),
         "bloquear senhas" | "bloquear minhas senhas" | "trancar senhas" | "bloquear bitwarden" | "bloquear cofre" => Some(Local::LockPasswords),
         _ => None,
     }
 }
 
-/// A request heard or typed: handled locally, or queued for the agent.
+/// A request heard or typed: handled locally, steered mid-run, or queued for the agent.
 pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
     let listening = shared.listening.load(Ordering::Relaxed);
     let heard = text.to_owned();
+    // Any new input from the user silences active TTS playback immediately.
+    shared.stop_speaking();
     match local_command(text) {
         Some(Local::Resume) => {
             shared.listening.store(true, Ordering::Relaxed);
@@ -460,8 +622,15 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             });
             shared.log(Role::Note, tr("note.paused"));
         }
+        Some(Local::StopSpeaking) => {
+            shared.ui(move |ui, tx| {
+                ui.heard = heard;
+                ui.set_status(tr("status.speech_stopped").into(), Kind::Done, tx);
+            });
+        }
         Some(Local::Cancel) => {
             shared.cancel.store(true, Ordering::Relaxed);
+            shared.steer.lock().unwrap().take();
             shared.pending_fill.lock().unwrap().take();
             // "Cancel" answers a skill waiting for a yes, too.
             // (Let go of the store before logging: the log writes to it too.)
@@ -476,18 +645,32 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             });
             shared.log(Role::Note, tr("status.cancelled"));
         }
+        Some(Local::ResumeAgent) if shared.has_resumable() && !shared.working.load(Ordering::Relaxed) => {
+            shared.ui(move |ui, _| {
+                ui.heard = heard.clone();
+                ui.add_log(Role::User, heard, voice);
+            });
+            shared.resume_agent();
+        }
         Some(Local::LockPasswords) => {
             shared.ui(move |ui, tx| {
                 ui.heard = heard;
                 ui.lock_passwords(tx);
             });
         }
-        None => {
+        Some(Local::ResumeAgent) | None => {
+            let steering = shared.working.load(Ordering::Relaxed);
             shared.ui(move |ui, _| {
                 ui.heard = heard.clone();
                 ui.add_log(Role::User, heard, voice);
             });
-            let _ = shared.commands.send((text.to_owned(), voice));
+            if steering {
+                // Redirect the running agent between steps instead of waiting for the entire run.
+                *shared.steer.lock().unwrap() = Some(text.to_owned());
+            } else {
+                shared.set_resumable(None);
+                let _ = shared.commands.send(AgentCommand::Run { command: text.to_owned(), voice });
+            }
         }
     }
 }
@@ -541,11 +724,17 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
     }
 }
 
-fn agent_thread(shared: Arc<Shared>, commands: Receiver<(String, bool)>, idle: Sender<()>) {
+fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sender<()>) {
     let page = PageHandle(shared.clone());
     // The provider id goes with the agent: switching provider starts fresh, like switching model.
     let mut agent: Option<(String, Agent)> = None;
-    for (command, voice) in commands {
+    for cmd in commands {
+        if matches!(cmd, AgentCommand::ClearPaused) {
+            if let Some((_, a)) = &mut agent {
+                a.clear_paused();
+            }
+            continue;
+        }
         let config = shared.config();
         let client = match providers::chat_provider(&config) {
             Ok(c) => c,
@@ -567,9 +756,34 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<(String, bool)>, idle: S
         agent.memory = shared.memory.clone();
         agent.show_cursor = config.show_cursor;
         shared.cancel.store(false, Ordering::Relaxed);
+        shared.steer.lock().unwrap().take();
         shared.working.store(true, Ordering::Relaxed);
-        let outcome = agent.run(&command, voice, &page, &shared.cancel);
+        shared.set_resumable(None);
+        shared.ui(|ui, tx| {
+            ui.busy = true;
+            ui.working_started = Some(Instant::now());
+            ui.live_status = tr("status.thinking").to_owned();
+            tx.wake_after(Duration::from_millis(500));
+        });
+        let outcome = match cmd {
+            AgentCommand::Run { command, voice } => agent.run(&command, voice, &page, &shared.cancel),
+            AgentCommand::Resume => agent.resume(&page, &shared.cancel),
+            AgentCommand::ClearPaused => unreachable!(),
+        };
         shared.working.store(false, Ordering::Relaxed);
+        shared.ui(|ui, _| {
+            ui.busy = false;
+            ui.acting = false;
+            ui.working_started = None;
+            ui.live_status.clear();
+        });
+        // Surface resumable state whenever the agent stopped, was taken over, or paused at its step limit.
+        let resumable = agent.paused().map(|p| ResumableRun {
+            command: p.command.clone(),
+            steps_done: p.steps.len(),
+            reason: p.reason,
+        });
+        shared.set_resumable(resumable);
         // Skipper hops when a request lands and winces when one fails.
         let mood = match &outcome {
             Outcome::Done(_) | Outcome::Said(_) => Some(mascot::Mood::Done),
@@ -595,6 +809,19 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<(String, bool)>, idle: S
                 shared.log(Role::Note, tr("status.cancelled"));
             }
             Outcome::TakenOver => {
+                shared.status(tr("status.took_over"), Kind::Done);
+                shared.log(Role::Note, tr("note.took_over"));
+            }
+            Outcome::Paused(agent::PauseReason::StepLimit(n)) => {
+                let msg = tr_with("agent.paused_steps", &[("count", &n)]);
+                shared.status(&msg, Kind::Done);
+                shared.log(Role::Note, &msg);
+            }
+            Outcome::Paused(agent::PauseReason::Stopped) => {
+                shared.status(tr("status.cancelled"), Kind::Done);
+                shared.log(Role::Note, tr("status.cancelled"));
+            }
+            Outcome::Paused(agent::PauseReason::TakenOver) => {
                 shared.status(tr("status.took_over"), Kind::Done);
                 shared.log(Role::Note, tr("note.took_over"));
             }
@@ -1124,6 +1351,9 @@ fn main() {
         cancel: Arc::new(AtomicBool::new(false)),
         working: AtomicBool::new(false),
         loading: AtomicBool::new(true),
+        speech: SpeechPlayer::default(),
+        steer: Mutex::new(None),
+        resumable: Mutex::new(None),
         tabs: Mutex::new((Vec::new(), 0)),
         closed_groups: Mutex::new(Vec::new()),
         login_origins: Mutex::new(Default::default()),
@@ -1352,15 +1582,21 @@ mod tests {
             ("Parar de ouvir.", "pause"),
             ("Voltar a ouvir", "resume"),
             ("Start listening!", "resume"),
+            ("Stop talking", "stop_speaking"),
+            ("Para de falar!", "stop_speaking"),
             ("Cancelar", "cancel"),
             ("never mind", "cancel"),
+            ("Resume", "resume_agent"),
+            ("Continuar.", "resume_agent"),
             ("Lock passwords", "lock"),
             ("Bloquear senhas.", "lock"),
         ] {
             let got = match super::local_command(said) {
                 Some(super::Local::Pause) => "pause",
                 Some(super::Local::Resume) => "resume",
+                Some(super::Local::StopSpeaking) => "stop_speaking",
                 Some(super::Local::Cancel) => "cancel",
+                Some(super::Local::ResumeAgent) => "resume_agent",
                 Some(super::Local::LockPasswords) => "lock",
                 None => "none",
             };

@@ -30,6 +30,7 @@ fn bombadil_explores_hail_main_window() {
     cfg.ignore_keys = vec![
         "settings".into(),
         "gear".into(),
+        "composer-model".into(),
         "mic".into(),
         "pmic".into(),
         "send".into(),
