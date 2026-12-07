@@ -4731,7 +4731,7 @@ fn mic_button(ui: &Ui, t: &Theme, key: &str, d: f32) -> El {
     // toolbar mic calm and avoid two competing blue microphones on screen.
     let quiet_toolbar_mic = key == "mic" && ui.prefs.panel && look == MicLook::Live;
     let (ic, fg, bg): (&'static Icon, Color, Color) = if quiet_toolbar_mic {
-        (&icons::MIC, t.text2, Color::TRANSPARENT)
+        (&icons::MIC, t.text3, Color::TRANSPARENT)
     } else {
         match look {
             MicLook::Off => (&icons::MIC_OFF, t.text, Color::TRANSPARENT),
@@ -6365,7 +6365,14 @@ fn live_activity_row(live_status: &str, working_started: Option<Instant>, stoppi
         .gap(if nested { 7.0 } else { 8.0 })
         .center_y()
         .child(dot_slot)
-        .child(text(live_label).font(font(size::SMALL, 500.0)).color(t.text).truncate().grow(1.0).min_w(0.0));
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .pr(4.0)
+                .center_y()
+                .child(text(live_label).font(font(size::SMALL, 500.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
+        );
     if working_started.is_some() {
         live = live.child(text(format_elapsed(working_started)).font(font(size::CAPTION, 500.0)).color(t.text2));
     }
@@ -6404,25 +6411,19 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // High-contrast status palette tuned separately for dark and light surfaces (WCAG AA >= 4.5:1).
     let speaking_ink = if t.dark { Rgba(56, 189, 248, 1.0).color() } else { Rgba(3, 105, 161, 1.0).color() };
     let pause_ink = if t.dark { Rgba(251, 191, 36, 1.0).color() } else { Rgba(180, 83, 9, 1.0).color() };
-    // Calm high-contrast neutral Stop button (Apple/Linear/T3 craft; shifts to destructive red on hover).
+    // Restrained T3 Code `bg-destructive/90` Stop button: unmistakable halt semantics without neon glare.
     let stop_agent_fill = if ui.stopping {
         t.press
     } else if t.dark {
-        Rgba(238, 238, 244, 0.94).color()
+        Rgba(205, 68, 66, 0.90).color()
     } else {
-        Rgba(28, 29, 34, 0.92).color()
+        Rgba(208, 56, 54, 0.92).color()
     };
-    let stop_agent_fg = if ui.stopping {
-        t.text3
-    } else if t.dark {
-        Rgba(20, 20, 24, 1.0).color()
-    } else {
-        Color::WHITE
-    };
-    let stop_hover = if t.dark { Rgba(226, 68, 62, 0.92).color() } else { Rgba(214, 48, 44, 0.94).color() };
+    let stop_agent_fg = if ui.stopping { t.text3 } else { Color::WHITE };
     let stop_ink = if t.dark { t.red } else { crate::theme::persona_ink("red", false).color() };
     let hint_ink = if t.dark { Rgba(235, 235, 245, 0.58).color() } else { Rgba(0, 0, 0, 0.62).color() };
-    let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.64).color() };
+    let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.66).color() };
+    let page_chip_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.54).color() };
 
     // Clean single-line header (zero status duplication, zero triplicate page title).
     let head_pr = if cfg!(target_os = "macos") { 10.0 } else { 10.0 + chrome.trailing };
@@ -6486,13 +6487,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         col().key("log-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::stick_bottom()).child(log)
     };
 
-    // ── Unified Docked Banner + Composer Shell (zero pinched corner seam in both dark and light) ──
+    // ── Unified Docked Banner + Composer Shell (clean tonal separation in both dark and light) ──
     let mut attached_banners: Vec<El> = Vec::new();
-    let banner_fill = if t.dark { Rgba(255, 255, 255, 0.055).color() } else { Rgba(238, 240, 246, 1.0).color() };
-    let banner_edge = if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.13).color() };
+    let banner_fill = if t.dark { Rgba(255, 255, 255, 0.055).color() } else { Rgba(236, 239, 245, 1.0).color() };
+    let banner_edge = if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.11).color() };
 
     // 1. Symmetrical single-row Read-Aloud bar (matches T3 Code ReadAloudBar.tsx: identical filled
-    //    Pause & Stop ghost buttons, ghost fixed-width speed trigger, clean 260px breathing room).
+    //    Pause & Stop ghost buttons, right-aligned fixed-width ghost speed trigger, 260px safe).
     if ui.tts_speaking {
         let pause_resume_btn = el()
             .key("tts-pause")
@@ -6507,7 +6508,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| ui.toggle_pause_speaking())
             .child(glyph(
                 if ui.tts_paused { &icons::PLAY } else { &icons::PAUSE },
-                10.5,
+                11.5,
                 if ui.tts_paused { speaking_ink } else { t.text },
             ));
 
@@ -6527,23 +6528,25 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             wave = wave.child(b);
         }
 
-        // Fixed-width ghost speed trigger (T3 ReadAloudBar style: no lopsided resting box, zero shift).
+        // Fixed-width slot with right-aligned ghost trigger (matches T3 ReadAloudBar `w-18 justify-end`)
+        // so the gap to Stop stays constant across 1×, 1.25×, 1.5×, and 2×.
         let speed_label = format_tts_speed(ui.tts_speed_pct);
         let speed_btn = row()
             .key("tts-speed")
             .role("button")
             .label(speed_label.clone())
             .help(tr("panel.speech_speed_help"))
-            .w(46.0)
             .h(22.0)
+            .px(5.0)
             .radius(6.0)
             .gap(2.5)
-            .center()
+            .center_y()
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| ui.cycle_tts_speed())
             .child(text(speed_label).font(font(11.0, 500.0)).color(aa_muted))
             .child(glyph(&icons::CHEVRON_DOWN, 8.5, aa_muted));
+        let speed_slot = row().w(50.0).center_y().child(el().grow(1.0)).child(speed_btn);
 
         // Identical 24×24 ghost Square stop button matching Pause in optical size and tone.
         let stop_speak = el()
@@ -6559,14 +6562,14 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| {
                 ui.stop_speaking();
             })
-            .child(glyph(&icons::STOP, 10.5, t.text));
+            .child(glyph(&icons::STOP, 11.5, t.text));
 
         let mut bar = row()
             .key("read-aloud-bar")
             .w_full()
             .h(38.0)
             .px(10.0)
-            .gap(8.0)
+            .gap(6.0)
             .center_y()
             .child(pause_resume_btn)
             .child(
@@ -6580,55 +6583,50 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         if !narrow {
             bar = bar.child(wave);
         }
-        bar = bar.child(speed_btn).child(stop_speak);
+        bar = bar.child(speed_slot).child(stop_speak);
         attached_banners.push(bar);
     }
 
-    // 2. Human-friendly Paused / Resumable banner: zero engineering jargon ("Taking a while"), crisp
-    //    filled Pause glyph, 2-line wrap at 260px, and sole primary Resume CTA.
+    // 2. Single-line constant-height Paused banner: concrete reason ("After 25 steps"), crisp filled
+    //    Pause glyph, sole blue Resume pill, and symmetrical ghost Square Stop button (never ambiguous ×).
     if !ui.busy
         && let Some(res) = &ui.resumable
     {
         let (primary_word, detail) = match res.reason {
-            agent::PauseReason::StepLimit(_) => (tr("panel.paused"), tr("panel.taking_a_while").to_owned()),
+            agent::PauseReason::StepLimit(n) => (tr("panel.paused"), tr_with("panel.paused_after_steps", &[("count", &n)])),
             agent::PauseReason::Stopped => (tr("panel.paused_stopped_title"), tr_with("panel.steps_detail", &[("count", &res.steps_done)])),
             agent::PauseReason::TakenOver => (tr("panel.paused"), tr("panel.takeover_detail").to_owned()),
         };
-        let status_block = if narrow {
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(0.5)
-                .child(text(primary_word).font(font(11.5, 600.0)).color(t.text))
-                .child(label(detail, 10.5, aa_muted).truncate())
-        } else {
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.5)
-                .center_y()
-                .child(text(primary_word).font(font(11.5, 600.0)).color(t.text))
+        let mut status_row = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.5)
+            .center_y()
+            .child(text(primary_word).font(font(11.5, 600.0)).color(t.text));
+        if !narrow {
+            status_row = status_row
                 .child(text("·").font(font(11.5, 400.0)).color(t.text3))
-                .child(label(detail, 11.5, aa_muted).truncate().grow(1.0).min_w(0.0))
-        };
+                .child(label(detail, 11.5, aa_muted).truncate().grow(1.0).min_w(0.0));
+        }
 
         let resume_btn = row()
             .key("banner-resume")
             .role("button")
             .label(tr("panel.resume"))
             .help(tr("panel.resume_help"))
-            .h(24.0)
-            .px(9.0)
-            .radius(7.5)
-            .gap(4.5)
+            .h(22.0)
+            .px(8.5)
+            .radius(7.0)
+            .gap(4.0)
             .center_y()
             .fill(t.accent)
             .hover_brightness(1.06)
             .on_press(|ui: &mut Ui| ui.resume_agent())
-            .child(glyph(&icons::PLAY, 10.5, t.on_accent))
+            .child(glyph(&icons::PLAY, 10.0, t.on_accent))
             .child(text(tr("panel.resume")).font(font(11.5, 600.0)).color(t.on_accent));
 
-        let dismiss_btn = el()
+        // Symmetrical 24×24 ghost Square stop button matching Read-Aloud bar ("End paused task").
+        let stop_task_btn = el()
             .key("banner-dismiss")
             .role("button")
             .label(tr("panel.end_task_help"))
@@ -6639,15 +6637,14 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| ui.dismiss_resumable())
-            .child(glyph(&icons::CLOSE, 11.5, aa_muted));
+            .child(glyph(&icons::STOP, 11.5, t.text2));
 
         attached_banners.push(
             row()
                 .key("resume-banner")
                 .w_full()
-                .min_h(if narrow { 42.0 } else { 38.0 })
+                .h(38.0)
                 .px(10.0)
-                .py(if narrow { 6.0 } else { 0.0 })
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -6656,10 +6653,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                         .min_w(0.0)
                         .gap(7.0)
                         .center_y()
-                        .child(glyph(&icons::PAUSE, 12.5, pause_ink))
-                        .child(status_block),
+                        .child(glyph(&icons::PAUSE, 12.0, pause_ink))
+                        .child(status_row),
                 )
-                .child(row().gap(4.0).center_y().child(resume_btn).child(dismiss_btn)),
+                .child(row().gap(5.0).center_y().child(resume_btn).child(stop_task_btn)),
         );
     }
 
@@ -6752,15 +6749,18 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         } else {
             page_chip = page_chip.child(site_icon(ui, t, &tab.url, &tab.icon, &tab.title, 14.0));
         }
-        page_chip = page_chip.child(text(page_host).font(font(11.5, 500.0)).color(aa_muted).truncate().shrink());
+        page_chip = page_chip.child(text(page_host).font(font(11.5, 500.0)).color(page_chip_ink).truncate().shrink());
         left_slot = left_slot.child(page_chip);
     }
 
     // Voice-first Mic button:
-    // - Idle + empty         -> primary solid accent circle (voice-first signature CTA)
-    // - Paused/Working/Type  -> calm neutral ghost icon (never competes with Resume/Stop/Send)
-    // - Hearing speech       -> live red recording pill
+    // - Idle + empty      -> primary solid accent circle (voice-first signature CTA)
+    // - Paused + empty    -> raised secondary neutral 28×28 circle (anchors bottom-right cleanly while Resume owns blue)
+    // - Working / Typing  -> calm neutral ghost icon
+    // - Hearing speech    -> live red recording pill
     let mic_is_primary = !ui.busy && !can_send && ui.resumable.is_none();
+    let mic_is_paused_anchor = !ui.busy && !can_send && ui.resumable.is_some();
+    let paused_mic_bg = if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.08).color() };
     let voice_ctl = if ui.mic_look() == MicLook::Speaking || ui.holding {
         let l = (ui.level * 30.0).min(1.0).max(0.25);
         let shape = [0.45f32, 0.9, 0.65, 0.8];
@@ -6795,6 +6795,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         let look = ui.mic_look();
         let (ic, fg, bg, size_d, icon_d) = if mic_is_primary && !matches!(look, MicLook::Off | MicLook::Error) {
             (&icons::MIC_FILL, t.on_accent, t.accent, 28.0, 14.5)
+        } else if mic_is_paused_anchor && !matches!(look, MicLook::Off | MicLook::Error) {
+            (&icons::MIC, t.text, paused_mic_bg, 28.0, 14.5)
         } else {
             match look {
                 MicLook::Off => (&icons::MIC_OFF, t.text3, Color::TRANSPARENT, 26.0, 14.5),
@@ -6814,6 +6816,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(glyph(ic, icon_d, fg));
         b = if mic_is_primary && !matches!(look, MicLook::Off | MicLook::Error) {
             b.hover_brightness(1.06)
+        } else if mic_is_paused_anchor && !matches!(look, MicLook::Off | MicLook::Error) {
+            b.hover(t.press)
         } else {
             b.hover(t.hover).press(t.press)
         };
@@ -6828,29 +6832,43 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         }
     };
 
-    // Exact T3 Code ComposerPrimaryActions state machine (one clear primary action per state):
-    // - Working + empty   -> calm high-contrast neutral Stop circle (red on hover)
-    // - Working + text    -> accent Redirect circle (`CornerUpRight`, Esc still stops)
-    // - Idle/Paused + txt -> ghost Mic + accent Send circle (`↑`)
-    // - Idle + empty      -> voice-first primary accent Mic circle
-    // - Paused + empty    -> calm ghost Mic (banner's `▶ Resume` is the sole primary CTA)
+    // One clear primary circular CTA per state, with Stop always reachable during active runs:
+    // - Working + empty   -> restrained T3 coral-red Stop circle (`bg-destructive/90`)
+    // - Working + text    -> quiet neutral ghost Stop square + primary blue Redirect (`CornerUpRight`)
+    // - Idle/Paused + txt -> ghost Mic + primary blue Send (`↑`)
+    // - Idle + empty      -> voice-first primary blue Mic circle
+    // - Paused + empty    -> secondary raised neutral Mic circle (banner's `▶ Resume` owns primary blue)
     let mut right_actions = row().center_y().gap(5.0);
     if ui.busy {
         right_actions = right_actions.child(voice_ctl);
         if can_send {
-            right_actions = right_actions.child(
-                el().key("send")
-                    .role("button")
-                    .label(tr("panel.redirect"))
-                    .help(tr("panel.redirect_help"))
-                    .size(28.0, 28.0)
-                    .radius(14.0)
-                    .center()
-                    .fill(t.accent)
-                    .hover_brightness(1.06)
-                    .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
-                    .child(glyph(&icons::REDIRECT, 13.5, t.on_accent)),
-            );
+            right_actions = right_actions
+                .child(
+                    el().key("stop")
+                        .role("button")
+                        .label(tr("panel.stop"))
+                        .help(tr("panel.stop_help"))
+                        .size(26.0, 26.0)
+                        .radius(13.0)
+                        .center()
+                        .hover(t.hover)
+                        .press(t.press)
+                        .on_press(|ui: &mut Ui| ui.cancel())
+                        .child(glyph(&icons::STOP, 10.5, aa_muted)),
+                )
+                .child(
+                    el().key("send")
+                        .role("button")
+                        .label(tr("panel.redirect"))
+                        .help(tr("panel.redirect_help"))
+                        .size(28.0, 28.0)
+                        .radius(14.0)
+                        .center()
+                        .fill(t.accent)
+                        .hover_brightness(1.06)
+                        .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
+                        .child(glyph(&icons::REDIRECT, 13.5, t.on_accent)),
+                );
         } else {
             right_actions = right_actions.child(
                 el().key("stop")
@@ -6861,13 +6879,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                     .radius(14.0)
                     .center()
                     .fill(stop_agent_fill)
-                    .hover(if ui.stopping { t.press } else { stop_hover })
+                    .hover_brightness(1.06)
                     .on_press(|ui: &mut Ui| {
                         if !ui.stopping {
                             ui.cancel();
                         }
                     })
-                    .child(glyph(&icons::STOP, 9.5, stop_agent_fg)),
+                    .child(glyph(&icons::STOP, 10.5, stop_agent_fg)),
             );
         }
     } else if can_send {
@@ -6888,71 +6906,88 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         right_actions = right_actions.child(voice_ctl);
     }
 
-    let composer_fill = if t.dark { t.field } else { Rgba(255, 255, 255, 0.98).color() };
-    let composer_edge = if t.dark { Rgba(255, 255, 255, 0.12).color() } else { Rgba(0, 0, 0, 0.15).color() };
+    let composer_fill = if t.dark { t.field } else { Rgba(255, 255, 255, 1.0).color() };
+    let composer_edge = if t.dark { Rgba(255, 255, 255, 0.12).color() } else { Rgba(0, 0, 0, 0.13).color() };
     let has_banners = !attached_banners.is_empty();
+    let single_row_composer = on_start && !can_send && !ui.busy && !has_banners;
 
-    let composer_body = col()
-        .key("composer")
+    let ask_input = col()
+        .key("ask-scroll")
         .w_full()
-        .corners(if has_banners { [0.0, 0.0, 16.0, 16.0] } else { [16.0, 16.0, 16.0, 16.0] })
-        .fill(composer_fill)
-        .px(12.0)
-        .pt(9.0)
-        .pb(7.0)
-        .gap(6.0)
+        .min_w(0.0)
+        .max_h(112.0)
+        .scroll(ScrollSpec { stick_bottom: false })
         .child(
-            col()
-                .key("ask-scroll")
+            text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
+                .key("ask")
+                .label(tr("panel.ask_label"))
                 .w_full()
                 .min_w(0.0)
-                .max_h(112.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(
-                    text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
-                        .key("ask")
-                        .label(tr("panel.ask_label"))
-                        .w_full()
-                        .min_w(0.0)
-                        .py(2.0)
-                        .color(t.text)
-                        .placeholder(placeholder, t.text3)
-                        .on_edit(|ui: &mut Ui| &mut ui.composer)
-                        // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
-                        .on_focus_change(|ui: &mut Ui, focused, _| {
-                            ui.composer_focus = focused;
-                            if focused {
-                                web::focus_chrome();
-                            }
-                        })
-                        .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
-                            if ev.key == Key::Enter && !ev.mods.shift {
-                                ui.submit(tx);
-                                return true;
-                            }
-                            if ev.key == Key::Escape {
-                                if ui.tts_speaking {
-                                    ui.stop_speaking();
-                                    return true;
-                                }
-                                if ui.busy {
-                                    ui.cancel();
-                                    return true;
-                                }
-                            }
-                            false
-                        }),
-                ),
-        )
-        .child(
-            row()
-                .key("composer-bar")
-                .w_full()
-                .center_y()
-                .gap(4.0)
-                .child(left_slot)
-                .child(right_actions),
+                .py(2.0)
+                .color(t.text)
+                .placeholder(placeholder, t.text3)
+                .on_edit(|ui: &mut Ui| &mut ui.composer)
+                // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
+                .on_focus_change(|ui: &mut Ui, focused, _| {
+                    ui.composer_focus = focused;
+                    if focused {
+                        web::focus_chrome();
+                    }
+                })
+                .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
+                    if ev.key == Key::Enter && !ev.mods.shift {
+                        ui.submit(tx);
+                        return true;
+                    }
+                    if ev.key == Key::Escape {
+                        if ui.tts_speaking {
+                            ui.stop_speaking();
+                            return true;
+                        }
+                        if ui.busy {
+                            ui.cancel();
+                            return true;
+                        }
+                    }
+                    false
+                }),
         );
+
+    let composer_body = if single_row_composer {
+        // Sleek single-row composer on Start Page when empty (zero dead bottom-left row).
+        row()
+            .key("composer")
+            .w_full()
+            .radius(16.0)
+            .fill(composer_fill)
+            .pl(12.0)
+            .pr(7.0)
+            .py(7.0)
+            .gap(6.0)
+            .center_y()
+            .child(ask_input.grow(1.0))
+            .child(right_actions)
+    } else {
+        col()
+            .key("composer")
+            .w_full()
+            .corners(if has_banners { [0.0, 0.0, 16.0, 16.0] } else { [16.0, 16.0, 16.0, 16.0] })
+            .fill(composer_fill)
+            .px(12.0)
+            .pt(9.0)
+            .pb(7.0)
+            .gap(6.0)
+            .child(ask_input)
+            .child(
+                row()
+                    .key("composer-bar")
+                    .w_full()
+                    .center_y()
+                    .gap(4.0)
+                    .child(left_slot)
+                    .child(right_actions),
+            )
+    };
 
     // Unified rounded shell joins attached banners and composer cleanly with crisp light-mode elevation.
     let mut composer_dock = col()
@@ -6960,7 +6995,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         .w_full()
         .radius(16.0)
         .border(if t.dark { 0.5 } else { 1.0 }, composer_edge)
-        .shadow(0.0, if t.dark { 2.0 } else { 3.0 }, t.shadow.alpha(if t.dark { 0.12 } else { 0.14 }))
+        .shadow(
+            0.0,
+            if t.dark { 2.0 } else { 4.0 },
+            if t.dark { t.shadow.alpha(0.14) } else { Rgba(0, 0, 0, 0.10).color() },
+        )
         .focus_within_ring(2.5, 0.0, t.accent.alpha(0.45))
         .gap(0.0);
     if has_banners {
@@ -7233,7 +7272,6 @@ fn work_group_el(
 
 fn said_entry(t: &Theme, e: &Entry, is_playing: bool, is_last: bool, is_copied: bool) -> El {
     let key = format!("m{}", e.id);
-    let speaking_ink = if t.dark { Rgba(56, 189, 248, 1.0).color() } else { Rgba(3, 105, 161, 1.0).color() };
     let mut block = col()
         .key(key)
         .w_full()
@@ -7241,10 +7279,11 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, is_last: bool, is_copied: 
         .gap(5.0)
         .child(text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.5)).color(t.text).wrap().w_full());
 
-    // Keep conversation history uncluttered: show inline actions only on the latest reply (or currently reading reply),
-    // with a stable width so toggling Read aloud <-> Stop reading never shifts Copy horizontally.
+    // Keep conversation history uncluttered and avoid competing audio stop controls:
+    // when the docked Read-Aloud bar owns playback for this reply, show Copy only; when idle on the
+    // latest reply, show Read aloud + Copy.
     if is_last || is_playing {
-        let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.64).color() };
+        let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.66).color() };
         let copy_text = e.text.clone();
         let entry_id = e.id;
         let copy_label = if is_copied { tr("panel.copied") } else { tr("panel.copy") };
@@ -7263,34 +7302,27 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, is_last: bool, is_copied: 
             .child(glyph(copy_icon, 11.5, aa_muted))
             .child(text(copy_label).font(font(size::CAPTION, 500.0)).color(aa_muted));
 
-        let speak_text = e.text.clone();
-        let (audio_key, audio_label, audio_icon, audio_icon_sz, audio_fg) = if is_playing {
-            (format!("m{}-playing", e.id), tr("panel.stop_speaking"), &icons::STOP, 9.0, speaking_ink)
-        } else {
-            (format!("m{}-speak", e.id), tr("panel.read_aloud"), &icons::SPEAKER, 11.5, aa_muted)
-        };
-        let audio_btn = row()
-            .key(audio_key)
-            .role("button")
-            .label(audio_label)
-            .min_w(92.0)
-            .h(22.0)
-            .px(6.0)
-            .radius(6.0)
-            .gap(4.5)
-            .center_y()
-            .hover(t.hover)
-            .on_press(move |ui: &mut Ui| {
-                if is_playing {
-                    ui.stop_speaking();
-                } else {
-                    ui.read_aloud(speak_text.clone());
-                }
-            })
-            .child(glyph(audio_icon, audio_icon_sz, audio_fg))
-            .child(text(audio_label).font(font(size::CAPTION, 500.0)).color(audio_fg));
-
-        let meta = row().key(format!("m{}-meta", e.id)).gap(4.0).center_y().child(audio_btn).child(copy_btn);
+        let mut meta = row().key(format!("m{}-meta", e.id)).gap(4.0).center_y();
+        if !is_playing {
+            let speak_text = e.text.clone();
+            let listen_label = tr("panel.read_aloud");
+            meta = meta.child(
+                row()
+                    .key(format!("m{}-speak", e.id))
+                    .role("button")
+                    .label(listen_label)
+                    .h(22.0)
+                    .px(6.0)
+                    .radius(6.0)
+                    .gap(4.5)
+                    .center_y()
+                    .hover(t.hover)
+                    .on_press(move |ui: &mut Ui| ui.read_aloud(speak_text.clone()))
+                    .child(glyph(&icons::SPEAKER, 11.5, aa_muted))
+                    .child(text(listen_label).font(font(size::CAPTION, 500.0)).color(aa_muted)),
+            );
+        }
+        meta = meta.child(copy_btn);
         block = block.child(meta);
     }
     block
