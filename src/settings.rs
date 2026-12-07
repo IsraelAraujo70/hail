@@ -408,7 +408,7 @@ fn push_button(t: &Theme, key: &str, title: &str, primary: bool, f: impl Fn(&mut
     el().key(key)
         .role("button")
         .label(title)
-        .h(24.0)
+        .h(26.0)
         .px(12.0)
         .radius(6.0)
         .center()
@@ -427,7 +427,7 @@ fn popup(t: &Theme, key: &str, current: &str, f: impl Fn(&mut Ui, &mut Tx) + 'st
         .key(key)
         .role("button")
         .label(current)
-        .h(24.0)
+        .h(26.0)
         .pl(10.0)
         .pr(5.0)
         .gap(6.0)
@@ -442,11 +442,12 @@ fn popup(t: &Theme, key: &str, current: &str, f: impl Fn(&mut Ui, &mut Tx) + 'st
         .child(el().size(16.0, 16.0).radius(4.0).center().fill(t.accent).child(glyph(&icons::CHEVRONS, 11.0, t.on_accent)))
 }
 
-fn switch(t: &Theme, key: &str, on: bool, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+fn switch(t: &Theme, key: &str, label: &str, on: bool, f: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let (w, h, k) = (32.0, 19.0, 15.0);
     let inset = (h - k) / 2.0;
     el().key(key)
         .role("switch")
+        .label(label)
         .checked(on)
         .focusable(true)
         .size(w, h)
@@ -472,8 +473,10 @@ fn field(t: &Theme, edit: &TextEdit, key: &str, placeholder: &str, w: f32) -> El
         .key(key)
         .label(placeholder)
         .single_line()
+        .align_y(Align::Center)
         .w(w)
-        .h(24.0)
+        .min_w(0.0)
+        .h(28.0)
         .px(8.0)
         .radius(6.0)
         .fill(t.field)
@@ -612,7 +615,7 @@ fn swatch(t: &Theme, name: &str, color: Option<Color>, on: bool) -> El {
     let s = el()
         .key(format!("sw-{name}"))
         .role("radio")
-        .label(title.clone())
+        .label(title)
         .help(title)
         .checked(on)
         .size(16.0, 16.0)
@@ -671,7 +674,7 @@ fn mini_window(bg: Color, bar: Color, page: Color, line: Color, accent: Color, s
 
 // ── The window ───────────────────────────────────────────────────────────────
 
-fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
+pub(crate) fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let mut t = Theme::new(ui.forced_dark().unwrap_or(cx.system_dark()), ui.effective_accent(), cx.accent());
     if t.dark {
         // A deeper tint than the browser's, so the grouped rows stand off the window in dark mode.
@@ -732,11 +735,16 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                 .w_full()
                 .max_h(580.0)
                 .scroll(ScrollSpec::default())
-                .px(28.0)
-                .pt(4.0)
-                .pb(24.0)
-                .items_center()
-                .child(col().key(format!("pane-body-{}", s.pane.id())).w_full().max_w(600.0).child(body)),
+                .child(
+                    col()
+                        .key("pane-inner")
+                        .w_full()
+                        .px(28.0)
+                        .pt(4.0)
+                        .pb(24.0)
+                        .items_center()
+                        .child(col().key(format!("pane-body-{}", s.pane.id())).w_full().max_w(600.0).child(body)),
+                ),
         )
 }
 
@@ -757,7 +765,7 @@ fn general(ui: &Ui, t: &Theme) -> El {
         "restore-tabs-row",
         tr("settings.tabs.restore"),
         Some(tr("settings.tabs.restore_caption")),
-        switch(t, "restore-tabs-switch", ui.prefs.restore_tabs, |ui, tx| {
+        switch(t, "restore-tabs-switch", tr("settings.tabs.restore"), ui.prefs.restore_tabs, |ui, tx| {
             let v = !ui.prefs.restore_tabs;
             ui.set_pref("restore_tabs", json!(v), tx);
         }),
@@ -851,13 +859,13 @@ fn voice(ui: &Ui, t: &Theme) -> El {
         .py(8.0)
         .gap(14.0)
         .center_y()
-        .child(col().grow(1.0).gap(2.0).child(text(tr("settings.shortcut")).font(font(size::BODY, 400.0)).color(t.text)).child(label(help, size::CAPTION, if s.hotkey_error.is_some() { t.red } else { t.text2 })))
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text(tr("settings.shortcut")).font(font(size::BODY, 400.0)).color(t.text)).child(label(help, size::CAPTION, if s.hotkey_error.is_some() { t.red } else { t.text2 }).wrap()))
         .child(el().key("rec-wrap").child(
             el().key("rec")
                 .role("button")
                 .label(tr("settings.shortcut"))
                 .w(120.0)
-                .h(24.0)
+                .h(26.0)
                 .radius(6.0)
                 .center()
                 .fill(t.field)
@@ -879,33 +887,30 @@ fn voice(ui: &Ui, t: &Theme) -> El {
             "silence-filter-row",
             tr("settings.voice.silence_filter"),
             Some(tr("settings.voice.silence_filter_caption")),
-            switch(t, "silence-filter-switch", ui.prefs.voice_silence_filter, |ui, tx| {
+            switch(t, "silence-filter-switch", tr("settings.voice.silence_filter"), ui.prefs.voice_silence_filter, |ui, tx| {
                 let v = !ui.prefs.voice_silence_filter;
                 ui.set_pref("voice_silence_filter", json!(v), tx);
-            })
-            .label(tr("settings.voice.silence_filter")),
+            }),
         ),
         setting(
             t,
             "filler-words-row",
             tr("settings.voice.remove_fillers"),
             Some(tr("settings.voice.remove_fillers_caption")),
-            switch(t, "filler-words-switch", ui.prefs.voice_remove_fillers, |ui, tx| {
+            switch(t, "filler-words-switch", tr("settings.voice.remove_fillers"), ui.prefs.voice_remove_fillers, |ui, tx| {
                 let v = !ui.prefs.voice_remove_fillers;
                 ui.set_pref("voice_remove_fillers", json!(v), tx);
-            })
-            .label(tr("settings.voice.remove_fillers")),
+            }),
         ),
         setting(
             t,
             "ai-polish-row",
             tr("settings.voice.ai_cleanup"),
             Some(tr("settings.voice.ai_cleanup_caption")),
-            switch(t, "ai-polish-switch", ui.prefs.voice_ai_cleanup, |ui, tx| {
+            switch(t, "ai-polish-switch", tr("settings.voice.ai_cleanup"), ui.prefs.voice_ai_cleanup, |ui, tx| {
                 let v = !ui.prefs.voice_ai_cleanup;
                 ui.set_pref("voice_ai_cleanup", json!(v), tx);
-            })
-            .label(tr("settings.voice.ai_cleanup")),
+            }),
         ),
     ];
     let mut out = col()
@@ -1230,7 +1235,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
     let segmented = row().key("panel-seg").padding(2.0).radius(7.0).fill(t.ctl).child(seg(false, "floating", tr("settings.panel.floating"))).child(seg(true, "side", tr("settings.panel.side")));
     let display = vec![
         setting(t, "show-as", tr("settings.show_as"), Some(tr("settings.show_as_caption")), segmented),
-        setting(t, "speak", tr("settings.speak"), None, switch(t, "speak-switch", ui.prefs.speak, |ui, tx| {
+        setting(t, "speak", tr("settings.speak"), None, switch(t, "speak-switch", tr("settings.speak"), ui.prefs.speak, |ui, tx| {
             let v = !ui.prefs.speak;
             ui.set_pref("speak", json!(v), tx);
         })),
@@ -1239,7 +1244,7 @@ fn assistant(ui: &Ui, t: &Theme) -> El {
             "show-cursor",
             tr("settings.show_cursor"),
             Some(tr("settings.show_cursor_caption")),
-            switch(t, "show-cursor-switch", ui.prefs.show_cursor, |ui, tx| {
+            switch(t, "show-cursor-switch", tr("settings.show_cursor"), ui.prefs.show_cursor, |ui, tx| {
                 let v = !ui.prefs.show_cursor;
                 ui.set_pref("show_cursor", json!(v), tx);
             }),
@@ -1373,7 +1378,7 @@ fn memory_pane(ui: &Ui, t: &Theme) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(sk.name.clone()).font(font(size::BODY, 500.0)).color(if on { t.text } else { t.text2 }).truncate()).child(label(where_, size::CAPTION, t.text2).truncate()))
-                        .child(switch(t, &format!("skill-on{i}"), on, move |ui, _| ui.shared.memory.lock().unwrap().set_skill_enabled(&n1, !on)))
+                        .child(switch(t, &format!("skill-on{i}"), &sk.name, on, move |ui, _| ui.shared.memory.lock().unwrap().set_skill_enabled(&n1, !on)))
                         .child(icon_button(format!("skill-edit{i}"), &icons::COMPOSE, tr("settings.memory.edit"), Box::new(move |ui, _| {
                             ui.settings.skill_edit = Some(n3.name.clone());
                             ui.settings.skill = SkillForm {
@@ -1630,7 +1635,7 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
     // A deleted persona's logins, until they're out of the Keychain, belong to nobody.
     let all: Vec<SavedLogin> = s.logins.clone().unwrap_or_default().into_iter().filter(|l| ui.prefs.persona(&l.persona).is_some() && filter.is_none_or(|p| *p == l.persona)).collect();
     let count = if all.is_empty() { String::new() } else { format!("({})", all.len()) };
-    let mut head = row().key("pw-head").pt(18.0).pb(7.0).px(4.0).gap(5.0).center_y().child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2));
+    let mut head = row().key("pw-head").w_full().pt(18.0).pb(7.0).px(4.0).gap(5.0).center_y().child(text(tr("settings.passwords.heading")).font(font(size::BODY, 600.0)).color(t.text)).child(label(count, size::BODY, t.text2));
     if several {
         let current = filter.map_or(tr("settings.passwords.all_personas").to_owned(), |p| ui.persona(p).label());
         head = head.child(el().grow(1.0)).child(popup(t, "pw-persona", &current, |ui, tx| {
@@ -1676,13 +1681,13 @@ fn passwords(ui: &Ui, t: &Theme) -> El {
                     let letter = host.chars().next().unwrap_or('?').to_uppercase().to_string();
                     let hue = host.chars().fold(7u32, |a, c| (a * 31 + c as u32) % 360);
                     let user = if login.username.is_empty() { tr("settings.passwords.no_username").to_owned() } else { login.username.clone() };
-                    let mut caption = row().gap(5.0).center_y();
+                    let mut caption = row().w_full().min_w(0.0).gap(5.0).center_y();
                     if several {
                         let p = ui.persona(&login.persona);
                         let ink = crate::theme::persona_ink(&p.color, t.dark).color();
-                        caption = caption.child(glyph(crate::ui::persona_icon(p), 11.0, ink)).child(label(format!("{user} · {}", p.label()), size::CAPTION, t.text2));
+                        caption = caption.child(glyph(crate::ui::persona_icon(p), 11.0, ink)).child(label(format!("{user} · {}", p.label()), size::CAPTION, t.text2).truncate());
                     } else {
-                        caption = caption.child(label(user, size::CAPTION, t.text2));
+                        caption = caption.child(label(user, size::CAPTION, t.text2).truncate());
                     }
                     let mut r = row()
                         .key(format!("login{i}"))
@@ -3167,7 +3172,7 @@ fn updates(ui: &Ui, t: &Theme) -> El {
     }
     let rows = vec![
         app,
-        setting(t, "auto", tr("settings.updates.auto"), Some(tr("settings.updates.auto_caption")), switch(t, "auto-switch", ui.prefs.auto_update, |ui, tx| {
+        setting(t, "auto", tr("settings.updates.auto"), Some(tr("settings.updates.auto_caption")), switch(t, "auto-switch", tr("settings.updates.auto"), ui.prefs.auto_update, |ui, tx| {
             let v = !ui.prefs.auto_update;
             ui.set_pref("auto_update", json!(v), tx);
         })),
@@ -4329,5 +4334,52 @@ mod tests {
         assert!(r.state.settings.new_persona_name.is_none());
         assert_eq!(r.state.prefs.personas.len(), 2);
         assert_eq!(r.state.prefs.personas[1].label(), "Work");
+    }
+
+    #[test]
+    fn every_settings_pane_keeps_controls_in_bounds_and_preserves_bottom_padding() {
+        crate::i18n::apply("en");
+        for (pane, _) in PANES {
+            let mut ui = Ui::headless();
+            crate::ui::demo_personas(&mut ui);
+            *ui.shared.config.lock().unwrap() = ui.prefs.clone();
+            ui.settings.pane = pane;
+            if pane == Pane::Passwords {
+                ui.settings.logins = Some(
+                    (0..15)
+                        .map(|i| SavedLogin {
+                            origin: format!("https://service-{i:02}.example.com"),
+                            username: format!("very.long.user.name.{i}@subdomain.example.com"),
+                            persona: ui.prefs.personas[i % 2].id.clone(),
+                        })
+                        .collect(),
+                );
+            }
+            let mut r = rune::Runtime::new(ui, view, (700.0, 720.0), rune::Env::new(true, 1.0));
+            r.frame(0.0);
+            let els = r.elements();
+            let inner = els.iter().find(|e| e.key.as_deref() == Some("pane-inner")).expect("pane-inner exists").rect;
+            let body_key = format!("pane-body-{}", pane.id());
+            let body = els.iter().find(|e| e.key.as_deref() == Some(body_key.as_str())).expect("pane-body exists").rect;
+            let bottom_pad = (inner[1] + inner[3]) - (body[1] + body[3]);
+            assert!(
+                bottom_pad >= 23.5,
+                "{pane:?}: scroll content lost its bottom padding (inner={inner:?}, body={body:?}, pad={bottom_pad})"
+            );
+            for e in els.iter().filter(|e| e.path.contains(&body_key)) {
+                assert!(
+                    e.rect[0] + e.rect[2] <= body[0] + body[2] + 1.0,
+                    "{pane:?}: {} ({:?}) overflows pane-body ({body:?})",
+                    e.path,
+                    e.rect
+                );
+            }
+            if pane == Pane::Personas {
+                let p0 = els.iter().find(|e| e.key.as_deref() == Some("persona0-name")).expect("persona0-name").rect;
+                let icon0 = els.iter().find(|e| e.key.as_deref() == Some("persona0-icon")).expect("persona0-icon").rect;
+                assert_eq!(p0[3], 28.0, "persona name input matches the 28px persona icon height");
+                assert!((p0[1] - icon0[1]).abs() <= 0.5, "persona name input aligns vertically with its icon");
+            }
+        }
     }
 }

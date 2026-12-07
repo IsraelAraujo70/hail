@@ -442,24 +442,37 @@ pub fn show(id: u64) {
         for p in &w.views {
             if p.id == id {
                 let _ = p.view.set_bounds(bounds(w.rect));
+                round_corners(&p.view, w.radius);
             }
             let _ = p.view.set_visible(p.id == id);
         }
     });
 }
 
-/// Places every page at `rect` (window points) with rounded corners when it sits between panels.
+/// Places the active page at `rect` (snapped to whole window points to prevent subpixel jitter
+/// during resize) with rounded corners when it sits between panels. Background tabs pick up the
+/// current rect and radius when `show` brings them to the front.
 pub fn layout(rect: [f32; 4], radius: f64) {
+    let rect = [rect[0].round(), rect[1].round(), rect[2].round(), rect[3].round()];
     WEB.with(|w| {
         let mut w = w.borrow_mut();
-        if w.rect == rect && w.radius == radius {
+        let rect_changed = w.rect != rect;
+        let radius_changed = w.radius != radius;
+        if !rect_changed && !radius_changed {
             return;
         }
         w.rect = rect;
         w.radius = radius;
         for p in &w.views {
-            let _ = p.view.set_bounds(bounds(rect));
-            round_corners(&p.view, radius);
+            if w.active != 0 && p.id != w.active {
+                continue;
+            }
+            if rect_changed {
+                let _ = p.view.set_bounds(bounds(rect));
+            }
+            if radius_changed {
+                round_corners(&p.view, radius);
+            }
         }
     });
 }

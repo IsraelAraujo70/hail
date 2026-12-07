@@ -3773,6 +3773,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-bombadil"
+version = "0.1.0"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-core"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=c3a8473772204814c96a0ed9a42609b9a5828e39#c3a8473772204814c96a0ed9a42609b9a5828e39"
@@ -5016,6 +5023,7 @@ dependencies = [
  "objc2-web-kit",
  "pbkdf2",
  "rune",
+ "rune-bombadil",
  "security-framework",
  "serde",
  "serde_json",

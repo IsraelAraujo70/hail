@@ -35,6 +35,8 @@ mod updater;
 mod vault;
 mod voice;
 mod web;
+#[cfg(test)]
+mod bombadil_tests;
 #[cfg(target_os = "macos")]
 mod webkit_store;
 

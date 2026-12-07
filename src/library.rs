@@ -226,6 +226,10 @@ impl Library {
         added
     }
 
+    pub fn icon(&self, url: &str) -> Option<&str> {
+        remembered(url).then(|| self.icons.get(host(url)).map(String::as_str)).flatten()
+    }
+
     pub fn set_icon(&mut self, url: &str, icon: &str) {
         if remembered(url) && remembered(icon) && self.icons.get(host(url)).map(String::as_str) != Some(icon) {
             self.icons.insert(host(url).to_owned(), icon.to_owned());

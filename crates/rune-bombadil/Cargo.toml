@@ -1,0 +1,9 @@
+[package]
+name = "rune-bombadil"
+version = "0.1.0"
+edition = "2024"
+description = "Bombadil-inspired autonomous property-based UI explorer and LTL invariant checker for Rune apps"
+license = "MIT"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "c3a8473772204814c96a0ed9a42609b9a5828e39", default-features = false, features = ["accessibility", "metal-backend", "native-file-dialog", "png", "svg"] }
