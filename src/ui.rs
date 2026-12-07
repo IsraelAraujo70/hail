@@ -6409,7 +6409,7 @@ fn live_activity_row(live_status: &str, working_started: Option<Instant>, stoppi
     };
     let mut active_glyph = glyph(live_icon, if nested { 12.5 } else { 13.0 }, if stopping { t.text3 } else { working_ink });
     if !stopping {
-        active_glyph = active_glyph.looping(LoopSpec::opacity(1.2, 0.6, 0.65, 1.0));
+        active_glyph = active_glyph.looping(LoopSpec::opacity(1.2, 0.6, 1.0, 0.62));
     }
     let icon_slot = el().size(if nested { 12.5 } else { 13.0 }, 13.0).center().child(active_glyph);
     let mut live = row()
@@ -6435,13 +6435,27 @@ fn live_activity_row(live_status: &str, working_started: Option<Instant>, stoppi
     live
 }
 
+fn live_status_dot(t: &Theme, stopping: bool) -> El {
+    let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
+    let core = el().size(6.5, 6.5).radius(3.25).fill(if stopping { t.text3 } else { working_ink });
+    if stopping {
+        el().size(13.0, 13.0).center().child(core)
+    } else {
+        // Subtle luminous halo + full-opacity starting core so the active indicator reads
+        // unmistakably live even in static frames while pulsing smoothly during runs.
+        let halo = el()
+            .size(12.0, 12.0)
+            .radius(6.0)
+            .center()
+            .fill(working_ink.alpha(if t.dark { 0.24 } else { 0.18 }))
+            .looping(LoopSpec::opacity(1.1, 0.55, 1.0, 0.45))
+            .child(core);
+        el().size(13.0, 13.0).center().child(halo)
+    }
+}
+
 fn standalone_live_work_group(live_status: &str, working_started: Option<Instant>, stopping: bool, t: &Theme) -> El {
     let rail_border = if t.dark { Rgba(255, 255, 255, 0.14).color() } else { Rgba(0, 0, 0, 0.13).color() };
-    let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
-    let mut live_dot = el().size(6.0, 6.0).radius(3.0).fill(if stopping { t.text3 } else { working_ink });
-    if !stopping {
-        live_dot = live_dot.looping(LoopSpec::opacity(1.1, 0.55, 0.45, 1.0));
-    }
     let header = row()
         .key("wg-live")
         .w_full()
@@ -6452,7 +6466,7 @@ fn standalone_live_work_group(live_status: &str, working_started: Option<Instant
         .gap(5.5)
         .center_y()
         .child(glyph(&icons::CHEVRON_DOWN, 11.0, t.text2))
-        .child(live_dot)
+        .child(live_status_dot(t, stopping))
         .child(text(if stopping { tr("panel.stopping") } else { tr("panel.working") }).font(font(size::SMALL, 500.0)).color(t.text));
     let rail = col()
         .key("wgr-live")
@@ -6624,7 +6638,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| ui.cycle_tts_speed())
             .child(text(speed_label).font(font(11.0, 500.0)).color(t.text))
             .child(glyph(&icons::CHEVRON_DOWN, 10.5, speed_chev_ink));
-        let speed_slot = row().w(if narrow { 44.0 } else { 62.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
+        let speed_slot = row().w(if narrow { 42.0 } else { 62.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
 
         // Matched 12.5px Square stop icon matching Pause in optical size and secondary tone.
         let stop_speak = el()
@@ -6642,8 +6656,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             })
             .child(glyph(&icons::STOP, 12.5, bar_icon_ink));
 
-        // Use concise localized label ("Reading" / "Lendo") at narrow widths (<292px) and group the
-        // live waveform cleanly with the label on the left with balanced breathing room before controls.
+        // Matches T3 Code `ReadAloudBar.tsx` across both standard and 260px narrow widths:
+        // Play/Pause + status label on the left, live waveform grouped cleanly with Speed & Stop on the right.
         let read_title = if ui.tts_paused {
             tr("panel.paused")
         } else if narrow {
@@ -6651,41 +6665,25 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         } else {
             tr("panel.reading_aloud")
         };
-        let bar = if narrow {
-            row()
-                .key("read-aloud-bar")
-                .w_full()
-                .h(32.0)
-                .px(7.0)
-                .gap(5.5)
-                .center_y()
-                .child(pause_resume_btn)
-                .child(text(read_title).font(font(11.5, 500.0)).color(t.text).truncate())
-                .child(el().pl(4.0).child(wave))
-                .child(el().grow(1.0))
-                .child(speed_slot)
-                .child(stop_speak)
-        } else {
-            row()
-                .key("read-aloud-bar")
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(pause_resume_btn)
-                .child(
-                    text(read_title)
-                        .font(font(11.5, 500.0))
-                        .color(t.text)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(wave)
-                .child(speed_slot)
-                .child(stop_speak)
-        };
+        let bar = row()
+            .key("read-aloud-bar")
+            .w_full()
+            .h(32.0)
+            .px(if narrow { 7.0 } else { 8.0 })
+            .gap(if narrow { 5.0 } else { 6.0 })
+            .center_y()
+            .child(pause_resume_btn)
+            .child(
+                text(read_title)
+                    .font(font(11.5, 500.0))
+                    .color(t.text)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(wave)
+            .child(speed_slot)
+            .child(stop_speak);
         attached_banners.push((bar, BannerTone::Neutral));
     }
 
@@ -6758,9 +6756,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     }
 
     // 2b. Tucked crimson Error ComposerBanner (mirrors T3 Code `ComposerBanner` `variant="error"`),
-    //     paired with the primary `Try again` pill in the composer and `Enter / Esc` keyboard affordance.
+    //     with symmetrical bottom clearance above the overlap seam, concentric top-right dismiss `×`,
+    //     paired with primary `Try again` / `Retry` pill and `Enter / Esc` keyboard affordance.
     if let Some((_, err_text)) = &active_error {
         let err_red = if t.dark { Rgba(248, 113, 113, 1.0).color() } else { Rgba(200, 42, 42, 1.0).color() };
+        let dismiss_ink = if t.dark { Rgba(235, 235, 245, 0.84).color() } else { Rgba(0, 0, 0, 0.72).color() };
         let dismiss_err = el()
             .key("error-dismiss")
             .role("button")
@@ -6774,18 +6774,20 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| {
                 ui.dismiss_active_error();
             })
-            .child(glyph(&icons::CLOSE, 11.5, aa_muted));
+            .child(glyph(&icons::CLOSE, 11.5, dismiss_ink));
 
         attached_banners.push((
             row()
                 .key("error-banner")
                 .w_full()
-                .min_h(32.0)
-                .px(9.0)
-                .py(6.5)
+                .min_h(34.0)
+                .pl(9.0)
+                .pr(6.0)
+                .pt(7.5)
+                .pb(10.5)
                 .gap(7.0)
-                .center_y()
-                .child(glyph(&icons::WARN, 12.5, err_red))
+                .items_start()
+                .child(el().pt(2.5).child(glyph(&icons::WARN, 12.5, err_red)))
                 .child(text(err_text.clone()).font(font(11.5, 450.0)).color(t.text).wrap().grow(1.0).min_w(0.0))
                 .child(dismiss_err),
             BannerTone::Error,
@@ -7283,11 +7285,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             tr_with("panel.hint_listening", &[("key", &key)])
         }
     } else if ui.tts_speaking {
-        if ui.tts_paused {
-            tr("panel.hint_esc_stop_reading").to_owned()
-        } else {
-            tr("panel.hint_esc_silence").to_owned()
-        }
+        tr("panel.hint_esc_stop_reading").to_owned()
     } else if ui.busy && can_send {
         tr_with("panel.hint_redirect", &[("enter", &enter_key_name())])
     } else if ui.busy {
@@ -7295,7 +7293,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     } else if ui.resumable.is_some() {
         tr_with("panel.hint_resume", &[("enter", &enter_key_name())])
     } else if active_error.is_some() {
-        tr_with("panel.hint_retry", &[("enter", &enter_key_name())])
+        if narrow {
+            tr_with("panel.hint_retry_narrow", &[("enter", &enter_key_name())])
+        } else {
+            tr_with("panel.hint_retry", &[("enter", &enter_key_name())])
+        }
     } else {
         tr_with("panel.hint_idle_talk", &[("key", &key)])
     };
@@ -7430,10 +7432,12 @@ fn timeline_rows(
             let is_paused_tail = !is_live_tail && slice.iter().any(is_pause_note);
             let is_completed = slice.iter().any(|e| e.role == Role::Done)
                 || (!is_live_tail && !is_paused_tail && entries.get(i).is_some_and(|e| matches!(e.role, Role::Said | Role::Ask)));
-            let is_failed = !is_live_tail
-                && !is_paused_tail
-                && !is_completed
-                && entries.get(i).is_some_and(|e| e.role == Role::Error);
+            let failed_reason = if !is_live_tail && !is_paused_tail && !is_completed {
+                entries.get(i).filter(|e| e.role == Role::Error).map(|e| e.text.as_str())
+            } else {
+                None
+            };
+            let is_failed = failed_reason.is_some();
             let is_redirected = !is_live_tail
                 && !is_paused_tail
                 && !is_completed
@@ -7448,7 +7452,7 @@ fn timeline_rows(
                 } else {
                     None
                 };
-                out.push(work_group_el(t, slice, expanded.contains(&slice[0].id), tail, is_completed, is_paused_tail, is_failed, is_redirected));
+                out.push(work_group_el(t, slice, expanded.contains(&slice[0].id), tail, is_completed, is_paused_tail, failed_reason, is_redirected));
             }
         } else {
             let e = &entries[i];
@@ -7537,12 +7541,13 @@ fn work_group_el(
     live_tail: Option<(&str, Option<Instant>, bool)>,
     is_completed: bool,
     is_paused_tail: bool,
-    is_failed: bool,
+    failed_reason: Option<&str>,
     is_redirected: bool,
 ) -> El {
     let group_id = steps[0].id;
     let is_live_tail = live_tail.is_some();
     let is_stopping = live_tail.is_some_and(|(_, _, stopping)| stopping);
+    let is_failed = failed_reason.is_some();
     // While active, label the in-flight step ("Working · step 5" for 4 completed + 1 active)
     // so the header number matches the exact visible row count without an off-by-one double-take.
     let step_count = steps.iter().filter(|e| matches!(e.role, Role::Step | Role::Done)).count().max(1);
@@ -7555,20 +7560,15 @@ fn work_group_el(
     // where the agent stopped without manually expanding 25 rows.
     let expanded = manually_expanded || is_live_tail || is_paused_tail;
     let chev = if expanded { &icons::CHEVRON_DOWN } else { &icons::EXPAND };
-    let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
     let done_green = if t.dark { Rgba(52, 211, 153, 1.0).color() } else { Rgba(15, 118, 56, 1.0).color() };
-    let fail_red = if t.dark { Rgba(248, 113, 113, 0.86).color() } else { Rgba(200, 42, 42, 0.84).color() };
+    let fail_red = if t.dark { Rgba(248, 113, 113, 0.88).color() } else { Rgba(200, 42, 42, 0.86).color() };
     let pause_amber = if t.dark { Rgba(251, 191, 36, 0.92).color() } else { Rgba(180, 83, 9, 0.92).color() };
 
     let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.68).color() };
     // Fixed-width 13px semantic status glyph slot across EVERY WorkLog state so step counts align
     // pixel-for-pixel vertically and each status icon echoes its docked lifecycle banner.
     let status_glyph = if is_live_tail {
-        let mut dot = el().size(6.5, 6.5).radius(3.25).fill(if is_stopping { t.text3 } else { working_ink });
-        if !is_stopping {
-            dot = dot.looping(LoopSpec::opacity(1.1, 0.55, 0.55, 1.0));
-        }
-        el().size(13.0, 13.0).center().child(dot)
+        live_status_dot(t, is_stopping)
     } else if is_completed {
         el().size(13.0, 13.0).center().child(glyph(&icons::TICK, 13.0, done_green))
     } else if is_failed {
@@ -7606,12 +7606,17 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Keep the semantic summary consistent across collapsed AND expanded headers; failed runs show
-    // a crisp "Failed" outcome instead of truncating the last succeeded step before the error.
+    // Failed runs preserve their exact reason directly in the WorkLog header (so dismissing the
+    // tucked banner never loses why it failed). Expanded completed groups keep aggregate summaries
+    // ("Filled 2 fields") without duplicating a single last-step title already shown right below.
+    let fill_count = steps.iter().filter(|e| e.role == Role::Step && is_fill_step(&e.text)).count();
     let preview = if is_live_tail {
         None
-    } else if is_failed {
-        Some(tr("panel.work_failed").to_owned())
+    } else if let Some(reason) = failed_reason {
+        let trimmed = reason.trim().trim_end_matches('.');
+        Some(if trimmed.is_empty() { tr("panel.work_failed").to_owned() } else { trimmed.to_owned() })
+    } else if expanded && !is_paused_tail {
+        (fill_count >= 2).then(|| tr_n("panel.filled_fields.one", "panel.filled_fields.other", fill_count))
     } else {
         work_group_summary(steps)
     };
@@ -7676,6 +7681,19 @@ fn work_group_el(
         for step in peek_steps {
             rail = rail.child(work_step_row(t, step, true));
         }
+        if let Some(reason) = failed_reason.filter(|r| !r.trim().is_empty()) {
+            rail = rail.child(
+                row()
+                    .key(format!("wgf-{group_id}"))
+                    .w_full()
+                    .min_h(19.0)
+                    .py(1.0)
+                    .gap(7.0)
+                    .items_start()
+                    .child(el().pt(2.0).child(glyph(&icons::WARN, 12.0, fail_red)))
+                    .child(text(reason.to_owned()).font(font(size::SMALL, 450.0)).color(fail_red).wrap().grow(1.0).min_w(0.0)),
+            );
+        }
         if let Some((live_status, started, stopping)) = live_tail {
             rail = rail.child(live_activity_row(live_status, started, stopping, true, t));
         }
@@ -7718,7 +7736,7 @@ fn said_entry(
             if start > 0 {
                 spans.push(Span::new(0, start).color(read_ink));
             }
-            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 2.0));
+            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 0.5));
             if end < e.text.len() {
                 spans.push(Span::new(end, e.text.len()).color(upcoming_ink));
             }
