@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
 use rune::{
-    Align, Anim, AppHandle, Color, ConfiguredOverlay, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement,
+    Align, Anim, AppHandle, Color, ConfiguredOverlay, Cursor, Cx, Drag, El, Icon, InlineIcon, Key, KeyEvent, LoopSpec, OverlayHandle, OverlayOptions, OverlayPlacement,
     OverlaySpec, Phase, Pixels, ScreenEdge, ScrollSpec, Span, Spring, TextEdit, Tx, col, el, icon, rich, row, spacer, text, text_input,
 };
 use serde_json::{Value, json};
@@ -6600,8 +6600,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             })
             .child(glyph(&icons::STOP, 12.5, bar_icon_ink));
 
-        // Use concise localized label ("Reading" / "Lendo") at narrow widths (<292px) so the live
-        // 3-bar waveform, speed selector, and Stop all keep generous breathing room in every locale.
+        // Use concise localized label ("Reading" / "Lendo") at narrow widths (<292px) and group the
+        // live waveform cleanly with the label on the left so open breathing room sits between status
+        // and playback controls instead of cramming the waveform against "1.25×".
         let read_title = if ui.tts_paused {
             tr("panel.paused")
         } else if narrow {
@@ -6609,35 +6610,58 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         } else {
             tr("panel.reading_aloud")
         };
-        let bar = row()
-            .key("read-aloud-bar")
-            .w_full()
-            .h(32.0)
-            .px(if narrow { 7.0 } else { 8.0 })
-            .gap(if narrow { 5.5 } else { 6.0 })
-            .center_y()
-            .child(pause_resume_btn)
-            .child(
-                text(read_title)
-                    .font(font(11.5, 500.0))
-                    .color(t.text)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(wave)
-            .child(speed_slot)
-            .child(stop_speak);
+        let bar = if narrow {
+            row()
+                .key("read-aloud-bar")
+                .w_full()
+                .h(32.0)
+                .px(7.0)
+                .gap(5.5)
+                .center_y()
+                .child(pause_resume_btn)
+                .child(text(read_title).font(font(11.5, 500.0)).color(t.text).truncate())
+                .child(el().pl(2.0).child(wave))
+                .child(el().grow(1.0))
+                .child(speed_slot)
+                .child(stop_speak)
+        } else {
+            row()
+                .key("read-aloud-bar")
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(pause_resume_btn)
+                .child(
+                    text(read_title)
+                        .font(font(11.5, 500.0))
+                        .color(t.text)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(wave)
+                .child(speed_slot)
+                .child(stop_speak)
+        };
         attached_banners.push((bar, false));
     }
 
-    // 2. Calm amber Paused banner: states the concrete limit ("25-step limit") + explicit "End" action
-    //    (matching "Enter to resume · Esc to end" without an ambiguous × icon).
+    // 2. Calm amber Paused banner: states the concrete reason ("step limit (25)") at standard width
+    //    and compacts cleanly to "25 steps" at 260px narrow for localization headroom.
     if !ui.busy
         && let Some(res) = &ui.resumable
     {
         let (primary_word, detail) = match res.reason {
-            agent::PauseReason::StepLimit(n) => (tr("panel.paused"), tr_with("panel.paused_step_limit", &[("count", &n)])),
+            agent::PauseReason::StepLimit(n) => (
+                tr("panel.paused"),
+                if narrow {
+                    tr_with("panel.steps_detail", &[("count", &n)])
+                } else {
+                    tr_with("panel.paused_step_limit", &[("count", &n)])
+                },
+            ),
             agent::PauseReason::Stopped => (tr("panel.paused_stopped_title"), tr_with("panel.steps_detail", &[("count", &res.steps_done)])),
             agent::PauseReason::TakenOver => (tr("panel.paused"), tr("panel.takeover_detail").to_owned()),
         };
@@ -6865,8 +6889,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             MicLook::Error => (&icons::MIC_OFF, stop_ink),
             _ => (&icons::MIC, bar_icon_ink),
         };
-        // Subtle circular resting surface keeps voice discoverable as a first-class input alongside typing.
-        let mic_rest_fill = if t.dark { Rgba(255, 255, 255, 0.06).color() } else { Rgba(0, 0, 0, 0.05).color() };
+        // Clean borderless ghost Mic button at rest (matches T3 `ComposerPrimaryActions`) so the
+        // circular primary action slot (`↑`, `■`, `↱`, `▶ Resume`) stays unmistakably singular.
         let b = el()
             .key("pmic")
             .role("button")
@@ -6875,7 +6899,6 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .size(if narrow { 26.0 } else { 28.0 }, if narrow { 26.0 } else { 28.0 })
             .radius(14.0)
             .center()
-            .fill(mic_rest_fill)
             .hover(t.hover)
             .press(t.press)
             .child(glyph(ic, 15.0, fg));
@@ -7141,7 +7164,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         for (b, _) in attached_banners {
             drawer = drawer.child(b);
         }
-        composer_dock = composer_dock.child(el().w_full().px(12.0).child(drawer));
+        composer_dock = composer_dock.child(el().w_full().px(14.0).child(drawer));
     }
     composer_dock = composer_dock.child(composer_card);
 
@@ -7407,11 +7430,12 @@ fn work_group_el(
     let chev = if expanded { &icons::CHEVRON_DOWN } else { &icons::EXPAND };
     let working_ink = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(37, 99, 235, 1.0).color() };
     let done_green = if t.dark { Rgba(52, 211, 153, 1.0).color() } else { Rgba(15, 118, 56, 1.0).color() };
-    let fail_red = if t.dark { Rgba(248, 113, 113, 0.96).color() } else { Rgba(200, 42, 42, 0.96).color() };
+    let fail_red = if t.dark { Rgba(248, 113, 113, 0.80).color() } else { Rgba(200, 42, 42, 0.78).color() };
 
     let aa_muted = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.68).color() };
     // Fixed-width 13px status glyph slot across EVERY WorkLog state so step counts align
-    // pixel-for-pixel vertically; amber stays reserved exclusively for the tucked Paused banner.
+    // pixel-for-pixel vertically; amber stays reserved exclusively for the tucked Paused banner
+    // (paused WorkLog uses a quiet neutral dot instead of repeating the banner's `||` glyph).
     let status_glyph = if is_live_tail {
         let mut dot = el().size(6.5, 6.5).radius(3.25).fill(if is_stopping { t.text3 } else { working_ink });
         if !is_stopping {
@@ -7421,9 +7445,9 @@ fn work_group_el(
     } else if is_completed {
         el().size(13.0, 13.0).center().child(glyph(&icons::TICK, 13.0, done_green))
     } else if is_failed {
-        el().size(13.0, 13.0).center().child(glyph(&icons::CLOSE, 13.0, fail_red))
+        el().size(13.0, 13.0).center().child(glyph(&icons::CLOSE, 12.5, fail_red))
     } else if is_paused_tail {
-        el().size(13.0, 13.0).center().child(glyph(&icons::PAUSE, 11.0, aa_muted))
+        el().size(13.0, 13.0).center().child(el().size(5.5, 5.5).radius(2.75).fill(aa_muted))
     } else if is_redirected {
         el().size(13.0, 13.0).center().child(glyph(&icons::REDIRECT, 11.5, aa_muted))
     } else {
@@ -7531,15 +7555,16 @@ fn work_group_el(
 
 fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usize, usize)>, is_last: bool, is_copied: bool) -> El {
     let key = format!("m{}", e.id);
-    // Clean editorial three-state WCAG AA read-aloud spotlight (zero jagged per-line selection
-    // boxes, zero blue hyperlink underline, zero horizontal layout shift):
-    // - already-read prefix (`0..start`): calm muted AA ink (~52%)
-    // - active sentence (`start..end`): 100% crisp primary ink + medium lift + subtle neutral hairline underline
-    // - upcoming unread suffix (`end..len`): soft ~72% ink (distinct from both read and active)
+    // Clean three-state WCAG AA read-aloud spotlight with ZERO font-weight reflow and ZERO
+    // hyperlink-like underlines:
+    // - already-read prefix (`0..start`): clearly stepped-back muted ink (~48% dark / ~52% light)
+    // - active sentence (`start..end`): 100% crisp primary ink (400 weight, zero reflow) on a
+    //   whisper-soft translucent accent wash (~12% dark / ~11% light)
+    // - upcoming unread suffix (`end..len`): distinct calm ~80% ink (brighter than read, softer than active)
     let prose = if is_playing {
-        let active_line = if t.dark { Rgba(255, 255, 255, 0.30).color() } else { Rgba(0, 0, 0, 0.26).color() };
-        let read_ink = if t.dark { Rgba(255, 255, 255, 0.50).color() } else { Rgba(0, 0, 0, 0.56).color() };
-        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.72).color() } else { Rgba(0, 0, 0, 0.72).color() };
+        let hl_bg = if t.dark { Rgba(96, 165, 250, 0.13).color() } else { Rgba(37, 99, 235, 0.11).color() };
+        let read_ink = if t.dark { Rgba(255, 255, 255, 0.48).color() } else { Rgba(0, 0, 0, 0.52).color() };
+        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.80).color() } else { Rgba(0, 0, 0, 0.78).color() };
         let valid_range = active_range
             .filter(|&(s, end)| s < end && end <= e.text.len() && e.text.is_char_boundary(s) && e.text.is_char_boundary(end))
             .or_else(|| crate::split_sentence_ranges(&e.text).into_iter().next());
@@ -7548,7 +7573,7 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
             if start > 0 {
                 spans.push(Span::new(0, start).color(read_ink));
             }
-            spans.push(Span::new(start, end).color(t.text).weight(500.0).underline(active_line));
+            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 1.0));
             if end < e.text.len() {
                 spans.push(Span::new(end, e.text.len()).color(upcoming_ink));
             }
@@ -7621,12 +7646,13 @@ fn entry_with_width(t: &Theme, e: &Entry, bubble_max_w: f32) -> El {
         Role::User => {
             let bubble_fill = if t.dark { t.bubble } else { Rgba(224, 227, 234, 1.0).color() };
             let bubble_edge = if t.dark { t.glass_edge } else { Rgba(0, 0, 0, 0.10).color() };
-            let mut body = row().gap(6.0);
-            if e.voice {
+            // Render voice-origin mic inline at byte 0 so wrapped lines 2+ flow cleanly to the
+            // bubble's left padding with zero wasted vertical gutter.
+            let mut body = text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.0)).color(t.text).wrap();
+            if e.voice && !e.text.is_empty() {
                 let mic_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.62).color() };
-                body = body.child(el().pt(3.0).child(glyph(&icons::MIC, 12.0, mic_ink)));
+                body = body.inline_icon(0, InlineIcon::glyph(&icons::MIC).size(12.0).gap(5.0).color(mic_ink));
             }
-            body = body.child(text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.0)).color(t.text).wrap().shrink());
             let mut bubble = col()
                 .key(key)
                 .self_end()
@@ -7952,6 +7978,20 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         demo_logiforms_tab(ui);
         ui.prefs.theme = "light".into();
         ui.prefs.panel = true;
+        ui.add_log(Role::User, "Find a sample form on logiforms.com and fill it out to show your capabilities.".into(), true);
+        ui.add_log(Role::Step, "Opened logiforms.com".into(), false);
+        ui.add_log(Role::Step, "Clicked \"Sample Forms\"".into(), false);
+        ui.add_log(Role::Step, "Scrolled down".into(), false);
+        ui.add_log(Role::Step, "Clicked \"VIEW FORM\"".into(), false);
+        ui.busy = true;
+        ui.acting = false;
+        ui.working_started = Some(Instant::now() - Duration::from_secs(14));
+        ui.live_status = "Reading Financial Services Application…".into();
+    }),
+    ("panel-light-steer", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.theme = "light".into();
+        ui.prefs.panel = true;
         ui.add_log(Role::User, "Find a sample form on logiforms.com and fill it out.".into(), true);
         ui.add_log(Role::Step, "Opened logiforms.com".into(), false);
         ui.add_log(Role::Step, "Opened Sample Forms".into(), false);
@@ -7962,6 +8002,18 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.live_status = "Reading Accounting Month-End Form…".into();
         ui.composer = TextEdit::new("Use Jane Doe for the contact fields");
         ui.composer_focus = true;
+    }),
+    ("panel-speaking-paused", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.panel = true;
+        demo_multistep_log(ui);
+        let reply = "I reached the Logiforms sample forms page. It lists Financial Services Application, Automatic Geo-Location Detection, Global Client Solutions, and Accounting Month-End Form. Which one should I fill out?";
+        ui.add_log(Role::Said, reply.into(), false);
+        ui.tts_speaking = true;
+        ui.tts_paused = true;
+        ui.tts_speed_pct = 125;
+        ui.tts_text = reply.into();
+        ui.tts_active_range = crate::split_sentence_ranges(reply).get(1).copied();
     }),
     ("panel-narrow-error", |ui| {
         demo_logiforms_tab(ui);

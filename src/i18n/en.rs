@@ -192,7 +192,7 @@ pub const TABLE: super::Table = &[
     ("panel.filled_fields.one", "Filled 1 field"),
     ("panel.filled_fields.other", "Filled {n} fields"),
     ("panel.filled_prefix", "Filled {text}"),
-    ("panel.paused_step_limit", "after {count} steps"),
+    ("panel.paused_step_limit", "step limit ({count})"),
     ("panel.steps_detail", "{count} steps"),
     ("panel.paused_stopped_title", "Stopped"),
     ("panel.takeover_detail", "You took over"),
