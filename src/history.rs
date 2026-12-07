@@ -21,7 +21,7 @@ pub struct History {
 
 /// A conversation's lines as the panel draws them.
 pub fn entries(lines: &[Line]) -> Vec<Entry> {
-    lines.iter().enumerate().map(|(i, l)| Entry { id: i as u64 + 1, role: Role::parse(&l.role), text: l.text.clone(), voice: l.voice }).collect()
+    lines.iter().enumerate().map(|(i, l)| Entry { id: i as u64 + 1, role: Role::parse(&l.role), text: l.text.clone(), voice: l.voice, steered: false }).collect()
 }
 
 impl Ui {

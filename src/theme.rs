@@ -386,8 +386,8 @@ pub mod icons {
     line_icon!(PAUSE, r#"<path d="M9 5.5v13M15 5.5v13"/>"#);
     line_icon!(SPEAKER, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M18 6.8a7.8 7.8 0 0 1 0 10.4"/>"#);
     line_icon!(SPEAKER_OFF, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="m15.5 9.5 5 5M20.5 9.5l-5 5"/>"#);
-    line_icon!(STEER, r#"<path d="m15 14 5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>"#);
-    line_icon!(CURSOR, r#"<path d="M5.5 3.5 11 19l2.4-5.4L19 11.2z"/>"#);
+    line_icon!(AUDIO_LINES, r#"<path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/>"#);
+    fill_icon!(CURSOR, r#"<path d="M5.5 3.2v15.4l3.9-3.9 2.5 5.2 2.1-1-2.5-5.2h5.4z"/>"#);
     line_icon!(SCROLL, r#"<path d="M12 4.5v15M8.5 8 12 4.5 15.5 8M8.5 16 12 19.5 15.5 16"/>"#);
     line_icon!(TYPE, r#"<path d="M5 7h14M12 7v11M9 18h6"/>"#);
     pub static LOCK: Icon = Icon {
