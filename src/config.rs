@@ -13,6 +13,11 @@ pub const SIDEBAR_WIDTH: f32 = 252.0;
 pub const SIDEBAR_MIN: f32 = 180.0;
 pub const SIDEBAR_MAX: f32 = 420.0;
 
+/// The assistant chat panel's width in points: its default, and the range a drag keeps it in.
+pub const PANEL_WIDTH: f32 = 320.0;
+pub const PANEL_MIN: f32 = 260.0;
+pub const PANEL_MAX: f32 = 560.0;
+
 pub fn dir() -> PathBuf {
     // Tests that change a setting save it, so they write to a scratch folder, never the user's.
     if cfg!(test) {
@@ -60,6 +65,8 @@ pub struct Config {
     pub hotkey: String,
     /// Show the assistant as a chat panel on the right instead of the status line under the toolbar.
     pub panel: bool,
+    /// The assistant panel's width (dragging its edge sets it), within `PANEL_MIN..=PANEL_MAX`.
+    pub panel_width: f32,
     /// Speak answers out loud.
     pub speak: bool,
     /// Listening is paused in "always" mode (the mic is off); kept so a relaunch stays muted.
@@ -111,6 +118,7 @@ impl Default for Config {
             mic_mode: "always".into(),
             hotkey: "alt+Space".into(),
             panel: false,
+            panel_width: PANEL_WIDTH,
             speak: true,
             mic_paused: false,
             show_cursor: true,
@@ -189,6 +197,7 @@ impl Config {
             self.voice_model = providers::default_speech_model(&self.voice_provider).into();
         }
         self.sidebar_width = self.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        self.panel_width = self.panel_width.clamp(PANEL_MIN, PANEL_MAX);
         persona::normalize(&mut self.personas);
         let account_ids: Vec<String> = self.bitwarden_accounts.iter().map(|a| a.id.clone()).collect();
         for p in &mut self.personas {
@@ -288,6 +297,7 @@ impl Config {
             "sidebar" if b.is_some() => self.sidebar = b.unwrap(),
             "sidebar_width" if value.is_number() => self.sidebar_width = (value.as_f64().unwrap() as f32).clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             "panel" if b.is_some() => self.panel = b.unwrap(),
+            "panel_width" if value.is_number() => self.panel_width = (value.as_f64().unwrap() as f32).clamp(PANEL_MIN, PANEL_MAX),
             "speak" if b.is_some() => self.speak = b.unwrap(),
             "mic_paused" if b.is_some() => self.mic_paused = b.unwrap(),
             "show_cursor" if b.is_some() => self.show_cursor = b.unwrap(),
@@ -362,6 +372,11 @@ mod tests {
         c.set("sidebar_width", &json!(9000));
         assert_eq!(c.sidebar_width, SIDEBAR_MAX);
         assert_eq!(parse(r#"{"sidebar_width":3}"#).sidebar_width, SIDEBAR_MIN, "a hand-edited width is clamped on load");
+        c.set("panel_width", &json!("wide"));
+        assert_eq!(c.panel_width, PANEL_WIDTH);
+        c.set("panel_width", &json!(9000));
+        assert_eq!(c.panel_width, PANEL_MAX);
+        assert_eq!(parse(r#"{"panel_width":3}"#).panel_width, PANEL_MIN, "a hand-edited panel width is clamped on load");
         assert_eq!((c.layout.as_str(), c.setting("openrouter", "key"), c.mic_mode.as_str()), ("top", "sk-or-secret", "push"));
         c.set("provider_setting", &json!({"provider": "openrouter", "name": "key", "value": " sk-or-new "}));
         assert_eq!(c.setting("openrouter", "key"), "sk-or-new");

@@ -19,7 +19,7 @@ use rune::{
 };
 use serde_json::{Value, json};
 
-use crate::config::{Config, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
+use crate::config::{Config, PANEL_MAX, PANEL_MIN, PANEL_WIDTH, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
 use crate::i18n::{tr, tr_with};
 use crate::history::History;
 use crate::mascot::{self, Mood};
@@ -32,8 +32,9 @@ use crate::{DOWNLOADS, HISTORY, START, Shared, agent, downloads, fill, groups, l
 pub const TOOLBAR_H: f32 = 52.0;
 const TABSTRIP_H: f32 = 36.0;
 const RAIL_W: f32 = 60.0;
-const PANEL_W: f32 = 320.0;
 const GAP: f32 = 8.0;
+/// Minimum width reserved for the browser page + toolbar when resizing sidebar or assistant panel.
+const MIN_PAGE_W: f32 = 360.0;
 /// Favorites the sidebar lists (and fetches icons for).
 const MAX_FAVORITES: usize = 40;
 
@@ -214,12 +215,16 @@ pub struct Ui {
     pub last_tab: HashMap<String, u64>,
     /// Named tab groups across personas (open and closed).
     pub groups: Vec<groups::TabGroup>,
+    /// Active inline group rename: `(seq, persona_id, original_group_name)`.
+    pub group_rename: Option<(u64, String, String)>,
+    group_rename_seq: u64,
+    pub group_rename_edit: TextEdit,
     next_id: u64,
     pub tab_drag: Option<TabDrag>,
     /// True once startup tabs have finished opening, so saving never overwrites a session mid-restore.
     pub session_ready: bool,
     #[cfg(test)]
-    allow_headless_tabs: bool,
+    pub(crate) allow_headless_tabs: bool,
     /// Links the system opened Hail with before its first tabs opened.
     pub launch_urls: Vec<String>,
     /// The active tab's persona's favorites, and which persona that is.
@@ -266,6 +271,11 @@ pub struct Ui {
     pub history: History,
     // Page and app.
     pub icons: HashMap<String, Favicon>,
+    /// True while dragging either split edge (sidebar or assistant panel) so concurrent animations
+    /// cannot spring-interpolate the panels and cause resize jitter.
+    resizing_split: bool,
+    /// Last measured main window width in points (for clamping split widths on narrow windows).
+    window_width: f32,
     pub update: Option<updater::Release>,
     pub update_state: UpdateState,
     pub update_text: String,
@@ -295,6 +305,9 @@ impl Ui {
             active: 0,
             last_tab: HashMap::from([(first.clone(), 1)]),
             groups: Vec::new(),
+            group_rename: None,
+            group_rename_seq: 0,
+            group_rename_edit: TextEdit::new(""),
             next_id: 2,
             tab_drag: None,
             session_ready: false,
@@ -332,6 +345,8 @@ impl Ui {
             composer_focus: false,
             history: History::default(),
             icons: HashMap::new(),
+            resizing_split: false,
+            window_width: 0.0,
             update: None,
             update_state: UpdateState::Idle,
             update_text: String::new(),
@@ -572,6 +587,9 @@ impl Ui {
         }
         self.tabs.retain(|t| t.persona != id);
         self.groups.retain(|g| g.persona != id);
+        if self.group_rename.as_ref().is_some_and(|(_, p, _)| p == id) {
+            self.group_rename = None;
+        }
         if had_mic {
             self.shared.ui(|ui, tx| ui.sync_page_mic(tx));
         }
@@ -797,10 +815,8 @@ impl Ui {
             let persona = self.persona(&item.persona).id.clone();
             let icon = if !item.icon.is_empty() {
                 item.icon
-            } else if item.pinned {
-                favicon_url(&item.url)
             } else {
-                String::new()
+                self.default_icon_for(&persona, &item.url)
             };
             if !icon.is_empty() {
                 icons_to_fetch.push(icon.clone());
@@ -1109,6 +1125,140 @@ impl Ui {
         }
     }
 
+    /// Returns the first unused default group name in `persona` ("Group", "Group 2", …).
+    fn next_default_group_name(&self, persona: &str) -> String {
+        let base = tr("group.default_name");
+        if !self.groups.iter().any(|g| g.persona == persona && groups::same_name(&g.name, base)) {
+            return base.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base} {n}");
+            if !self.groups.iter().any(|g| g.persona == persona && groups::same_name(&g.name, &candidate)) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Creates a new tab group containing `tab_id` and immediately opens inline rename so the user
+    /// can type its name (as in Chrome).
+    pub fn create_group_for_tab(&mut self, tab_id: u64, tx: &mut Tx) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        if self.tabs[idx].pinned {
+            return;
+        }
+        let persona = self.persona(&self.tabs[idx].persona).id.clone();
+        let name = self.next_default_group_name(&persona);
+        let _ = self.group_tabs(&name, Some(&[idx]), tx);
+        self.start_rename_group(&persona, &name, tx);
+    }
+
+    /// Whether the inline rename editor is currently open for `(persona, name)`.
+    pub fn is_renaming_group(&self, persona: &str, name: &str) -> bool {
+        self.group_rename.as_ref().is_some_and(|(_, p, n)| p == persona && groups::same_name(n, name))
+    }
+
+    /// Opens the inline rename editor for `(persona, name)` with its name selected.
+    pub fn start_rename_group(&mut self, persona: &str, name: &str, tx: &mut Tx) {
+        let Some(canonical) = self
+            .groups
+            .iter()
+            .find(|g| g.persona == persona && groups::same_name(&g.name, name))
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
+        // In collapsed rail mode there is no room for an inline name field; expand the sidebar so
+        // the user can type the group's name right in its header row.
+        if self.prefs.layout == "side" && !self.prefs.sidebar {
+            self.set_pref("sidebar", json!(true), tx);
+        }
+        self.group_rename_seq += 1;
+        let seq = self.group_rename_seq;
+        self.group_rename = Some((seq, persona.to_owned(), canonical.clone()));
+        self.group_rename_edit = TextEdit::new(&canonical);
+        let len = self.group_rename_edit.text.len();
+        self.group_rename_edit.set_selection(0, len);
+        web::focus_chrome();
+        tx.focus_when_shown("group-rename", false);
+        tx.select_all_text("group-rename");
+    }
+
+    /// Renames a group inside `persona`. Returns false if `new_name` is empty or already taken by
+    /// another group in the same persona.
+    pub fn rename_group(&mut self, persona: &str, old_name: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.groups.iter().any(|g| g.persona == persona && !groups::same_name(&g.name, old_name) && groups::same_name(&g.name, trimmed)) {
+            return false;
+        }
+        let Some(g) = self.groups.iter_mut().find(|g| g.persona == persona && groups::same_name(&g.name, old_name)) else {
+            return false;
+        };
+        if g.name == trimmed {
+            return true;
+        }
+        g.name = trimmed.to_owned();
+        for t in &mut self.tabs {
+            if t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, old_name)) {
+                t.group = Some(trimmed.to_owned());
+            }
+        }
+        self.sync_tabs();
+        self.save_session();
+        true
+    }
+
+    /// Commits the active inline group rename and returns focus to the page.
+    pub fn commit_rename_group(&mut self, tx: &mut Tx) {
+        let Some((_, persona, old_name)) = self.group_rename.take() else { return };
+        let next = self.group_rename_edit.text.clone();
+        self.rename_group(&persona, &old_name, &next);
+        tx.blur();
+        web::focus_page(self.active_id());
+    }
+
+    /// Cancels the active inline group rename without changing the group's name.
+    pub fn cancel_rename_group(&mut self, tx: &mut Tx) {
+        if self.group_rename.take().is_some() {
+            tx.blur();
+            web::focus_page(self.active_id());
+        }
+    }
+
+    fn group_rename_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match ev.key {
+            Key::Enter => {
+                self.commit_rename_group(tx);
+                true
+            }
+            Key::Escape => {
+                self.cancel_rename_group(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Opens a fresh Start Page tab inside an open group and focuses the address bar.
+    pub fn new_tab_in_group(&mut self, persona: &str, name: &str, tx: &mut Tx) {
+        let Some(canonical) = self
+            .groups
+            .iter_mut()
+            .find(|g| g.persona == persona && groups::same_name(&g.name, name))
+            .map(|g| {
+                g.collapsed = false;
+                g.name.clone()
+            })
+        else {
+            return;
+        };
+        self.open_tab_with(None, persona, Some(canonical), None, None, true, tx);
+    }
+
     /// Removes one tab (by id) from its group, leaving it open as a loose tab.
     pub fn remove_tab_from_group(&mut self, tab_id: u64) {
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
@@ -1136,6 +1286,9 @@ impl Ui {
         self.groups.retain(|g| !(g.persona == persona && groups::same_name(&g.name, name)));
         if self.groups.len() == before {
             return;
+        }
+        if self.is_renaming_group(persona, name) {
+            self.group_rename = None;
         }
         for t in &mut self.tabs {
             if t.persona == persona && t.group.as_deref().is_some_and(|n| groups::same_name(n, name)) {
@@ -1466,8 +1619,12 @@ impl Ui {
             return;
         }
         let home = t.home_url.clone();
+        let old_url = t.url.clone();
+        let persona = t.persona.clone();
         let id = t.id;
         let loaded = t.loaded;
+        let origin_changed = vault::origin_of(&old_url) != vault::origin_of(&home);
+        let next_icon = origin_changed.then(|| self.default_icon_for(&persona, &home));
         if loaded {
             if index == self.active {
                 self.load(&home);
@@ -1475,11 +1632,20 @@ impl Ui {
                 web::with(id, |v| v.load_url(&home));
                 if let Some(t) = self.tabs.get_mut(index) {
                     t.url = home;
+                    if let Some(icon) = &next_icon {
+                        t.icon = icon.clone();
+                    }
                     t.line.start(web::progress(id));
                 }
             }
         } else if let Some(t) = self.tabs.get_mut(index) {
             t.url = home;
+            if let Some(icon) = &next_icon {
+                t.icon = icon.clone();
+            }
+        }
+        if let Some(icon) = &next_icon {
+            self.want_icon(icon);
         }
         self.sync_tabs();
         self.save_session();
@@ -1511,13 +1677,16 @@ impl Ui {
                 .filter(|g| g.persona == persona && !t.group.as_deref().is_some_and(|n| groups::same_name(n, &g.name)))
                 .map(|g| g.name.clone())
                 .collect();
-            if !group_targets.is_empty() {
+            if group_targets.is_empty() {
+                menu = menu.item(rune::PopupItem::new("new-group", tr("group.add_to_new")));
+            } else {
                 let items: Vec<rune::PopupItem> = group_targets
                     .iter()
                     .enumerate()
                     .map(|(i, name)| rune::PopupItem::new(format!("add:{i}"), name.clone()))
                     .collect();
-                menu = menu.submenu(tr("group.add_to"), rune::PopupMenu::new().items(items));
+                let sub = rune::PopupMenu::new().item(rune::PopupItem::new("new-group", tr("group.new"))).separator().items(items);
+                menu = menu.submenu(tr("group.add_to"), sub);
             }
             if t.group.is_some() {
                 menu = menu.item(rune::PopupItem::new("ungroup", tr("group.remove_tab")));
@@ -1534,6 +1703,7 @@ impl Ui {
                     let _ = ui.pin_tab(idx, false);
                 }
                 Some("home") => ui.return_pin_home(idx),
+                Some("new-group") => ui.create_group_for_tab(id, tx),
                 Some("ungroup") => ui.remove_tab_from_group(id),
                 Some(p) if p.starts_with("add:") => {
                     if let Some(name) = p.strip_prefix("add:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| group_targets.get(i)) {
@@ -1846,14 +2016,24 @@ impl Ui {
     /// mustn't pull the keys out of the field the user is typing the next request in.
     pub fn navigate(&mut self, url: &str) {
         self.shared.loading.store(true, Ordering::Relaxed);
-        if let Some(t) = self.tabs.get_mut(self.active) {
-            if !t.loaded {
+        if let Some(t) = self.tabs.get(self.active)
+            && !t.loaded
+        {
+            let origin_changed = vault::origin_of(&t.url) != vault::origin_of(url);
+            let next_icon = origin_changed.then(|| self.default_icon_for(&t.persona, url));
+            if let Some(t) = self.tabs.get_mut(self.active) {
                 t.url = url.to_owned();
-                self.ensure_loaded(self.active);
-                self.sync_tabs();
-                self.save_session();
-                return;
+                if let Some(icon) = &next_icon {
+                    t.icon = icon.clone();
+                }
             }
+            if let Some(icon) = &next_icon {
+                self.want_icon(icon);
+            }
+            self.ensure_loaded(self.active);
+            self.sync_tabs();
+            self.save_session();
+            return;
         }
         let id = self.active_id();
         web::load(id, url);
@@ -1868,17 +2048,67 @@ impl Ui {
     }
 
     pub fn back(&mut self) {
+        let id = self.active_id();
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.pending_login = None;
         }
         self.script("history.back()");
+        self.schedule_history_recheck(id);
     }
 
     pub fn forward(&mut self) {
+        let id = self.active_id();
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.pending_login = None;
         }
         self.script("history.forward()");
+        self.schedule_history_recheck(id);
+    }
+
+    /// Back/forward restores from WebKit's BFCache don't always re-fire `didFinishNavigation`;
+    /// re-sync the live URL and query the page's icon shortly after navigating history.
+    fn schedule_history_recheck(&self, id: u64) {
+        if self.shared.app.get().is_none() {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(450));
+            shared.ui(move |ui, _| {
+                ui.sync_live_url_for_tab(id);
+                ui.query_page_info(id);
+            });
+        });
+    }
+
+    /// Syncs `t.url` and resets `t.icon` if WebKit's live URL already moved to another origin
+    /// (e.g. BFCache back/forward swipe or SPA/redirect navigation).
+    fn sync_live_url_for_tab(&mut self, id: u64) -> bool {
+        let Some(live) = web::current_url(id).filter(|u| !u.is_empty() && u != "about:blank") else {
+            return false;
+        };
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return false };
+        let old_url = self.tabs[idx].url.clone();
+        if old_url == live {
+            return false;
+        }
+        let origin_changed = vault::origin_of(&old_url) != vault::origin_of(&live);
+        let persona = self.tabs[idx].persona.clone();
+        let next_icon = origin_changed.then(|| self.default_icon_for(&persona, &live));
+        if let Some(t) = self.tabs.get_mut(idx) {
+            t.url = live;
+            if let Some(icon) = &next_icon {
+                t.icon = icon.clone();
+            }
+        }
+        if let Some(icon) = &next_icon {
+            self.want_icon(icon);
+        }
+        if origin_changed {
+            self.sync_tabs();
+            self.save_session();
+        }
+        origin_changed
     }
 
     pub fn reload(&mut self) {
@@ -1945,12 +2175,20 @@ impl Ui {
     /// wry's load events: the page committed (`finished` false) or finished. Whether it is
     /// loading is WebKit's to say (`track_loads`); the events only tell the line to look.
     pub fn page_load(&mut self, id: u64, url: String, finished: bool, tx: &mut Tx) {
-        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else { return };
+        let old_url = self.tabs[idx].url.clone();
+        let persona = self.tabs[idx].persona.clone();
+        let origin_changed = vault::origin_of(&old_url) != vault::origin_of(&url) || is_start(&old_url) != is_start(&url);
+        let next_icon = origin_changed.then(|| self.default_icon_for(&persona, &url));
+        let t = &mut self.tabs[idx];
         if !finished {
             t.line.watch(tx.clock());
         }
         tx.request_poll();
         t.url = url.clone();
+        if let Some(icon) = &next_icon {
+            t.icon = icon.clone();
+        }
         if t.save_offer.as_ref().is_some_and(|o| o.left_site(&url)) {
             t.save_offer = None;
         }
@@ -1964,13 +2202,25 @@ impl Ui {
         if !finished {
             t.login = false;
         }
+        let title_snapshot = t.title.clone();
+        if let Some(icon) = &next_icon {
+            self.want_icon(icon);
+        }
         if finished {
-            self.shared.library.lock().unwrap().get(&t.persona).visit(&url, &t.title);
+            self.shared.library.lock().unwrap().get(&persona).visit(&url, &title_snapshot);
             self.query_page_info(id);
             // Sites that pick their icon by script (GitHub's dark-mode favicon) settle a moment later.
             let shared = self.shared.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
+                shared.ui(move |ui, _| ui.query_page_info(id));
+            });
+        } else if origin_changed && self.shared.app.get().is_some() {
+            // If a cross-origin navigation is interrupted/cached before `didFinishNavigation`,
+            // still probe the page for its real favicon once the DOM has settled.
+            let shared = self.shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1200));
                 shared.ui(move |ui, _| ui.query_page_info(id));
             });
         }
@@ -1981,10 +2231,11 @@ impl Ui {
     /// Asks the page for its icon and whether it has a login form we hold a password for.
     fn query_page_info(&self, id: u64) {
         // The page's icon, and whether it has a login form we hold a password for. Icons honor
-        // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons are
-        // skipped for a raster one (this draws PNG, ICO, JPEG, GIF, WebP and BMP).
+        // their media query, so a site's dark-mode favicon shows on a dark tab; SVG icons (both
+        // `.svg` URLs and inline `data:image/svg+xml`) are skipped for a raster one (this draws
+        // PNG, ICO, JPEG, GIF, WebP and BMP).
         let js = agent::wrap(
-            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => !l.media || matchMedia(l.media).matches); const raster = ls.filter(l => !/svg/.test(l.type) && !/\\.svgz?($|\\?)/.test(l.href)); const touch = raster.find(l => l.rel.startsWith('apple-touch')); const icon = raster.find(l => !l.rel.startsWith('apple-touch')) || touch; const lf = loginForm(); return {icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: lf.hasPassword, pw_empty: lf.allEmpty, pw_invalid: lf.invalid}; })()",
+            "(() => { const ls = [...document.querySelectorAll('link[rel~=\"icon\"], link[rel^=\"apple-touch-icon\"]')].filter(l => l.href && (!l.media || matchMedia(l.media).matches)); const raster = ls.filter(l => !/svg/i.test(l.type) && !/\\.svgz?($|[?#])/i.test(l.href) && !/^data:image\\/svg/i.test(l.href)); const touch = raster.find(l => l.rel.toLowerCase().startsWith('apple-touch')); const icon = raster.find(l => !l.rel.toLowerCase().startsWith('apple-touch')) || touch; const lf = loginForm(); return {url: location.href || '', icon: icon ? icon.href : (location.protocol.startsWith('http') ? location.origin + '/favicon.ico' : ''), touch: touch ? touch.href : '', login: lf.hasPassword, pw_empty: lf.allEmpty, pw_invalid: lf.invalid}; })()",
         );
         let app = self.shared.app.get().cloned();
         web::with(id, move |v| {
@@ -1994,25 +2245,33 @@ impl Ui {
                     Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
                     _ => v,
                 };
+                if !v.is_object() || v.get("__error").is_some() {
+                    return;
+                }
+                let page_url = v["url"].as_str().unwrap_or("").to_owned();
                 let (icon, touch) = (v["icon"].as_str().unwrap_or("").to_owned(), v["touch"].as_str().unwrap_or("").to_owned());
                 let login = v["login"].as_bool().unwrap_or(false);
                 let pw_empty = v["pw_empty"].as_bool().unwrap_or(false);
                 let pw_invalid = v["pw_invalid"].as_bool().unwrap_or(false);
                 if let Some(app) = &app {
-                    app.update(move |ui, tx| ui.page_info(id, icon, touch, login, pw_empty, pw_invalid, tx));
+                    app.update(move |ui, tx| ui.page_info(id, page_url, icon, touch, login, pw_empty, pw_invalid, tx));
                 }
             })
         });
     }
 
     pub fn page_title(&mut self, id: u64, title: String) {
-        let mut save = false;
+        let origin_changed = self.sync_live_url_for_tab(id);
+        let mut save = origin_changed;
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             self.shared.library.lock().unwrap().get(&t.persona).title(&t.url, &title);
             // Persist immediately while the page is loading or getting its first title; ignore
             // idle title flashes (e.g. unread badges) until navigation, tab switch, or quit.
-            save = t.title != title && (t.title.is_empty() || t.loading());
+            save |= t.title != title && (t.title.is_empty() || t.loading());
             t.title = title;
+        }
+        if origin_changed {
+            self.query_page_info(id);
         }
         self.sync_tabs();
         if save {
@@ -2020,11 +2279,34 @@ impl Ui {
         }
     }
 
-    fn page_info(&mut self, id: u64, icon: String, touch: String, login: bool, pw_empty: bool, pw_invalid: bool, tx: &mut Tx) {
+    fn page_info(&mut self, id: u64, page_url: String, icon: String, touch: String, login: bool, pw_empty: bool, pw_invalid: bool, tx: &mut Tx) {
+        let live_url = web::current_url(id).filter(|u| !u.is_empty() && u != "about:blank");
         let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
-        self.shared.library.lock().unwrap().get(&t.persona).set_icon(&t.url, if touch.is_empty() { &icon } else { &touch });
-        let first_icon = t.icon.is_empty() && !icon.is_empty();
-        t.icon = icon.clone();
+        // Ignore a delayed callback from an earlier page after the tab already moved to another site.
+        if !page_url.is_empty() {
+            let current = live_url.as_deref().unwrap_or(t.url.as_str());
+            if vault::origin_of(&page_url) != vault::origin_of(current) {
+                return;
+            }
+            if live_url.is_none() && t.url != page_url {
+                t.url = page_url;
+            }
+        }
+        let tab_url = t.url.clone();
+        let fallback_ico = favicon_url(&tab_url);
+        let effective_icon = if !icon.is_empty() {
+            icon.clone()
+        } else if !touch.is_empty() {
+            touch.clone()
+        } else if !is_start(&tab_url) {
+            fallback_ico.clone()
+        } else {
+            String::new()
+        };
+        let lib_icon = if !touch.is_empty() { touch.as_str() } else { effective_icon.as_str() };
+        self.shared.library.lock().unwrap().get(&t.persona).set_icon(&tab_url, lib_icon);
+        let icon_changed = t.icon != effective_icon;
+        t.icon = effective_icon.clone();
         t.login = login;
         let now = tx.clock();
         // A password-change form commonly reloads the same settings page with empty password inputs
@@ -2051,8 +2333,15 @@ impl Ui {
                 t.save_offer = None;
             }
         }
-        self.want_icon(&icon);
-        if first_icon {
+        let mut fallbacks = Vec::new();
+        if !touch.is_empty() && touch != effective_icon {
+            fallbacks.push(touch);
+        }
+        if !fallback_ico.is_empty() && fallback_ico != effective_icon && !fallbacks.contains(&fallback_ico) {
+            fallbacks.push(fallback_ico);
+        }
+        self.want_icon_with_fallbacks(&effective_icon, fallbacks, Some(id));
+        if icon_changed {
             self.save_session();
         }
     }
@@ -2086,19 +2375,118 @@ impl Ui {
 
     // ── Favicons ──────────────────────────────────────────
 
+    /// Best known icon for `url` before the page itself is queried: the persona's remembered
+    /// library icon (if fetchable) or `<origin>/favicon.ico`, empty for non-web pages.
+    fn default_icon_for(&self, persona: &str, url: &str) -> String {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return String::new();
+        }
+        let cached = self
+            .shared
+            .library
+            .lock()
+            .unwrap()
+            .get(persona)
+            .icon(url)
+            .filter(|u| is_fetchable_icon(u))
+            .map(str::to_owned);
+        cached.unwrap_or_else(|| favicon_url(url))
+    }
+
     /// Downloads and decodes an icon once, off the UI thread.
     fn want_icon(&mut self, url: &str) {
+        self.want_icon_with_fallbacks(url, Vec::new(), None);
+    }
+
+    /// Downloads/decodes `primary` (trying `fallbacks` if `primary` fails) off the UI thread.
+    fn want_icon_with_fallbacks(&mut self, primary: &str, fallbacks: Vec<String>, tab_id: Option<u64>) {
         // ponytail: a fixed ceiling instead of eviction; a session never shows 512 distinct icons.
-        let web = url.starts_with("https://") || url.starts_with("http://");
-        if !web || self.icons.len() >= 512 || self.icons.contains_key(url) || self.shared.app.get().is_none() {
+        let fallbacks: Vec<String> = fallbacks.into_iter().filter(|u| u != primary && is_fetchable_icon(u)).collect();
+        if !is_fetchable_icon(primary) || self.icons.len() >= 512 || self.shared.app.get().is_none() {
             return;
         }
-        self.icons.insert(url.to_owned(), Favicon::Pending);
-        let (url, shared) = (url.to_owned(), self.shared.clone());
+        match self.icons.get(primary) {
+            Some(Favicon::Ready(_)) | Some(Favicon::Pending) => return,
+            Some(Favicon::Failed) => {
+                // Primary already failed earlier: if a fallback is already ready, adopt it; else
+                // try any untried fallback.
+                if let Some(ready) = fallbacks.iter().find(|u| matches!(self.icons.get(u.as_str()), Some(Favicon::Ready(_)))) {
+                    if let Some(Favicon::Ready(p)) = self.icons.get(ready.as_str()).cloned() {
+                        self.icons.insert(primary.to_owned(), Favicon::Ready(p));
+                        if let Some(id) = tab_id
+                            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == id && t.icon == primary)
+                        {
+                            t.icon = ready.clone();
+                            self.save_session();
+                        }
+                    }
+                    return;
+                }
+                let untried: Vec<String> = fallbacks.into_iter().filter(|u| !self.icons.contains_key(u)).collect();
+                if untried.is_empty() {
+                    return;
+                }
+                let next_primary = untried[0].clone();
+                let rest = untried[1..].to_vec();
+                self.icons.insert(next_primary.clone(), Favicon::Pending);
+                let orig_primary = primary.to_owned();
+                let shared = self.shared.clone();
+                std::thread::spawn(move || {
+                    let mut tried = Vec::with_capacity(1 + rest.len());
+                    tried.push(next_primary);
+                    tried.extend(rest);
+                    let mut resolved = None;
+                    for cand in tried {
+                        if let Some(pixels) = fetch_icon(&cand) {
+                            resolved = Some((cand, pixels));
+                            break;
+                        }
+                    }
+                    shared.ui(move |ui, _| {
+                        if let Some((used, pixels)) = resolved {
+                            ui.icons.insert(used.clone(), Favicon::Ready(pixels.clone()));
+                            ui.icons.insert(orig_primary.clone(), Favicon::Ready(pixels));
+                            if let Some(id) = tab_id
+                                && let Some(t) = ui.tabs.iter_mut().find(|t| t.id == id && t.icon == orig_primary)
+                            {
+                                t.icon = used;
+                                ui.save_session();
+                            }
+                        }
+                    });
+                });
+                return;
+            }
+            None => {}
+        }
+        self.icons.insert(primary.to_owned(), Favicon::Pending);
+        let (primary, shared) = (primary.to_owned(), self.shared.clone());
         std::thread::spawn(move || {
-            let icon = fetch_icon(&url).map_or(Favicon::Failed, Favicon::Ready);
-            shared.ui(move |ui, _| {
-                ui.icons.insert(url, icon);
+            let mut resolved = fetch_icon(&primary).map(|p| (primary.clone(), p));
+            if resolved.is_none() {
+                for cand in fallbacks {
+                    if let Some(p) = fetch_icon(&cand) {
+                        resolved = Some((cand, p));
+                        break;
+                    }
+                }
+            }
+            shared.ui(move |ui, _| match resolved {
+                Some((used, pixels)) => {
+                    if used != primary {
+                        ui.icons.insert(used.clone(), Favicon::Ready(pixels.clone()));
+                        if let Some(id) = tab_id
+                            && let Some(t) = ui.tabs.iter_mut().find(|t| t.id == id && t.icon == primary)
+                        {
+                            t.icon = used;
+                            ui.save_session();
+                        }
+                    }
+                    ui.icons.insert(primary, Favicon::Ready(pixels));
+                }
+                None => {
+                    ui.icons.insert(primary, Favicon::Failed);
+                }
             });
         });
     }
@@ -3434,11 +3822,111 @@ impl Ui {
         });
     }
 
-    // ── Sidebar width ─────────────────────────────────────
+    // ── Sidebar & assistant panel widths ─────────────────
 
     /// The width of the sidebar's sheet now; the rail's when it's folded.
     fn sidebar_extent(&self) -> f32 {
         if self.prefs.layout == "side" && !self.prefs.sidebar { RAIL_W - GAP } else { self.prefs.sidebar_width }
+    }
+
+    /// Minimum width reserved for the non-panel toolbar + page area. When the expanded sidebar is
+    /// hidden, the toolbar carries macOS traffic-light insets and the sidebar toggle button (~120pt
+    /// extra), so it needs more horizontal room to keep the address field and controls in bounds.
+    fn min_page_span(&self) -> f32 {
+        let sidebar_open = self.prefs.layout == "side" || self.prefs.sidebar;
+        let rail = self.prefs.layout == "side" && !self.prefs.sidebar;
+        if !sidebar_open {
+            MIN_PAGE_W + 120.0
+        } else if rail {
+            (MIN_PAGE_W + 120.0 - (RAIL_W + GAP)).max(MIN_PAGE_W)
+        } else {
+            MIN_PAGE_W
+        }
+    }
+
+    /// Effective `(sidebar_width, panel_width)` clamped to fit `self.window_width` while keeping
+    /// at least `min_page_span()` for the browser page and toolbar.
+    fn effective_split_widths(&self) -> (f32, f32) {
+        let mut sw = self.prefs.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let mut pw = self.prefs.panel_width.clamp(PANEL_MIN, PANEL_MAX);
+        if self.window_width <= 0.0 {
+            return (sw, pw);
+        }
+        let sidebar_open = self.prefs.layout == "side" || self.prefs.sidebar;
+        let rail = self.prefs.layout == "side" && !self.prefs.sidebar;
+        let sb_fixed = if !sidebar_open {
+            0.0
+        } else if rail {
+            RAIL_W + GAP
+        } else {
+            GAP * 2.0
+        };
+        let p_fixed = if self.prefs.panel { GAP * 2.0 } else { 0.0 };
+        let budget = (self.window_width - self.min_page_span() - sb_fixed - p_fixed).max(0.0);
+        match (sidebar_open && !rail, self.prefs.panel) {
+            (true, true) => {
+                let over = (sw + pw) - budget;
+                if over > 0.0 {
+                    let trim_p = over.min((pw - PANEL_MIN).max(0.0));
+                    pw -= trim_p;
+                    let trim_s = (over - trim_p).min((sw - SIDEBAR_MIN).max(0.0));
+                    sw -= trim_s;
+                    let still_over = (sw + pw) - budget;
+                    if still_over > 0.0 {
+                        // Window is narrower than SIDEBAR_MIN + PANEL_MIN + MIN_PAGE_W: keep trimming
+                        // proportionally down to emergency floors so the page & toolbar never overflow.
+                        let extra_p = (still_over * 0.6).min((pw - 180.0).max(0.0));
+                        pw -= extra_p;
+                        let extra_s = (still_over - extra_p).min((sw - 140.0).max(0.0));
+                        sw -= extra_s;
+                    }
+                }
+            }
+            (true, false) => sw = sw.min(budget.max(140.0)),
+            (false, true) => pw = pw.min(budget.max(180.0)),
+            (false, false) => {}
+        }
+        (sw.round(), pw.round())
+    }
+
+    /// Available width for `toolbar` in the current window layout.
+    fn toolbar_width(&self, sidebar_shown: bool, panel: bool) -> f32 {
+        if self.window_width <= 0.0 {
+            return 1280.0;
+        }
+        let (eff_sw, eff_pw) = self.effective_split_widths();
+        let panel_taken = if panel { eff_pw + GAP * 2.0 } else { 0.0 };
+        let sb_taken = if sidebar_shown { eff_sw + GAP * 2.0 } else { 0.0 };
+        (self.window_width - panel_taken - sb_taken).max(0.0)
+    }
+
+    /// Upper bound on sidebar width that keeps the page area usable in the current window.
+    fn sidebar_cap(&self) -> f32 {
+        if self.window_width <= 0.0 {
+            return SIDEBAR_MAX;
+        }
+        let (_, eff_pw) = self.effective_split_widths();
+        let panel_taken = if self.prefs.panel { eff_pw + GAP * 2.0 } else { 0.0 };
+        let avail = self.window_width - panel_taken - self.min_page_span() - GAP * 2.0;
+        avail.clamp(SIDEBAR_MIN, SIDEBAR_MAX)
+    }
+
+    /// Upper bound on assistant panel width that keeps the page area usable in the current window.
+    fn panel_cap(&self) -> f32 {
+        if self.window_width <= 0.0 {
+            return PANEL_MAX;
+        }
+        let (eff_sw, _) = self.effective_split_widths();
+        let sidebar_open = self.prefs.layout == "side" || self.prefs.sidebar;
+        let sidebar_taken = if !sidebar_open {
+            0.0
+        } else if self.prefs.layout == "side" && !self.prefs.sidebar {
+            RAIL_W + GAP
+        } else {
+            eff_sw + GAP * 2.0
+        };
+        let avail = self.window_width - sidebar_taken - self.min_page_span() - GAP * 2.0;
+        avail.clamp(PANEL_MIN, PANEL_MAX)
     }
 
     /// Follows a drag of the sidebar's edge to `w` without saving. In the side layout it folds into
@@ -3449,7 +3937,8 @@ impl Ui {
         if self.prefs.layout == "side" {
             self.prefs.sidebar = w >= (RAIL_W - GAP + SIDEBAR_MIN) / 2.0;
         }
-        self.prefs.sidebar_width = if self.prefs.sidebar { w.clamp(SIDEBAR_MIN, SIDEBAR_MAX).round() } else { self.shared.config().sidebar_width };
+        let max = self.sidebar_cap();
+        self.prefs.sidebar_width = if self.prefs.sidebar { w.clamp(SIDEBAR_MIN, max).round() } else { self.shared.config().sidebar_width };
     }
 
     /// Saves what a drag of the sidebar's edge left: once, on release, not on every move.
@@ -3460,6 +3949,20 @@ impl Ui {
         }
         if saved.sidebar != open {
             self.set_pref("sidebar", json!(open), tx);
+        }
+    }
+
+    /// Follows a drag of the assistant panel's edge to `w` without saving.
+    fn resize_panel(&mut self, w: f32) {
+        let max = self.panel_cap();
+        self.prefs.panel_width = w.clamp(PANEL_MIN, max).round();
+    }
+
+    /// Saves the assistant panel width once on release (or double-click reset).
+    fn save_panel(&mut self, tx: &mut Tx) {
+        let (width, saved) = (self.prefs.panel_width, self.shared.config());
+        if saved.panel_width != width {
+            self.set_pref("panel_width", json!(width), tx);
         }
     }
 
@@ -3741,13 +4244,20 @@ fn favicon_url(url: &str) -> String {
     vault::origin_of(url).map(|o| format!("{o}/favicon.ico")).unwrap_or_default()
 }
 
-/// Downloads an icon (at most 1 MB, 5 s) and scales it to 64 px for the tab and sidebar rows.
-fn fetch_icon(url: &str) -> Option<Pixels> {
-    let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().new_agent();
-    let mut resp = agent.get(url).header("User-Agent", crate::USER_AGENT).call().ok()?;
-    let bytes = resp.body_mut().with_config().limit(1 << 20).read_to_vec().ok()?;
+/// Whether `url` is an HTTP(S) favicon URL or a raster `data:image/...;base64,...` URL.
+fn is_fetchable_icon(url: &str) -> bool {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("data:") else { return false };
+    let Some((meta, data)) = rest.split_once(',') else { return false };
+    let meta = meta.to_ascii_lowercase();
+    meta.starts_with("image/") && !meta.starts_with("image/svg") && meta.ends_with(";base64") && !data.is_empty() && data.len() <= (2 << 20)
+}
+
+fn decode_icon_bytes(bytes: &[u8]) -> Option<Pixels> {
     // The bytes come from the web: refuse huge images instead of allocating for them.
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(1024);
     limits.max_image_height = Some(1024);
@@ -3756,6 +4266,28 @@ fn fetch_icon(url: &str) -> Option<Pixels> {
     let img = reader.decode().ok()?.into_rgba8();
     let img = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Triangle);
     Some(Pixels::from_rgba(64, 64, img.into_raw()))
+}
+
+fn decode_data_icon(url: &str) -> Option<Pixels> {
+    use base64::Engine;
+    if !is_fetchable_icon(url) || !url.starts_with("data:") {
+        return None;
+    }
+    let (_, data) = url.split_once(',')?;
+    let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(clean.as_bytes()).ok()?;
+    decode_icon_bytes(&bytes)
+}
+
+/// Downloads or decodes an icon (at most 1 MB, 5 s) and scales it to 64 px for the tab and sidebar rows.
+fn fetch_icon(url: &str) -> Option<Pixels> {
+    if url.starts_with("data:") {
+        return decode_data_icon(url);
+    }
+    let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().new_agent();
+    let mut resp = agent.get(url).header("User-Agent", crate::USER_AGENT).call().ok()?;
+    let bytes = resp.body_mut().with_config().limit(1 << 20).read_to_vec().ok()?;
+    decode_icon_bytes(&bytes)
 }
 
 /// The tile color for a site without an icon, from its host (the same for every launch).
@@ -3869,23 +4401,26 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     if let Some(offer) = ui.active_tab().and_then(|tab| tab.save_offer.as_ref()) {
         middle = middle.child(save_banner(ui, &t, offer, sidebar_open, panel));
     }
-    let content = el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r));
+    // Keep split frames locked to exact layout points with no spring bounce on window resize or
+    // edge drag, so the native WebView hole and side sheets never jitter against each other.
+    let snap = |e: El| e.frame_motion(Anim::INSTANT);
+    let content = snap(el().key("content").grow(1.0).min_h(0.0).w_full().on_layout(|ui: &mut Ui, r| ui.set_page_rect(r)));
     middle = middle.child(if ui.framed() {
         // Beside the sidebar, its edge is the gap on the left.
         let left = if sidebar_open { 0.0 } else { GAP };
-        col().key("content-frame").grow(1.0).min_h(0.0).w_full().pl(left).pr(if panel { 0.0 } else { GAP }).pb(GAP).child(content)
+        snap(col().key("content-frame").grow(1.0).min_h(0.0).w_full().pl(left).pr(if panel { 0.0 } else { GAP }).pb(GAP).child(content))
     } else {
         content
     });
 
-    let mut pages = row().key("pages").grow(1.0).min_h(0.0).w_full();
+    let mut pages = snap(row().key("pages").grow(1.0).min_h(0.0).w_full());
     if sidebar_open {
-        pages = pages.child(sidebar(ui, &t, rail, chrome)).child(sidebar_edge());
+        pages = pages.child(snap(sidebar(ui, &t, rail, chrome))).child(snap(sidebar_edge()));
     }
-    pages = pages.child(middle);
+    pages = pages.child(snap(middle));
     // Rail: the toolbar spans the rail and the page, and the strip of site icons sits under it. The
     // tree keeps one shape either way, so a drag of the sidebar's edge goes on across a fold.
-    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full();
+    let mut main = snap(col().key("main").grow(1.0).min_w(0.0).h_full());
     if rail {
         main = main.child(toolbar(ui, &t, false, panel, chrome));
     }
@@ -3896,9 +4431,10 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .w_full()
         .h_full()
         .window_fill(&t, cx.system_reduced_transparency())
+        .on_layout(|ui: &mut Ui, r| ui.window_width = r[2])
         .child(main.grow(1.0).min_w(0.0));
     if panel {
-        root = root.child(assistant(ui, &t, chrome));
+        root = root.child(snap(panel_edge())).child(snap(assistant(ui, &t, chrome)));
     }
     root
 }
@@ -3921,12 +4457,28 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool, chrome: rune::C
     } else {
         10.0 + chrome.trailing
     };
+    let avail = ui.toolbar_width(sidebar_shown, panel);
+    // Reserve space for fixed toolbar capsules (nav + actions + 4-button ntgroup + optional sbtoggle).
+    let fixed_caps = pl
+        + pr
+        + if !sidebar_shown { 34.0 + 8.0 } else { 0.0 }
+        + 64.5
+        + 64.5
+        + 125.5
+        + 32.0
+        + if ui.update.is_some() { 110.0 } else { 0.0 };
+    let free_for_addr = avail - fixed_caps;
+    let compact = free_for_addr < 220.0;
+    let hide_secondary = free_for_addr < 160.0;
+    let addr_budget = if hide_secondary { free_for_addr + 65.0 } else { free_for_addr };
+    let gap = if hide_secondary { 4.0 } else if compact { 6.0 } else { 8.0 };
+
     let mut bar = row()
         .key("toolbar")
         .h(TOOLBAR_H)
         .w_full()
         .center_y()
-        .gap(8.0)
+        .gap(gap)
         .pl(pl)
         .pr(pr)
         .window_drag();
@@ -3934,16 +4486,19 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool, chrome: rune::C
         let help = if side { tr("toolbar.expand_sidebar") } else { tr("toolbar.show_sidebar") };
         bar = bar.child(capsule(t, "sbtoggle").child(tool_button(t, "sidebar", &icons::SIDEBAR, help, |ui, tx| ui.toggle_sidebar(tx))));
     }
-    bar = bar
-        .child(
-            capsule(t, "nav")
-                .child(tool_button(t, "back", &icons::BACK, tr("menu.back"), |ui, _| ui.back()))
-                .child(divider(t))
-                .child(tool_button(t, "forward", &icons::FORWARD, tr("menu.forward"), |ui, _| ui.forward())),
-        )
-        .child(spacer().min_w(8.0))
-        .child(address(ui, t))
-        .child(spacer().min_w(8.0));
+    bar = bar.child(
+        capsule(t, "nav")
+            .child(tool_button(t, "back", &icons::BACK, tr("menu.back"), |ui, _| ui.back()))
+            .child(divider(t))
+            .child(tool_button(t, "forward", &icons::FORWARD, tr("menu.forward"), |ui, _| ui.forward())),
+    );
+    if !compact {
+        bar = bar.child(spacer());
+    }
+    bar = bar.child(address(ui, t, compact, addr_budget));
+    if !compact {
+        bar = bar.child(spacer());
+    }
     if ui.update.is_some() {
         bar = bar.child(
             el().key("update")
@@ -3959,17 +4514,20 @@ fn toolbar(ui: &Ui, t: &Theme, sidebar_shown: bool, panel: bool, chrome: rune::C
                 .child(text(tr("update.restart")).font(font(12.0, 600.0)).color(t.on_accent)),
         );
     }
+    let mut ntgroup = capsule(t, "ntgroup");
+    if !hide_secondary {
+        ntgroup = ntgroup
+            .child(tool_button(t, "browse-history", &icons::CLOCK, tr("toolbar.history_help"), |ui, tx| ui.open_internal(HISTORY, tx)))
+            .child(divider(t))
+            .child(downloads_button(ui, t))
+            .child(divider(t));
+    }
+    ntgroup = ntgroup
+        .child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx)))
+        .child(divider(t))
+        .child(tool_button(t, "settings", &icons::GEAR, tr("toolbar.settings_help"), |ui, tx| ui.open_settings(None, tx)));
     bar.child(capsule(t, "actions").child(mic_button(ui, t, "mic", 30.0)).child(divider(t)).child(assist_button(ui, t)))
-        .child(
-            capsule(t, "ntgroup")
-                .child(tool_button(t, "browse-history", &icons::CLOCK, tr("toolbar.history_help"), |ui, tx| ui.open_internal(HISTORY, tx)))
-                .child(divider(t))
-                .child(downloads_button(ui, t))
-                .child(divider(t))
-                .child(tool_button(t, "newtab", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx)))
-                .child(divider(t))
-                .child(tool_button(t, "settings", &icons::GEAR, tr("toolbar.settings_help"), |ui, tx| ui.open_settings(None, tx))),
-        )
+        .child(ntgroup)
 }
 
 /// Downloads: tinted with the accent while a file is on its way.
@@ -4063,15 +4621,14 @@ fn assist_button(ui: &Ui, t: &Theme) -> El {
 
 /// The address field: the site's domain centered with its lock while idle, the full URL to edit
 /// when focused, and the voice HUD in its place while you talk (status line mode).
-fn address(ui: &Ui, t: &Theme) -> El {
+fn address(ui: &Ui, t: &Theme, compact: bool, addr_budget: f32) -> El {
     let tab = ui.active_tab().cloned().unwrap_or_default();
     let start = is_start(&tab.url);
     let mut field = row()
         .key("addr")
         .h(36.0)
-        .w(680.0)
-        .shrink()
-        .min_w(200.0)
+        .min_w(0.0)
+        .max_w(680.0)
         .radius(18.0)
         .center_y()
         .fill(t.field)
@@ -4087,6 +4644,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 }
             }
         });
+    field = if compact { field.grow(1.0) } else { field.w(680.0).shrink() };
     if !ui.prefs.panel && !ui.addr_focus && ui.hud != Hud::Hidden {
         return field.child(hud(ui, t));
     }
@@ -4100,7 +4658,10 @@ fn address(ui: &Ui, t: &Theme) -> El {
                     .key("url")
                     .label(tr("address.label"))
                     .single_line()
+                    .align_y(Align::Center)
                     .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
                     .pr(14.0)
                     .color(t.text)
                     .placeholder(tr("address.placeholder"), t.text2)
@@ -4125,8 +4686,15 @@ fn address(ui: &Ui, t: &Theme) -> El {
         };
         let shown = if start { tr("address.placeholder").to_owned() } else { host_of(&tab.url) };
         let capturing = ui.capturing_tab().map(|(i, c)| (i, host_of(&c.url), c.capture));
-        // With a persona chip on the left, the domain keeps the field's middle clear of it.
-        let inset = if ui.several_personas() { 124.0 } else if capturing.is_some() { 100.0 } else { 70.0 };
+        let key_look = ui.key_button(&tab);
+        let trail_count = usize::from(capturing.is_some()) + usize::from(key_look.is_some()) + usize::from(!start);
+        if ui.several_personas() {
+            field = field.child(persona_chip(ui, t, &tab, addr_budget < 240.0));
+        } else if trail_count > 0 && addr_budget >= 240.0 {
+            // Mirror the trailing buttons so the domain sits centered on wide bars, while shrinking
+            // to zero before ever pushing `addr-idle` out of `addr` on narrow windows.
+            field = field.child(el().w(trail_count as f32 * 30.0 + 3.0).min_w(0.0).shrink());
+        }
         field = field.child(
             row()
                 .key("addr-idle")
@@ -4135,17 +4703,14 @@ fn address(ui: &Ui, t: &Theme) -> El {
                 .h_full()
                 .center()
                 .gap(6.0)
-                .px(inset)
+                .px(8.0)
                 .role("button")
                 .label(tr("address.label"))
                 .on_press_tx(|ui: &mut Ui, tx| ui.focus_address(tx))
                 .child(glyph(lead, if start { 14.0 } else { 12.0 }, t.text2))
                 .child(text(shown).font(font(13.5, 400.0)).color(if start { t.text2 } else { t.text }).truncate()),
         );
-        if ui.several_personas() {
-            field = field.child(persona_chip(ui, t, &tab));
-        }
-        let mut trail = row().key("trail").pin(None, Some(3.0), Some(3.0), None);
+        let mut trail = row().key("trail").mr(3.0).center_y();
         if let Some((index, site, capture)) = capturing {
             // Pages never hold a device unseen: this shows while any tab does. Click: that tab, or
             // for this tab, Settings → Websites to take the permission back.
@@ -4165,7 +4730,7 @@ fn address(ui: &Ui, t: &Theme) -> El {
                     .child(glyph(icon, 15.0, color)),
             );
         }
-        if let Some(look) = ui.key_button(&tab) {
+        if let Some(look) = key_look {
             // Solid key when ready, key with padlock when Bitwarden is locked, hollow when only
             // another persona has a login here: "No Work login. Saved in Personal."
             let (help, ic, color) = match &look {
@@ -4243,30 +4808,38 @@ pub fn persona_icon(p: &Persona) -> &'static Icon {
 /// The address field's persona chip (only with several personas): the tab's persona's icon and
 /// name in its color. Click: switch persona, reopen this page in another persona, or open a new
 /// tab in one.
-fn persona_chip(ui: &Ui, t: &Theme, tab: &Tab) -> El {
+fn persona_chip(ui: &Ui, t: &Theme, tab: &Tab, icon_only: bool) -> El {
     let p = ui.persona(&tab.persona);
     let color = persona_color(p);
     let ink = crate::theme::persona_ink(&p.color, t.dark).color();
     let name = p.label();
     let a11y = tr_with("persona.a11y", &[("persona", &name)]);
-    row()
+    let mut chip = row()
         .key("persona-chip")
         .role("button")
         .label(a11y.clone())
         .help(a11y)
-        .pin(Some(4.0), Some(4.0), None, None)
+        .ml(4.0)
         .h(28.0)
-        .max_w(116.0)
-        .pl(8.0)
-        .pr(10.0)
-        .gap(5.0)
         .radius(14.0)
-        .center_y()
+        .center()
         .fill(color.alpha(0.14))
         .hover(color.alpha(0.24))
         .on_press_tx(|ui: &mut Ui, tx| persona_menu(ui, tx))
-        .child(glyph(persona_icon(p), 13.0, ink))
-        .child(text(name).font(font(12.5, 600.0)).color(ink).truncate())
+        .child(glyph(persona_icon(p), 13.0, ink));
+    if icon_only {
+        chip = chip.w(28.0);
+    } else {
+        chip = chip
+            .max_w(116.0)
+            .min_w(0.0)
+            .shrink()
+            .pl(8.0)
+            .pr(10.0)
+            .gap(5.0)
+            .child(text(name).font(font(12.5, 600.0)).color(ink).truncate());
+    }
+    chip
 }
 
 /// A banner under the toolbar offering to save or update a login in the tab's persona, tinted in
@@ -4545,43 +5118,49 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
                 let count = members.len();
                 let tip = tr_with("group.open_help", &[("name", &g.name), ("n", &count)]);
                 let chev = if g.collapsed { &icons::EXPAND } else { &icons::CHEVRON_DOWN };
+                let renaming = ui.is_renaming_group(&g.persona, &g.name);
                 let mut head = row()
                     .key(head_key)
-                    .role("button")
-                    .label(tip.clone())
-                    .help(tip)
                     .h(24.0)
                     .pl(7.0)
-                    .pr(if g.collapsed { 8.0 } else { 5.0 })
+                    .pr(if renaming { 4.0 } else if g.collapsed { 8.0 } else { 5.0 })
                     .gap(4.0)
                     .radius(6.0)
                     .center_y()
-                    .hover(t.hover)
-                    .press(t.press)
-                    .hover_group()
                     .no_window_drag()
-                    .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
-                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
-                    .child(glyph(chev, 10.0, t.text2))
-                    .child(text(g.name.clone()).font(font(size::SMALL, 500.0)).color(t.text).truncate().max_w(140.0));
-                if g.collapsed {
-                    head = head.child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2));
+                    .child(glyph(chev, 10.0, t.text2));
+                if renaming {
+                    head = head.child(group_rename_input(ui, t, true));
                 } else {
-                    head = head.child(
-                        el().key("tgx")
-                            .role("button")
-                            .label(tr("group.close"))
-                            .help(tr("group.close"))
-                            .size(16.0, 16.0)
-                            .radius(4.0)
-                            .center()
-                            .group_opacity(0.0, 1.0)
-                            .hover(t.press)
-                            .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
-                                ui.close_group(&p_close, &n_close, tx);
-                            })
-                            .child(glyph(&icons::CLOSE, 9.0, t.text2)),
-                    );
+                    head = head
+                        .role("button")
+                        .label(tip.clone())
+                        .help(tip)
+                        .hover(t.hover)
+                        .press(t.press)
+                        .hover_group()
+                        .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
+                        .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                        .child(text(g.name.clone()).font(font(size::SMALL, 500.0)).color(t.text).truncate().max_w(140.0));
+                    if g.collapsed {
+                        head = head.child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2));
+                    } else {
+                        head = head.child(
+                            el().key("tgx")
+                                .role("button")
+                                .label(tr("group.close"))
+                                .help(tr("group.close"))
+                                .size(16.0, 16.0)
+                                .radius(4.0)
+                                .center()
+                                .group_opacity(0.0, 1.0)
+                                .hover(t.press)
+                                .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                                    ui.close_group(&p_close, &n_close, tx);
+                                })
+                                .child(glyph(&icons::CLOSE, 9.0, t.text2)),
+                        );
+                    }
                 }
                 let mut cap = row()
                     .key(format!("tgroup-{gi}"))
@@ -4607,27 +5186,42 @@ fn tab_strip(ui: &Ui, t: &Theme) -> El {
                 let (p_menu, n_menu) = (persona.clone(), gname.clone());
                 let key = format!("tgroup-{gi}");
                 let tip = tr_with("group.closed_help", &[("name", &g.name), ("n", &count)]);
-                let cap = row()
-                    .key(key)
-                    .role("button")
-                    .label(tip.clone())
-                    .help(tip)
-                    .h(28.0)
-                    .px(10.0)
-                    .gap(5.0)
-                    .radius(14.0)
-                    .center_y()
-                    .border(0.5, t.sep)
-                    .hover(t.hover)
-                    .press(t.press)
-                    .no_window_drag()
-                    .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
-                        let _ = ui.open_group(&persona, &gname, tx);
-                    })
-                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
-                    .child(glyph(&icons::EXPAND, 10.0, t.text2))
-                    .child(text(g.name.clone()).font(font(size::SMALL, 400.0)).color(t.text2).truncate().max_w(140.0))
-                    .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2));
+                let renaming = ui.is_renaming_group(&g.persona, &g.name);
+                let cap = if renaming {
+                    row()
+                        .key(key)
+                        .h(28.0)
+                        .px(6.0)
+                        .gap(5.0)
+                        .radius(14.0)
+                        .center_y()
+                        .border(0.5, t.sep)
+                        .no_window_drag()
+                        .child(glyph(&icons::EXPAND, 10.0, t.text2))
+                        .child(group_rename_input(ui, t, true))
+                } else {
+                    row()
+                        .key(key)
+                        .role("button")
+                        .label(tip.clone())
+                        .help(tip)
+                        .h(28.0)
+                        .px(10.0)
+                        .gap(5.0)
+                        .radius(14.0)
+                        .center_y()
+                        .border(0.5, t.sep)
+                        .hover(t.hover)
+                        .press(t.press)
+                        .no_window_drag()
+                        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                            let _ = ui.open_group(&persona, &gname, tx);
+                        })
+                        .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                        .child(glyph(&icons::EXPAND, 10.0, t.text2))
+                        .child(text(g.name.clone()).font(font(size::SMALL, 400.0)).color(t.text2).truncate().max_w(140.0))
+                        .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2))
+                };
                 strip = strip.child(cap);
             }
         }
@@ -4741,6 +5335,44 @@ fn top_tab_cell(ui: &Ui, t: &Theme, tab: &Tab, active: bool, in_group: bool) -> 
     cell.child(close).child(fav).child(text(title).font(font(size::SMALL, if active { 500.0 } else { 400.0 })).color(fg).truncate())
 }
 
+/// Inline text field rendered inside a group capsule or sidebar row while renaming a group.
+fn group_rename_input(ui: &Ui, t: &Theme, compact: bool) -> El {
+    let seq = ui.group_rename.as_ref().map_or(0, |(s, _, _)| *s);
+    let input = text_input(&ui.group_rename_edit, font(if compact { size::SMALL } else { size::BODY }, 500.0))
+        .key("group-rename")
+        .label(tr("group.name_placeholder"))
+        .single_line()
+        .align_y(Align::Center)
+        .h_full()
+        .color(t.text)
+        .placeholder(tr("group.name_placeholder"), t.text2)
+        .on_edit(|ui: &mut Ui| &mut ui.group_rename_edit)
+        .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| ui.group_rename_key(ev, tx))
+        .on_focus_change(move |ui: &mut Ui, focused, tx| {
+            if focused {
+                web::focus_chrome();
+            } else if ui.group_rename.as_ref().is_some_and(|(s, _, _)| *s == seq) {
+                ui.commit_rename_group(tx);
+            }
+        });
+    let mut box_el = row()
+        .key("g-rename-box")
+        .h(if compact { 20.0 } else { 24.0 })
+        .px(6.0)
+        .radius(5.0)
+        .center_y()
+        .fill(t.tab_active)
+        .border(1.0, t.accent)
+        .focus_within_ring(2.5, 0.0, t.accent.alpha(0.4))
+        .no_window_drag();
+    if compact {
+        box_el = box_el.w(116.0);
+    } else {
+        box_el = box_el.grow(1.0).min_w(0.0);
+    }
+    box_el.child(input.grow(1.0).min_w(0.0))
+}
+
 /// Context menu for a tab group row or capsule.
 fn group_menu(ui: &mut Ui, at: rune::PointerPress, persona: &str, name: &str, tx: &mut Tx) {
     let Some(g) = ui.groups.iter().find(|g| g.persona == persona && groups::same_name(&g.name, name)).cloned() else { return };
@@ -4749,18 +5381,23 @@ fn group_menu(ui: &mut Ui, at: rune::PointerPress, persona: &str, name: &str, tx
         let toggle = if g.collapsed { tr("group.expand") } else { tr("group.collapse") };
         menu = menu
             .item(rune::PopupItem::new("toggle", toggle))
+            .item(rune::PopupItem::new("new-tab", tr("group.new_tab")))
+            .item(rune::PopupItem::new("rename", tr("group.rename")))
             .item(rune::PopupItem::new("close", tr("group.close")))
             .separator()
             .item(rune::PopupItem::new("delete", tr("group.delete")));
     } else {
         menu = menu
             .item(rune::PopupItem::new("open", tr("group.open")))
+            .item(rune::PopupItem::new("rename", tr("group.rename")))
             .separator()
             .item(rune::PopupItem::new("delete", tr("group.delete")));
     }
     let (persona, name) = (g.persona, g.name);
     tx.popup_menu(menu, at, move |ui: &mut Ui, picked, tx| match picked {
         Some("toggle") => ui.toggle_group_collapsed(&persona, &name),
+        Some("new-tab") => ui.new_tab_in_group(&persona, &name, tx),
+        Some("rename") => ui.start_rename_group(&persona, &name, tx),
         Some("open") => {
             let _ = ui.open_group(&persona, &name, tx);
         }
@@ -4797,6 +5434,7 @@ fn sheet(t: &Theme, key: &str) -> El {
         .shadow(1.0, 2.0, t.shadow.alpha(0.06))
         .shadow(6.0, 18.0, t.shadow.alpha(0.08))
         .clip_rounded(16.0)
+        .frame_motion(Anim::INSTANT)
 }
 
 fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
@@ -4921,7 +5559,8 @@ fn sidebar(ui: &Ui, t: &Theme, rail: bool, chrome: rune::ChromeInsets) -> El {
     if rail {
         s = s.child(col().key("sb-foot").w_full().py(6.0).center().child(tool_button(t, "rail-new", &icons::PLUS, tr("toolbar.new_tab_help"), |ui, tx| ui.open_tab(None, true, tx))));
     }
-    let (w, pt) = if rail { (RAIL_W, 0.0) } else { (ui.prefs.sidebar_width + GAP, GAP) };
+    let (sw, _) = ui.effective_split_widths();
+    let (w, pt) = if rail { (RAIL_W, 0.0) } else { (sw + GAP, GAP) };
     col().key("sidebar").w(w).h_full().pt(pt).pb(GAP).pl(GAP).child(s)
 }
 
@@ -4940,16 +5579,61 @@ fn sidebar_edge() -> El {
         .on_drag(|ui: &mut Ui, d: &mut Drag, tx: &mut Tx| {
             tx.instant();
             match d.phase {
-                Phase::Down => d.data = ui.sidebar_extent(),
+                Phase::Down => {
+                    ui.resizing_split = true;
+                    d.data = ui.sidebar_extent();
+                }
                 Phase::Move => ui.resize_sidebar(d.data + d.dx),
-                Phase::Up if d.cancelled() => ui.prefs = ui.shared.config(),
-                Phase::Up => ui.save_sidebar(tx),
+                Phase::Up if d.cancelled() => {
+                    ui.resizing_split = false;
+                    ui.prefs = ui.shared.config();
+                }
+                Phase::Up => {
+                    ui.resizing_split = false;
+                    ui.save_sidebar(tx);
+                }
             }
         })
         .on_double_press_tx(|ui: &mut Ui, tx: &mut Tx| {
             tx.instant();
             (ui.prefs.sidebar, ui.prefs.sidebar_width) = (true, SIDEBAR_WIDTH);
             ui.save_sidebar(tx);
+        })
+}
+
+/// The gap between the page and the assistant chat panel: drag to resize, double-click to reset.
+/// Stays in the gap so WebKit doesn't swallow pointer drags over the page.
+fn panel_edge() -> El {
+    el().key("p-edge")
+        .w(GAP)
+        .h_full()
+        .role("separator")
+        .label(tr("panel.width"))
+        .help(tr("panel.resize_help"))
+        .cursor(Cursor::ResizeColumn)
+        .no_window_drag()
+        .on_drag(|ui: &mut Ui, d: &mut Drag, tx: &mut Tx| {
+            tx.instant();
+            match d.phase {
+                Phase::Down => {
+                    ui.resizing_split = true;
+                    d.data = ui.prefs.panel_width;
+                }
+                Phase::Move => ui.resize_panel(d.data - d.dx),
+                Phase::Up if d.cancelled() => {
+                    ui.resizing_split = false;
+                    ui.prefs = ui.shared.config();
+                }
+                Phase::Up => {
+                    ui.resizing_split = false;
+                    ui.save_panel(tx);
+                }
+            }
+        })
+        .on_double_press_tx(|ui: &mut Ui, tx: &mut Tx| {
+            tx.instant();
+            ui.prefs.panel_width = PANEL_WIDTH;
+            ui.save_panel(tx);
         })
 }
 
@@ -5038,11 +5722,9 @@ fn append_persona_sidebar_items(ui: &Ui, t: &Theme, persona_id: &str, mut list: 
             let key = format!("sgroup-{gi}");
             let tip = tr_with("group.open_help", &[("name", &g.name), ("n", &count)]);
             let chev = if g.collapsed { &icons::EXPAND } else { &icons::CHEVRON_DOWN };
+            let renaming = ui.is_renaming_group(&g.persona, &g.name);
             let mut header = row()
                 .key(key)
-                .role("button")
-                .label(tip.clone())
-                .help(tip)
                 .h(30.0)
                 .w_full()
                 .radius(8.0)
@@ -5050,42 +5732,51 @@ fn append_persona_sidebar_items(ui: &Ui, t: &Theme, persona_id: &str, mut list: 
                 .pr(8.0)
                 .gap(6.0)
                 .center_y()
-                .hover(t.hover)
-                .press(t.press)
-                .hover_group()
                 .no_window_drag()
-                .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
-                .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
-                .child(el().w(14.0).center().child(glyph(chev, 11.0, t.text2)))
-                .child(text(g.name.clone()).font(font(size::BODY, 500.0)).color(t.text).truncate().grow(1.0));
-            if g.collapsed && contains_active {
-                header = header.fill(t.tab_active);
-            }
-            if g.collapsed {
+                .child(el().key("g-chev").w(14.0).center().child(glyph(chev, 11.0, t.text2)));
+            if renaming {
+                header = header.child(group_rename_input(ui, t, false));
+            } else {
+                header = header
+                    .role("button")
+                    .label(tip.clone())
+                    .help(tip)
+                    .hover(t.hover)
+                    .press(t.press)
+                    .hover_group()
+                    .on_press(move |ui: &mut Ui| ui.toggle_group_collapsed(&persona, &gname))
+                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                    .child(text(g.name.clone()).key("g-name").font(font(size::BODY, 500.0)).color(t.text).truncate().grow(1.0));
+                if g.collapsed && contains_active {
+                    header = header.fill(t.tab_active);
+                }
+                if g.collapsed {
+                    header = header.child(
+                        el().key("g-count")
+                            .px(6.0)
+                            .h(18.0)
+                            .radius(9.0)
+                            .fill(t.hover)
+                            .center()
+                            .child(text(format!("{count}")).font(font(size::CAPTION, 500.0)).color(t.text2)),
+                    );
+                }
                 header = header.child(
-                    el().px(6.0)
-                        .h(18.0)
-                        .radius(9.0)
-                        .fill(t.hover)
+                    el().key("gx")
+                        .role("button")
+                        .label(tr("group.close"))
+                        .help(tr("group.close"))
+                        .size(20.0, 20.0)
+                        .radius(5.0)
                         .center()
-                        .child(text(format!("{count}")).font(font(size::CAPTION, 500.0)).color(t.text2)),
+                        .group_opacity(0.0, 1.0)
+                        .hover(t.press)
+                        .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                            ui.close_group(&p_close, &n_close, tx);
+                        })
+                        .child(glyph(&icons::CLOSE, 11.0, t.text2)),
                 );
             }
-            header = header.child(
-                el().key("gx")
-                    .role("button")
-                    .label(tr("group.close"))
-                    .help(tr("group.close"))
-                    .size(20.0, 20.0)
-                    .radius(5.0)
-                    .center()
-                    .group_opacity(0.0, 1.0)
-                    .hover(t.press)
-                    .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
-                        ui.close_group(&p_close, &n_close, tx);
-                    })
-                    .child(glyph(&icons::CLOSE, 11.0, t.text2)),
-            );
             list = list.child(header);
             if !g.collapsed {
                 for (i, tab) in members {
@@ -5098,35 +5789,52 @@ fn append_persona_sidebar_items(ui: &Ui, t: &Theme, persona_id: &str, mut list: 
             let (p_menu, n_menu) = (persona.clone(), gname.clone());
             let key = format!("sgroup-{gi}");
             let tip = tr_with("group.closed_help", &[("name", &g.name), ("n", &count)]);
-            let closed = row()
-                .key(key)
-                .role("button")
-                .label(tip.clone())
-                .help(tip)
-                .h(30.0)
-                .w_full()
-                .radius(8.0)
-                .pl(8.0)
-                .pr(8.0)
-                .gap(6.0)
-                .center_y()
-                .hover(t.hover)
-                .press(t.press)
-                .no_window_drag()
-                .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
-                    let _ = ui.open_group(&persona, &gname, tx);
-                })
-                .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
-                .child(el().w(14.0).center().child(glyph(&icons::EXPAND, 11.0, t.text2)))
-                .child(text(g.name.clone()).font(font(size::BODY, 400.0)).color(t.text2).truncate().grow(1.0))
-                .child(
-                    el().px(6.0)
-                        .h(18.0)
-                        .radius(9.0)
-                        .fill(t.hover)
-                        .center()
-                        .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2)),
-                );
+            let renaming = ui.is_renaming_group(&g.persona, &g.name);
+            let closed = if renaming {
+                row()
+                    .key(key)
+                    .h(30.0)
+                    .w_full()
+                    .radius(8.0)
+                    .pl(8.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .no_window_drag()
+                    .child(el().key("g-chev").w(14.0).center().child(glyph(&icons::EXPAND, 11.0, t.text2)))
+                    .child(group_rename_input(ui, t, false))
+            } else {
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(tip.clone())
+                    .help(tip)
+                    .h(30.0)
+                    .w_full()
+                    .radius(8.0)
+                    .pl(8.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .hover(t.hover)
+                    .press(t.press)
+                    .no_window_drag()
+                    .on_press_tx(move |ui: &mut Ui, tx: &mut Tx| {
+                        let _ = ui.open_group(&persona, &gname, tx);
+                    })
+                    .on_secondary_press(move |ui: &mut Ui, at, tx: &mut Tx| group_menu(ui, at, &p_menu, &n_menu, tx))
+                    .child(el().key("g-chev").w(14.0).center().child(glyph(&icons::EXPAND, 11.0, t.text2)))
+                    .child(text(g.name.clone()).key("g-name").font(font(size::BODY, 400.0)).color(t.text2).truncate().grow(1.0))
+                    .child(
+                        el().key("g-count")
+                            .px(6.0)
+                            .h(18.0)
+                            .radius(9.0)
+                            .fill(t.hover)
+                            .center()
+                            .child(text(format!("({count})")).font(font(size::CAPTION, 500.0)).color(t.text2)),
+                    )
+            };
             list = list.child(closed);
         }
     }
@@ -5371,29 +6079,37 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         .gap(4.0)
         .center_y()
         .child(
-            text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
-                .key("ask")
-                .label(tr("panel.ask_label"))
+            col()
+                .key("ask-scroll")
                 .grow(1.0)
-                .py(4.0)
+                .min_w(0.0)
                 .max_h(120.0)
-                .color(t.text)
-                .placeholder(tr("panel.ask_placeholder"), t.text2)
-                .on_edit(|ui: &mut Ui| &mut ui.composer)
-                // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
-                .on_focus_change(|ui: &mut Ui, focused, _| {
-                    ui.composer_focus = focused;
-                    if focused {
-                        web::focus_chrome();
-                    }
-                })
-                .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
-                    if ev.key == Key::Enter && !ev.mods.shift {
-                        ui.submit(tx);
-                        return true;
-                    }
-                    false
-                }),
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    text_input(&ui.composer, font(13.0, 400.0).lh(20.0))
+                        .key("ask")
+                        .label(tr("panel.ask_label"))
+                        .w_full()
+                        .min_w(0.0)
+                        .py(4.0)
+                        .color(t.text)
+                        .placeholder(tr("panel.ask_placeholder"), t.text2)
+                        .on_edit(|ui: &mut Ui| &mut ui.composer)
+                        // However it got focus (a click, Tab, VoiceOver), the keys must leave the page.
+                        .on_focus_change(|ui: &mut Ui, focused, _| {
+                            ui.composer_focus = focused;
+                            if focused {
+                                web::focus_chrome();
+                            }
+                        })
+                        .on_input_key(|ui: &mut Ui, ev: &KeyEvent, tx: &mut Tx| {
+                            if ev.key == Key::Enter && !ev.mods.shift {
+                                ui.submit(tx);
+                                return true;
+                            }
+                            false
+                        }),
+                ),
         )
         .child(mic_button(ui, t, "pmic", 28.0))
         .child(
@@ -5418,7 +6134,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         .child(head)
         .child(scroller)
         .child(col().key("p-foot").w_full().px(10.0).pt(6.0).pb(8.0).gap(6.0).child(composer).child(label(hint, size::CAPTION, t.text2).align(Align::Center).w_full()));
-    col().key("panel").w(PANEL_W + GAP).h_full().padding(GAP).child(s)
+    let (_, w) = ui.effective_split_widths();
+    col().key("panel").w(w + GAP).h_full().pt(GAP).pb(GAP).pr(GAP).child(s)
 }
 
 fn empty_state(ui: &Ui, t: &Theme) -> El {
@@ -5611,6 +6328,14 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.layout = "side".into();
         ui.prefs.sidebar = true;
         ui.prefs.sidebar_width = 380.0;
+    }),
+    ("panel-resized", |ui| {
+        demo_tabs(ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        ui.prefs.panel = true;
+        ui.prefs.panel_width = 440.0;
+        demo_log(ui);
     }),
     ("top-sidebar", |ui| {
         demo_tabs(ui);
@@ -6776,7 +7501,7 @@ mod tests {
             ui.login_submitted(tab_id, "https://github.com".into(), "ana@acme.com".into(), "wrong".into(), false, tx);
             ui.page_load(tab_id, "https://github.com/login?error=1".into(), false, tx);
             ui.page_load(tab_id, "https://github.com/login?error=1".into(), true, tx);
-            ui.page_info(tab_id, String::new(), String::new(), true, true, false, tx);
+            ui.page_info(tab_id, String::new(), String::new(), String::new(), true, true, false, tx);
         });
         r.frame(0.5);
         assert!(r.state.tabs[r.state.active].pending_login.is_none(), "failed sign-in clears pending");
@@ -6790,7 +7515,7 @@ mod tests {
             ui.page_load(tab_id, "https://github.com/settings/security".into(), false, tx);
             ui.page_load(tab_id, "https://github.com/settings/security".into(), true, tx);
             // Reloaded empty WITH a visible error/alert (pw_invalid=true) drops pending and offers nothing.
-            ui.page_info(tab_id, String::new(), String::new(), true, true, true, tx);
+            ui.page_info(tab_id, String::new(), String::new(), String::new(), true, true, true, tx);
             assert!(ui.tabs[ui.active].pending_login.is_none());
             assert!(ui.tabs[ui.active].save_offer.is_none());
 
@@ -6809,7 +7534,7 @@ mod tests {
             ui.show_save_offer(tab_id, pending, "ana@acme.com".into(), "https://github.com".into(), vault::KEYCHAIN_ID.into(), true, tx);
             assert!(ui.tabs[ui.active].save_offer.is_some(), "password-change banner shows over a cleared change form");
             // Follow-up page_info seeing the cleared form does not dismiss the password-change banner.
-            ui.page_info(tab_id, String::new(), String::new(), true, true, false, tx);
+            ui.page_info(tab_id, String::new(), String::new(), String::new(), true, true, false, tx);
             assert!(ui.tabs[ui.active].save_offer.is_some(), "follow-up page_info keeps password-change banner");
             ui.tabs[ui.active].save_offer = None;
         });
@@ -7522,5 +8247,283 @@ mod tests {
         assert_eq!(super::host_of("file:///Users/israel/Downloads/interactive_mega_form_english.html"), "interactive_mega_form_english.html");
         assert_eq!(super::host_of("file:///tmp/my%20form.html"), "my form.html");
         assert_eq!(super::host_of("https://www.example.com/path"), "example.com");
+    }
+
+    #[test]
+    fn context_menu_creates_new_group_renames_inline_and_opens_tab_in_group() {
+        crate::i18n::apply("en");
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        (ui.prefs.layout, ui.prefs.sidebar) = ("top".into(), false);
+        ui.tabs = vec![
+            Tab { id: 1, persona: crate::persona::DEFAULT_ID.into(), url: "https://x.com/home".into(), title: "X".into(), zoom: 1.0, ..Tab::default() },
+            Tab { id: 2, persona: crate::persona::DEFAULT_ID.into(), url: "https://bitbucket.org/".into(), title: "Bitbucket".into(), zoom: 1.0, ..Tab::default() },
+        ];
+        ui.next_id = 3;
+        let mut r = rt(ui);
+
+        // With 0 groups, right-clicking a tab offers "Add to New Group" directly.
+        let (x, y) = r.find("tab1").unwrap();
+        r.secondary_down(x, y);
+        r.secondary_up(x, y);
+        r.frame(0.1);
+        let menu = r.popup_menu().expect("tab context menu opens");
+        assert!(menu.find("new-group").is_some(), "offers Add to New Group when no groups exist");
+        r.resolve_popup(Some("new-group")).unwrap();
+        r.frame(0.1);
+
+        assert_eq!(r.state.groups.len(), 1);
+        assert_eq!(r.state.groups[0].name, "Group");
+        assert_eq!(r.state.tabs[0].group.as_deref(), Some("Group"));
+        assert!(r.state.is_renaming_group(crate::persona::DEFAULT_ID, "Group"));
+        assert!(r.find("group-rename").is_some(), "inline rename input renders in top strip");
+
+        // Commit a custom name via rename editor.
+        r.state.group_rename_edit = TextEdit::new("Research");
+        r.update(|ui, tx| ui.commit_rename_group(tx));
+        r.frame(0.1);
+        assert!(r.state.group_rename.is_none());
+        assert_eq!(r.state.groups[0].name, "Research");
+        assert_eq!(r.state.tabs[0].group.as_deref(), Some("Research"));
+
+        // With an existing group, right-clicking another tab offers "Add to Group" submenu containing
+        // both "New Group" and the existing group ("Research").
+        let (x2, y2) = r.find("tab2").unwrap();
+        r.secondary_down(x2, y2);
+        r.secondary_up(x2, y2);
+        r.frame(0.1);
+        let menu = r.popup_menu().expect("tab context menu opens with submenu");
+        assert!(menu.find("new-group").is_some() && menu.find("add:0").is_some());
+        r.resolve_popup(Some("add:0")).unwrap();
+        r.frame(0.1);
+        assert_eq!(r.state.tabs.iter().find(|t| t.id == 2).unwrap().group.as_deref(), Some("Research"));
+
+        // Right-clicking the group capsule offers "New Tab in Group" and "Rename Group".
+        let (gx, gy) = r.find("tghead-0").unwrap();
+        r.secondary_down(gx, gy);
+        r.secondary_up(gx, gy);
+        r.frame(0.1);
+        let gmenu = r.popup_menu().expect("group context menu opens");
+        assert!(gmenu.find("new-tab").is_some() && gmenu.find("rename").is_some());
+        r.resolve_popup(Some("new-tab")).unwrap();
+        r.frame(0.1);
+        assert_eq!(r.state.tabs.len(), 3);
+        assert_eq!(r.state.tabs[r.state.active].group.as_deref(), Some("Research"));
+
+        // Renaming from group context menu and cancelling leaves the name untouched; duplicate names
+        // are rejected.
+        let (gx, gy) = r.find("tghead-0").unwrap();
+        r.secondary_down(gx, gy);
+        r.secondary_up(gx, gy);
+        r.frame(0.1);
+        r.resolve_popup(Some("rename")).unwrap();
+        r.frame(0.1);
+        assert!(r.find("group-rename").is_some());
+        r.state.group_rename_edit = TextEdit::new("Temporary");
+        r.update(|ui, tx| ui.cancel_rename_group(tx));
+        assert_eq!(r.state.groups[0].name, "Research");
+
+        // In collapsed rail mode, starting rename expands the sidebar so the input is visible.
+        (r.state.prefs.layout, r.state.prefs.sidebar) = ("side".into(), false);
+        *r.state.shared.config.lock().unwrap() = r.state.prefs.clone();
+        r.update(|ui, tx| ui.start_rename_group(crate::persona::DEFAULT_ID, "Research", tx));
+        r.frame(0.1);
+        assert!(r.state.prefs.sidebar, "rail expands sidebar to show inline rename");
+        assert!(r.find("group-rename").is_some());
+        r.update(|ui, tx| ui.cancel_rename_group(tx));
+    }
+
+    #[test]
+    fn a_long_url_stays_inside_the_address_field() {
+        let mut ui = Ui::headless();
+        ui.tabs[0].url = "https://gemini.google.com/share/a07619f6a3dbbd3a36dd7e72bbef3af2?skid=4e31f98b-791a-4182-b35b-363338c47d82&extra=very-long-query-string-that-would-overflow-a-single-line-input".into();
+        let mut r = rt(ui);
+        r.update(|ui, tx| ui.focus_address(tx));
+        r.frame(0.1);
+        let field = rect(&r, "addr");
+        let input = rect(&r, "url");
+        assert!(
+            input[0] + input[2] <= field[0] + field[2] + 0.5,
+            "url input {input:?} overflows address field {field:?}"
+        );
+    }
+
+    #[test]
+    fn favicons_update_on_origin_change_reject_stale_callbacks_and_restore_from_library() {
+        let mut ui = Ui::headless();
+        ui.allow_headless_tabs = true;
+        let persona = crate::persona::DEFAULT_ID.to_owned();
+        ui.shared
+            .library
+            .lock()
+            .unwrap()
+            .get(&persona)
+            .set_icon("https://x.com/home", "https://abs.twimg.com/responsive-web/client-web/icon-ios.png");
+        ui.shared
+            .library
+            .lock()
+            .unwrap()
+            .get(&persona)
+            .set_icon("https://bitbucket.org/team/repo", "https://cdn.bitbucket.test/apple-touch-icon.png");
+
+        ui.tabs = vec![Tab {
+            id: 1,
+            persona: persona.clone(),
+            url: "https://www.google.com/search?q=x".into(),
+            title: "Google".into(),
+            icon: "https://www.gstatic.com/images/branding/searchlogo/ico/favicon.ico".into(),
+            loaded: true,
+            zoom: 1.0,
+            ..Tab::default()
+        }];
+        let mut r = rt(ui);
+
+        // Navigating to x.com immediately replaces Google's icon on commit (`finished = false`),
+        // before `didFinishNavigation` even fires.
+        r.update(|ui, tx| ui.page_load(1, "https://x.com/home".into(), false, tx));
+        assert_eq!(
+            r.state.tabs[0].icon,
+            "https://abs.twimg.com/responsive-web/client-web/icon-ios.png",
+            "cross-origin navigation drops stale Google icon immediately"
+        );
+
+        // A delayed `page_info` callback from Google (stale origin) must NOT overwrite x.com's icon.
+        r.update(|ui, tx| {
+            ui.page_info(
+                1,
+                "https://www.google.com/search?q=x".into(),
+                "https://www.gstatic.com/images/branding/searchlogo/ico/favicon.ico".into(),
+                String::new(),
+                false,
+                false,
+                false,
+                tx,
+            )
+        });
+        assert_eq!(
+            r.state.tabs[0].icon,
+            "https://abs.twimg.com/responsive-web/client-web/icon-ios.png",
+            "stale page_info from previous origin is ignored"
+        );
+
+        // A real `page_info` from x.com updates the icon cleanly.
+        r.update(|ui, tx| {
+            ui.page_info(
+                1,
+                "https://x.com/home".into(),
+                "https://abs.twimg.com/favicons/twitter.3.ico".into(),
+                "https://abs.twimg.com/responsive-web/client-web/icon-ios.png".into(),
+                false,
+                false,
+                false,
+                tx,
+            )
+        });
+        assert_eq!(r.state.tabs[0].icon, "https://abs.twimg.com/favicons/twitter.3.ico");
+
+        // Returning to Start Page clears the icon.
+        r.update(|ui, tx| ui.page_load(1, START.into(), false, tx));
+        assert!(r.state.tabs[0].icon.is_empty(), "start page clears tab icon");
+
+        // Restoring an unpinned tab without a saved icon (like Bitbucket) populates from library.
+        let mut restored = Ui::headless();
+        restored
+            .shared
+            .library
+            .lock()
+            .unwrap()
+            .get(&persona)
+            .set_icon("https://bitbucket.org/team/repo", "https://cdn.bitbucket.test/apple-touch-icon.png");
+        restored.tabs.clear();
+        restored.restore_tabs(
+            vec![session::RestoredTab {
+                persona: persona.clone(),
+                pinned: false,
+                group: None,
+                url: "https://bitbucket.org/team/repo".into(),
+                home_url: String::new(),
+                title: "Repo".into(),
+                icon: String::new(),
+            }],
+            0,
+        );
+        assert_eq!(restored.tabs[0].icon, "https://cdn.bitbucket.test/apple-touch-icon.png");
+
+        // Data-URI raster PNG decodes cleanly; inline SVG data-URI is rejected as non-raster.
+        let tiny_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        assert!(is_fetchable_icon(tiny_png));
+        assert!(decode_data_icon(tiny_png).is_some());
+        assert!(!is_fetchable_icon("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="));
+    }
+
+    #[test]
+    fn dragging_the_assistant_panel_edge_resizes_clamps_resets_and_never_jitters() {
+        let mut r = with_config(|c| {
+            c.layout = "side".into();
+            c.sidebar = true;
+            c.panel = true;
+        });
+        assert_eq!(rect(&r, "p-sheet")[2], PANEL_WIDTH);
+        assert!(r.find("p-edge").is_some(), "assistant panel has a drag edge");
+
+        // Trigger a concurrent animation (loading pulse) during drag to prove resize stays jitter-free.
+        r.state.tabs[0].line.start(Some((true, 0.35)));
+        let e = rect(&r, "p-edge");
+        let (x0, y) = (e[0] + e[2] / 2.0, e[1] + e[3] / 2.0);
+        r.pointer_down(x0, y);
+        r.frame(1.0 / 60.0);
+        assert!(r.state.resizing_split);
+
+        // Drag left in 10px steps (widening the panel): every step must increase panel width
+        // monotonically with zero backward bounce or fractional drift.
+        let mut prev_w = rect(&r, "p-sheet")[2];
+        for step in 1..=8 {
+            r.pointer_move(x0 - step as f32 * 10.0, y);
+            r.frame(1.0 / 60.0);
+            let w = rect(&r, "p-sheet")[2];
+            assert!(w >= prev_w, "panel width regressed on step {step}: {prev_w} -> {w}");
+            assert!((w - w.round()).abs() < 0.01, "panel width should snap cleanly, got {w}");
+            assert_eq!(r.state.shared.config().panel_width, PANEL_WIDTH, "nothing is saved mid-drag");
+            prev_w = w;
+        }
+        assert_eq!(prev_w, PANEL_WIDTH + 80.0);
+
+        // Release saves once and clears resizing_split.
+        r.pointer_up(x0 - 80.0, y);
+        r.frame(1.0 / 60.0);
+        assert!(!r.state.resizing_split);
+        assert_eq!((r.state.prefs.panel_width, r.state.shared.config().panel_width), (PANEL_WIDTH + 80.0, PANEL_WIDTH + 80.0));
+
+        // Double-click resets back to default PANEL_WIDTH.
+        let e2 = rect(&r, "p-edge");
+        let (x2, y2) = (e2[0] + e2[2] / 2.0, e2[1] + e2[3] / 2.0);
+        r.pointer_down(x2, y2);
+        r.pointer_up(x2, y2);
+        r.frame(0.05);
+        r.pointer_down(x2, y2);
+        r.pointer_up(x2, y2);
+        r.frame(0.05);
+        assert_eq!((r.state.prefs.panel_width, rect(&r, "p-sheet")[2]), (PANEL_WIDTH, PANEL_WIDTH));
+    }
+
+    #[test]
+    fn narrow_window_with_sidebar_and_panel_keeps_every_region_in_bounds() {
+        let mut ui = Ui::headless();
+        demo_tabs(&mut ui);
+        ui.prefs.layout = "side".into();
+        ui.prefs.sidebar = true;
+        ui.prefs.sidebar_width = SIDEBAR_MAX;
+        ui.prefs.panel = true;
+        ui.prefs.panel_width = PANEL_MAX;
+        let mut r = rune::Runtime::new(ui, view, (860.0, 620.0), rune::Env::new(true, 1.0));
+        r.frame(0.0);
+        r.frame(0.05);
+        let sheet = rect(&r, "sheet");
+        let content = rect(&r, "content");
+        let psheet = rect(&r, "p-sheet");
+        assert!(content[2] >= 200.0, "page keeps usable width on narrow window: {content:?}");
+        assert!(sheet[0] + sheet[2] < content[0], "sidebar never overlaps page");
+        assert!(content[0] + content[2] < psheet[0], "page never overlaps assistant panel");
+        assert!(psheet[0] + psheet[2] <= 860.0 + 0.5, "assistant panel stays inside window: {psheet:?}");
     }
 }

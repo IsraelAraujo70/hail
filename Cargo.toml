@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/rune-bombadil"]
+
 [package]
 name = "voice-browser"
 version = "0.1.0"
@@ -44,6 +47,9 @@ objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSDictionary", "NSKeyValueObserving", "NSSet", "NSString", "NSURL", "NSUUID"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKFrameInfo", "WKNavigation", "WKSecurityOrigin", "WKUIDelegate", "WKWebView", "WKWebsiteDataStore"] }
+
+[dev-dependencies]
+rune-bombadil = { path = "crates/rune-bombadil" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # tests/media_webkit.rs puts its page in an on-screen window, as the app does.
