@@ -6488,7 +6488,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     let mut log = col().key("log").w_full().gap(10.0).px(16.0).pt(12.0).pb(10.0);
     if is_empty {
         let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
-        log = log.grow(1.0).child(empty_state(ui, on_start, is_hearing, t));
+        log = log.grow(1.0).child(empty_state(ui, on_start, is_hearing, narrow, t));
     } else {
         let live_tail = if ui.busy {
             Some((ui.live_status.as_str(), ui.working_started, ui.stopping))
@@ -6582,7 +6582,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| ui.cycle_tts_speed())
             .child(text(speed_label).font(font(11.0, 500.0)).color(t.text))
             .child(glyph(&icons::CHEVRON_DOWN, 10.5, speed_chev_ink));
-        let speed_slot = row().w(if narrow { 48.0 } else { 56.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
+        let speed_slot = row().w(if narrow { 50.0 } else { 62.0 }).center_y().child(el().grow(1.0)).child(speed_btn);
 
         // Matched 12.5px Square stop icon matching Pause in optical size and secondary tone.
         let stop_speak = el()
@@ -6863,8 +6863,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         let (ic, fg) = match look {
             MicLook::Off => (&icons::MIC_OFF, t.text3),
             MicLook::Error => (&icons::MIC_OFF, stop_ink),
-            _ => (&icons::MIC, aa_muted),
+            _ => (&icons::MIC, bar_icon_ink),
         };
+        // Subtle circular resting surface keeps voice discoverable as a first-class input alongside typing.
+        let mic_rest_fill = if t.dark { Rgba(255, 255, 255, 0.06).color() } else { Rgba(0, 0, 0, 0.05).color() };
         let b = el()
             .key("pmic")
             .role("button")
@@ -6873,6 +6875,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .size(if narrow { 26.0 } else { 28.0 }, if narrow { 26.0 } else { 28.0 })
             .radius(14.0)
             .center()
+            .fill(mic_rest_fill)
             .hover(t.hover)
             .press(t.press)
             .child(glyph(ic, 15.0, fg));
@@ -7118,14 +7121,14 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         } else if t.dark {
             Rgba(33, 33, 37, 1.0).color()
         } else {
-            Rgba(242, 243, 246, 1.0).color()
+            Rgba(236, 238, 243, 1.0).color()
         };
         let drawer_edge = if is_warning {
             if t.dark { Rgba(251, 191, 36, 0.30).color() } else { Rgba(217, 119, 6, 0.30).color() }
         } else if t.dark {
             Rgba(255, 255, 255, 0.11).color()
         } else {
-            Rgba(0, 0, 0, 0.13).color()
+            Rgba(0, 0, 0, 0.15).color()
         };
         let mut drawer = col()
             .key("banner-drawer")
@@ -7146,7 +7149,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // restoring idle voice shortcut discoverability ("Hold ⌥Space to talk" / "Hold Alt+Space to talk").
     let key = panel_hotkey_label(&ui.prefs.hotkey);
     let footer_hint = if is_hearing {
-        tr_with("panel.hint_listening", &[("key", &key)])
+        if narrow {
+            tr("panel.hint_listening_narrow").to_owned()
+        } else {
+            tr_with("panel.hint_listening", &[("key", &key)])
+        }
     } else if ui.tts_speaking {
         tr("panel.hint_esc_silence").to_owned()
     } else if ui.busy && can_send {
@@ -7184,7 +7191,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     col().key("panel").w(panel_w + GAP).h_full().pt(GAP).pb(GAP).pr(GAP).child(s)
 }
 
-fn empty_state(ui: &Ui, on_start: bool, dimmed: bool, t: &Theme) -> El {
+fn empty_state(ui: &Ui, on_start: bool, dimmed: bool, narrow: bool, t: &Theme) -> El {
     let title_ink = if dimmed { t.text2 } else { t.text };
     let body_ink = if dimmed { t.text3 } else { t.text2 };
     let chip_ink = if dimmed { t.text3 } else { t.text };
@@ -7204,20 +7211,34 @@ fn empty_state(ui: &Ui, on_start: bool, dimmed: bool, t: &Theme) -> El {
             .on_press(move |ui: &mut Ui| crate::request(&ui.shared, s, false))
             .child(label(s, size::SMALL, chip_ink))
     };
+    // Stack starter chips vertically at narrow widths (<292px) so they stay strictly inside the
+    // panel's 16px horizontal content margins and never crowd or overflow the edges.
     let chips = if on_start {
-        col().key("chips")
-            .pt(4.0)
-            .gap(6.0)
-            .items_center()
-            .child(row().gap(6.0).child(chip("hacker-news", tr("start.chip_hacker_news"))).child(chip("youtube", tr("start.chip_youtube"))))
-            .child(chip("flights", tr("start.chip_flights")))
+        let mut c = col().key("chips").pt(4.0).gap(6.0).items_center();
+        if narrow {
+            c = c
+                .child(chip("hacker-news", tr("start.chip_hacker_news")))
+                .child(chip("youtube", tr("start.chip_youtube")))
+                .child(chip("flights", tr("start.chip_flights")));
+        } else {
+            c = c
+                .child(row().gap(6.0).child(chip("hacker-news", tr("start.chip_hacker_news"))).child(chip("youtube", tr("start.chip_youtube"))))
+                .child(chip("flights", tr("start.chip_flights")));
+        }
+        c
     } else {
-        col().key("chips")
-            .pt(4.0)
-            .gap(6.0)
-            .items_center()
-            .child(row().gap(6.0).child(chip("summarize", tr("empty.chip_summarize"))).child(chip("form", tr("empty.chip_form"))))
-            .child(chip("links", tr("empty.chip_links")))
+        let mut c = col().key("chips").pt(4.0).gap(6.0).items_center();
+        if narrow {
+            c = c
+                .child(chip("summarize", tr("empty.chip_summarize")))
+                .child(chip("form", tr("empty.chip_form")))
+                .child(chip("links", tr("empty.chip_links")));
+        } else {
+            c = c
+                .child(row().gap(6.0).child(chip("summarize", tr("empty.chip_summarize"))).child(chip("form", tr("empty.chip_form"))))
+                .child(chip("links", tr("empty.chip_links")));
+        }
+        c
     };
     col()
         .key("empty")
@@ -7319,9 +7340,9 @@ fn work_step_row(t: &Theme, e: &Entry, nested: bool) -> El {
         }
         _ => (step_icon(&e.text), t.text2, format_step_text(&e.text)),
     };
-    // Calm secondary hierarchy for targets so the final assistant reply stays the strongest visual anchor.
-    let target_ink = if t.dark { Rgba(255, 255, 255, 0.80).color() } else { Rgba(0, 0, 0, 0.78).color() };
-    let verb_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.56).color() };
+    // Calm secondary hierarchy for completed targets so the live active step and final reply anchor attention.
+    let target_ink = if t.dark { Rgba(255, 255, 255, 0.74).color() } else { Rgba(0, 0, 0, 0.74).color() };
+    let verb_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.62).color() };
     let content = if let Some((verb, target)) = split_verb_target(&body) {
         if let Some((field, value)) = target.split_once(": ")
             && !field.is_empty()
@@ -7404,7 +7425,7 @@ fn work_group_el(
     } else if is_paused_tail {
         el().size(13.0, 13.0).center().child(glyph(&icons::PAUSE, 11.0, aa_muted))
     } else if is_redirected {
-        el().size(13.0, 13.0).center().child(glyph(&icons::STOP, 8.5, aa_muted))
+        el().size(13.0, 13.0).center().child(glyph(&icons::REDIRECT, 11.5, aa_muted))
     } else {
         el().size(13.0, 13.0).center().child(glyph(&icons::TICK, 12.5, aa_muted))
     };
@@ -7434,9 +7455,10 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Keep the concise summary visible in BOTH collapsed and expanded states on non-live groups
-    // so expanding a completed group never erases its summary.
+    // Show concise summary on collapsed groups (and paused peek groups), omitting redundant
+    // trailing summary when the full step list is manually expanded right underneath.
     if !is_live_tail
+        && (!expanded || is_paused_tail)
         && let Some(preview) = work_group_summary(steps)
     {
         header = header
@@ -7509,15 +7531,15 @@ fn work_group_el(
 
 fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usize, usize)>, is_last: bool, is_copied: bool) -> El {
     let key = format!("m{}", e.id);
-    // True three-state WCAG AA read-aloud progression (zero hyperlink underline, zero bold jump,
-    // zero horizontal shift):
-    // - already-read prefix (`0..start`): calm muted AA ink
-    // - active sentence (`start..end`): 100% crisp primary ink on a clear soft accent wash
-    // - upcoming unread suffix (`end..len`): ~78% ink (distinctly brighter than read, softer than active)
+    // Clean editorial three-state WCAG AA read-aloud spotlight (zero jagged per-line selection
+    // boxes, zero blue hyperlink underline, zero horizontal layout shift):
+    // - already-read prefix (`0..start`): calm muted AA ink (~52%)
+    // - active sentence (`start..end`): 100% crisp primary ink + medium lift + subtle neutral hairline underline
+    // - upcoming unread suffix (`end..len`): soft ~72% ink (distinct from both read and active)
     let prose = if is_playing {
-        let hl_bg = if t.dark { Rgba(96, 165, 250, 0.21).color() } else { Rgba(37, 99, 235, 0.16).color() };
-        let read_ink = if t.dark { Rgba(255, 255, 255, 0.56).color() } else { Rgba(0, 0, 0, 0.54).color() };
-        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.78).color() } else { Rgba(0, 0, 0, 0.74).color() };
+        let active_line = if t.dark { Rgba(255, 255, 255, 0.30).color() } else { Rgba(0, 0, 0, 0.26).color() };
+        let read_ink = if t.dark { Rgba(255, 255, 255, 0.50).color() } else { Rgba(0, 0, 0, 0.56).color() };
+        let upcoming_ink = if t.dark { Rgba(255, 255, 255, 0.72).color() } else { Rgba(0, 0, 0, 0.72).color() };
         let valid_range = active_range
             .filter(|&(s, end)| s < end && end <= e.text.len() && e.text.is_char_boundary(s) && e.text.is_char_boundary(end))
             .or_else(|| crate::split_sentence_ranges(&e.text).into_iter().next());
@@ -7526,7 +7548,7 @@ fn said_entry(t: &Theme, e: &Entry, is_playing: bool, active_range: Option<(usiz
             if start > 0 {
                 spans.push(Span::new(0, start).color(read_ink));
             }
-            spans.push(Span::new(start, end).color(t.text).bg(hl_bg, 1.5));
+            spans.push(Span::new(start, end).color(t.text).weight(500.0).underline(active_line));
             if end < e.text.len() {
                 spans.push(Span::new(end, e.text.len()).color(upcoming_ink));
             }
@@ -7601,7 +7623,8 @@ fn entry_with_width(t: &Theme, e: &Entry, bubble_max_w: f32) -> El {
             let bubble_edge = if t.dark { t.glass_edge } else { Rgba(0, 0, 0, 0.10).color() };
             let mut body = row().gap(6.0);
             if e.voice {
-                body = body.child(el().pt(3.0).child(glyph(&icons::MIC, 12.0, t.text2)));
+                let mic_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.62).color() };
+                body = body.child(el().pt(3.0).child(glyph(&icons::MIC, 12.0, mic_ink)));
             }
             body = body.child(text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.0)).color(t.text).wrap().shrink());
             let mut bubble = col()
@@ -7627,11 +7650,11 @@ fn entry_with_width(t: &Theme, e: &Entry, bubble_max_w: f32) -> El {
         }
         Role::Said => text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.5)).color(t.text).key(key).wrap().w_full().px(4.0),
         Role::Error => {
-            // Calm T3 Code error card: restrained tint/border, readable primary prose, and a crisp
-            // elevated secondary Try again button in both dark and light modes.
+            // Calm T3 Code error card: restrained tint/border, readable primary prose, and a
+            // translucent surface Try again button harmonizing with the tinted card in dark mode.
             let err_red = if t.dark { Rgba(248, 113, 113, 1.0).color() } else { Rgba(200, 42, 42, 1.0).color() };
-            let btn_fill = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(255, 255, 255, 0.96).color() };
-            let btn_edge = if t.dark { Rgba(255, 255, 255, 0.28).color() } else { Rgba(0, 0, 0, 0.14).color() };
+            let btn_fill = if t.dark { Rgba(255, 255, 255, 0.10).color() } else { Rgba(255, 255, 255, 0.96).color() };
+            let btn_edge = if t.dark { Rgba(255, 255, 255, 0.20).color() } else { Rgba(0, 0, 0, 0.14).color() };
             let btn_fg = if t.dark { Color::WHITE } else { t.text };
             let retry_btn = row()
                 .key(format!("m{}-retry", e.id))
