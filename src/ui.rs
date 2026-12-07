@@ -5565,6 +5565,11 @@ fn demo_load(ui: &mut Ui, p: f64) {
 
 pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("tabs", demo_tabs),
+    // A file on its way: the Downloads button fills with the accent.
+    ("downloading", |ui| {
+        demo_tabs(ui);
+        ui.shared.downloads.lock().unwrap().start("https://example.com/talk.mp4", "/tmp/talk.mp4");
+    }),
     // The load line part way, and full (it fades from there).
     ("loading", |ui| demo_load(ui, 0.62)),
     ("loaded", |ui| demo_load(ui, 1.0)),

@@ -30,6 +30,10 @@ struct Page {
 struct Web {
     window: Option<rune::WindowHandle>,
     views: Vec<Page>,
+    /// The page of each download in flight. WebKit tells only that page when a download ends, so a
+    /// tab closed mid-download leaves its page hidden in `leaving` until then.
+    downloads: Vec<u64>,
+    leaving: Vec<Page>,
     active: u64,
     /// The page's frame in the window, and its corner radius (12 between floating panels).
     rect: [f32; 4],
@@ -168,10 +172,18 @@ pub fn create(id: u64, url: &str, persona: &crate::persona::Persona, shared: &Ar
             // WebKit saves downloads to ~/Downloads under a free name; the list keeps where each went.
             .with_download_started_handler(move |url, path| {
                 let path = path.display().to_string();
-                a_dl.update(move |ui, tx| ui.download_started(url, path, tx));
+                a_dl.update(move |ui, tx| {
+                    WEB.with(|w| w.borrow_mut().downloads.push(id));
+                    ui.download_started(url, path, tx)
+                });
                 true
             })
-            .with_download_completed_handler(move |url, _, ok| a_dl_end.update(move |ui, tx| ui.download_finished(url, ok, tx)))
+            .with_download_completed_handler(move |url, _, ok| {
+                a_dl_end.update(move |ui, tx| {
+                    ui.download_finished(url, ok, tx);
+                    download_ended(id);
+                })
+            })
             .with_document_title_changed_handler(move |title| a2.update(move |ui, _| ui.page_title(id, title)))
             // Start-page chips are links to vb://command/?q=…: run them instead of navigating. Only the
             // start page may: any other page could otherwise talk to the assistant as the user.
@@ -366,9 +378,27 @@ pub fn remove(id: u64) {
         #[cfg(target_os = "macos")]
         w.media.retain(|(v, _)| *v != id);
         let i = w.views.iter().position(|p| p.id == id)?;
-        Some(w.views.remove(i))
+        let page = w.views.remove(i);
+        if !w.downloads.contains(&id) {
+            return Some(page);
+        }
+        let _ = page.view.set_visible(false);
+        w.leaving.push(page);
+        None
     });
     drop(view);
+}
+
+/// One of page `id`'s downloads ended; a page whose tab already closed goes with its last one.
+fn download_ended(id: u64) {
+    let page = WEB.with(|w| {
+        let mut w = w.borrow_mut();
+        let i = w.downloads.iter().position(|d| *d == id)?;
+        w.downloads.remove(i);
+        let i = w.leaving.iter().position(|p| p.id == id).filter(|_| !w.downloads.contains(&id))?;
+        Some(w.leaving.remove(i))
+    });
+    drop(page);
 }
 
 /// Ends the camera and microphone capture of every page on `page` (an origin, as media.rs keys
