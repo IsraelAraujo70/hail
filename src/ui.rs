@@ -6748,41 +6748,49 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         ));
     }
 
-    // 2b. Tucked crimson Error ComposerBanner (mirrors T3 Code `ComposerBanner` `variant="error"`),
-    //     with symmetrical bottom clearance above the overlap seam, concentric top-right dismiss `×`,
-    //     paired with primary `Try again` / `Retry` pill and `Enter / Esc` keyboard affordance.
-    if let Some((_, err_text)) = &active_error {
-        let err_red = if t.dark { Rgba(248, 113, 113, 1.0).color() } else { Rgba(200, 42, 42, 1.0).color() };
-        let dismiss_ink = if t.dark { Rgba(235, 235, 245, 0.84).color() } else { Rgba(0, 0, 0, 0.72).color() };
-        let dismiss_err = el()
+    // 2b. Calm single-line 32px crimson Error ComposerBanner (exact same geometry & 8% tint weight
+    //     as the amber Paused banner — zero height jump, zero 2-line overflow). The full error
+    //     explanation stays permanently in the conversation timeline (inside the failed WorkLog
+    //     rail or inline for step-0 failures), so dismissing this banner never loses why it failed.
+    if active_error.is_some() {
+        let err_red = if t.dark { Rgba(248, 113, 113, 0.92).color() } else { Rgba(200, 42, 42, 0.94).color() };
+        let dismiss_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.84).color() };
+        let dismiss_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(200, 42, 42, 0.22).color() };
+        let dismiss_err = row()
             .key("error-dismiss")
             .role("button")
             .label(tr("panel.dismiss_error"))
-            .help(tr("panel.dismiss_error"))
-            .size(20.0, 20.0)
-            .mt(-1.5)
+            .help(tr("panel.dismiss_error_help"))
+            .h(22.0)
+            .px(8.5)
             .corners([6.0, 7.5, 6.0, 6.0])
-            .center()
+            .center_y()
+            .fill(dismiss_fill)
+            .border(0.75, dismiss_edge)
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| {
                 ui.dismiss_active_error();
             })
-            .child(glyph(&icons::CLOSE, 13.5, dismiss_ink));
+            .child(text(tr("panel.dismiss_error")).font(font(11.0, 500.0)).color(t.text));
 
         attached_banners.push((
             row()
                 .key("error-banner")
                 .w_full()
-                .min_h(34.0)
-                .pl(9.0)
-                .pr(7.0)
-                .pt(8.0)
-                .pb(13.0)
-                .gap(7.0)
-                .items_start()
-                .child(el().pt(2.0).child(glyph(&icons::WARN, 13.0, err_red)))
-                .child(text(err_text.clone()).font(font(11.5, 450.0).lh(16.5)).color(t.text).wrap().grow(1.0).min_w(0.0))
+                .h(32.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(glyph(&icons::WARN, 12.0, err_red))
+                        .child(text(tr("panel.error_banner_title")).font(font(11.5, 600.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
+                )
                 .child(dismiss_err),
             BannerTone::Error,
         ));
@@ -7236,7 +7244,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 if t.dark { Rgba(46, 39, 28, 1.0).color() } else { Rgba(254, 248, 235, 1.0).color() }
             }
             BannerTone::Error => {
-                if t.dark { Rgba(49, 29, 31, 1.0).color() } else { Rgba(254, 242, 242, 1.0).color() }
+                if t.dark { Rgba(43, 33, 35, 1.0).color() } else { Rgba(254, 244, 244, 1.0).color() }
             }
             BannerTone::Neutral => {
                 if t.dark { Rgba(33, 33, 37, 1.0).color() } else { Rgba(236, 238, 243, 1.0).color() }
@@ -7247,7 +7255,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 if t.dark { Rgba(251, 191, 36, 0.30).color() } else { Rgba(217, 119, 6, 0.30).color() }
             }
             BannerTone::Error => {
-                if t.dark { Rgba(248, 113, 113, 0.34).color() } else { Rgba(220, 38, 38, 0.28).color() }
+                if t.dark { Rgba(248, 113, 113, 0.28).color() } else { Rgba(220, 38, 38, 0.24).color() }
             }
             BannerTone::Neutral => {
                 if t.dark { Rgba(255, 255, 255, 0.11).color() } else { Rgba(0, 0, 0, 0.15).color() }
@@ -7431,8 +7439,13 @@ fn timeline_rows(
                 None
             };
             let failed_reason = failed_entry.map(|e| e.text.as_str());
-            let error_banner_active = failed_entry.is_some_and(|e| docked_error_id == Some(e.id));
             let is_failed = failed_reason.is_some();
+            // Fold the immediately following Role::Error into the failed WorkLog so its reason
+            // lives permanently inside the step rail (never lost on banner dismiss, never duplicated).
+            if is_failed {
+                i += 1;
+            }
+            let is_failed_tail = is_failed && i == entries.len();
             let is_redirected = !is_live_tail
                 && !is_paused_tail
                 && !is_completed
@@ -7455,18 +7468,13 @@ fn timeline_rows(
                     is_completed,
                     is_paused_tail,
                     failed_reason,
-                    error_banner_active,
+                    is_failed_tail,
                     is_redirected,
                 ));
             }
         } else {
             let e = &entries[i];
-            if e.role == Role::Error && docked_error_id == Some(e.id) {
-                // Active failure is docked in the tucked crimson ComposerBanner above the composer
-                // (never duplicated as a floating card in the timeline).
-                i += 1;
-                continue;
-            }
+            let _ = docked_error_id;
             if e.role == Role::Said {
                 let is_playing = tts_speaking && tts_text == e.text;
                 let is_last = last_said_id == Some(e.id);
@@ -7547,7 +7555,7 @@ fn work_group_el(
     is_completed: bool,
     is_paused_tail: bool,
     failed_reason: Option<&str>,
-    error_banner_active: bool,
+    is_failed_tail: bool,
     is_redirected: bool,
 ) -> El {
     let group_id = steps[0].id;
@@ -7562,9 +7570,9 @@ fn work_group_el(
     } else {
         tr_n("panel.steps_count.one", "panel.steps_count.other", step_count)
     };
-    // When paused, peek the last 2 meaningful steps inside the rail so the user immediately sees
-    // where the agent stopped without manually expanding 25 rows.
-    let expanded = manually_expanded || is_live_tail || is_paused_tail;
+    // Auto-peek paused AND failed tail rails so the user immediately sees which step stopped
+    // or failed and keeps the exact error explanation permanently in the timeline.
+    let expanded = manually_expanded || is_live_tail || is_paused_tail || is_failed_tail;
     let chev = if expanded { &icons::CHEVRON_DOWN } else { &icons::EXPAND };
     let done_green = if t.dark { Rgba(52, 211, 153, 1.0).color() } else { Rgba(15, 118, 56, 1.0).color() };
     let fail_red = if t.dark { Rgba(248, 113, 113, 0.88).color() } else { Rgba(200, 42, 42, 0.86).color() };
@@ -7612,15 +7620,14 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // T3 hierarchy: when the docked crimson Error banner explains the failure right below, keep
-    // the WorkLog header concise ("3 steps · Failed") with zero duplicated/truncated copy while
-    // preserving the full failure line inside the rail (and promoting it to the header once dismissed).
+    // Concise header summary: failed runs show "Failed" while expanded (the exact reason sits
+    // right at the bottom of the rail) and show the reason when manually collapsed.
     let fill_count = steps.iter().filter(|e| e.role == Role::Step && is_fill_step(&e.text)).count();
     let preview = if is_live_tail {
         None
     } else if let Some(reason) = failed_reason {
         let trimmed = reason.trim().trim_end_matches('.');
-        Some(if error_banner_active || trimmed.is_empty() {
+        Some(if expanded || trimmed.is_empty() {
             tr("panel.work_failed").to_owned()
         } else {
             trimmed.to_owned()
@@ -7650,13 +7657,14 @@ fn work_group_el(
         let visible_steps: Vec<&Entry> = steps.iter().filter(|e| !is_pause_note(e)).collect();
         let (peek_steps, hidden_count): (Vec<&Entry>, usize) = if manually_expanded {
             (visible_steps.clone(), 0)
-        } else if is_paused_tail && visible_steps.len() > 2 {
-            // Pick the last 2 meaningful non-scroll steps so paused preview never wastes a slot on "Scrolled down".
+        } else if (is_paused_tail && visible_steps.len() > 2) || (is_failed_tail && visible_steps.len() > 3) {
+            let cap = if is_paused_tail { 2 } else { 3 };
+            // Pick the last meaningful non-scroll steps so paused/failed previews never waste a slot on "Scrolled down".
             let mut meaningful: Vec<&Entry> = visible_steps.iter().copied().filter(|e| !is_scroll_step(&e.text)).collect();
-            let chosen = if meaningful.len() >= 2 {
-                meaningful.split_off(meaningful.len() - 2)
+            let chosen = if meaningful.len() >= cap {
+                meaningful.split_off(meaningful.len() - cap)
             } else {
-                visible_steps[visible_steps.len() - 2..].to_vec()
+                visible_steps[visible_steps.len() - cap..].to_vec()
             };
             let hidden = visible_steps.len().saturating_sub(chosen.len());
             (chosen, hidden)
@@ -7765,7 +7773,7 @@ fn said_entry(
 
     // Keep Copy pinned in the first slot so starting/stopping Read aloud NEVER shifts Copy horizontally.
     if is_last || is_playing {
-        let action_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.72).color() };
+        let action_ink = if t.dark { t.text2 } else { Rgba(0, 0, 0, 0.56).color() };
         let copy_text = e.text.clone();
         let entry_id = e.id;
         let copy_label = if is_copied { tr("panel.copied") } else { tr("panel.copy") };
@@ -8088,7 +8096,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.panel = true;
         ui.vad_speaking = true;
         ui.level = 0.032;
-        ui.heard = "Summarize this page".into();
+        ui.heard = "Open the Accounting Month-End form".into();
     }),
     ("panel-error", |ui| {
         demo_logiforms_tab(ui);
@@ -8178,7 +8186,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.prefs.panel_width = PANEL_MIN;
         ui.vad_speaking = true;
         ui.level = 0.032;
-        ui.heard = "Summarize this page".into();
+        ui.heard = "Open the Accounting form".into();
     }),
     ("panel-narrow-steer", |ui| {
         demo_logiforms_tab(ui);
@@ -9112,18 +9120,18 @@ mod tests {
         ui.prefs.panel = true;
         ui.add_log(Role::User, "Open the form".into(), false);
         ui.add_log(Role::Step, "Opened logiforms.com".into(), false);
+        let group_id = ui.log.last().unwrap().id;
         ui.add_log(Role::Error, "The form page timed out before loading.".into(), false);
-        let err_id = ui.log.last().unwrap().id;
         let mut r = rt(ui);
         assert!(r.find("error-banner").is_some(), "active error docks as tucked ComposerBanner");
         assert!(r.find("banner-retry").is_some(), "primary Try again CTA appears in composer");
-        assert!(r.find(&format!("m{err_id}")).is_none(), "docked error is not duplicated in timeline");
-        // Escape dismisses the docked error banner and preserves the error inline in history.
+        assert!(r.find(&format!("wgf-{group_id}")).is_some(), "failure reason is preserved inside WorkLog rail");
+        // Escape dismisses the docked error banner while keeping the failure reason permanently in the timeline.
         r.key(Key::Escape.into());
         r.frame(0.1);
         assert!(r.find("error-banner").is_none());
         assert!(r.find("banner-retry").is_none());
-        assert!(r.find(&format!("m{err_id}")).is_some());
+        assert!(r.find(&format!("wgf-{group_id}")).is_some());
     }
 
     #[test]
