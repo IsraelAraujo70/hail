@@ -355,6 +355,7 @@ pub mod icons {
     line_icon!(STAR, r#"<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>"#);
     fill_icon!(STAR_FILL, r#"<path d="m12 3.8 2.5 5.1 5.6.8-4 3.9 1 5.6-5.1-2.7-5 2.7.9-5.6-4-3.9 5.6-.8z"/>"#);
     line_icon!(CLOCK, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#);
+    line_icon!(DOWNLOAD, r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v8.5M8.5 12.5 12 16l3.5-3.5"/>"#);
     line_icon!(CHECK, r#"<circle cx="12" cy="12" r="8.5"/><path d="m8.3 12.2 2.5 2.5 5-5"/>"#);
     line_icon!(TICK, r#"<path d="m6 12.5 4 4 8-9"/>"#);
     line_icon!(ARROW, r#"<circle cx="12" cy="12" r="8.5"/><path d="m11 8.5 3.5 3.5-3.5 3.5"/>"#);
