@@ -6687,20 +6687,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         attached_banners.push((bar, BannerTone::Neutral));
     }
 
-    // 2. Calm amber Paused banner: states the concrete reason ("step limit (25)") at standard width
-    //    and preserves the reason ("step limit") at 260px narrow instead of repeating step count.
+    // 2. Calm amber Paused banner: states the concrete pause reason ("step limit") consistently
+    //    at both standard and 260px narrow widths without repeating the WorkLog's step count.
     if !ui.busy
         && let Some(res) = &ui.resumable
     {
         let (primary_word, detail) = match res.reason {
-            agent::PauseReason::StepLimit(n) => (
-                tr("panel.paused"),
-                if narrow {
-                    tr("panel.paused_step_limit_short").to_owned()
-                } else {
-                    tr_with("panel.paused_step_limit", &[("count", &n)])
-                },
-            ),
+            agent::PauseReason::StepLimit(_) => (tr("panel.paused"), tr("panel.paused_step_limit").to_owned()),
             agent::PauseReason::Stopped => (tr("panel.paused_stopped_title"), tr_with("panel.steps_detail", &[("count", &res.steps_done)])),
             agent::PauseReason::TakenOver => (tr("panel.paused"), tr("panel.takeover_detail").to_owned()),
         };
@@ -6766,7 +6759,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .role("button")
             .label(tr("panel.dismiss_error"))
             .help(tr("panel.dismiss_error"))
-            .size(22.0, 22.0)
+            .size(20.0, 20.0)
+            .mt(-1.5)
             .corners([6.0, 7.5, 6.0, 6.0])
             .center()
             .hover(t.hover)
@@ -6774,7 +6768,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .on_press(|ui: &mut Ui| {
                 ui.dismiss_active_error();
             })
-            .child(glyph(&icons::CLOSE, 11.5, dismiss_ink));
+            .child(glyph(&icons::CLOSE, 13.5, dismiss_ink));
 
         attached_banners.push((
             row()
@@ -6782,13 +6776,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .w_full()
                 .min_h(34.0)
                 .pl(9.0)
-                .pr(6.0)
-                .pt(7.5)
-                .pb(10.5)
+                .pr(7.0)
+                .pt(8.0)
+                .pb(13.0)
                 .gap(7.0)
                 .items_start()
-                .child(el().pt(2.5).child(glyph(&icons::WARN, 12.5, err_red)))
-                .child(text(err_text.clone()).font(font(11.5, 450.0)).color(t.text).wrap().grow(1.0).min_w(0.0))
+                .child(el().pt(2.0).child(glyph(&icons::WARN, 13.0, err_red)))
+                .child(text(err_text.clone()).font(font(11.5, 450.0).lh(16.5)).color(t.text).wrap().grow(1.0).min_w(0.0))
                 .child(dismiss_err),
             BannerTone::Error,
         ));
@@ -6967,14 +6961,13 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             MicLook::Error => (&icons::MIC_OFF, stop_ink),
             _ => (&icons::MIC, bar_icon_ink),
         };
-        // Clean borderless ghost Mic button at rest (matches T3 `ComposerPrimaryActions`) so the
-        // circular primary action slot (`↑`, `■`, `↱`, `▶ Resume`) stays unmistakably singular.
+        // Uniform 28px height across idle/active/narrow keeps composer-bar height 0.0px rock-steady.
         let b = el()
             .key("pmic")
             .role("button")
             .label(tr("mic.label"))
             .help(mic_help(ui))
-            .size(if narrow { 26.0 } else { 28.0 }, if narrow { 26.0 } else { 28.0 })
+            .size(28.0, 28.0)
             .radius(14.0)
             .center()
             .hover(t.hover)
@@ -7084,8 +7077,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .role("button")
             .label(tr("panel.resume"))
             .help(tr("panel.resume_help"))
-            .h(if narrow { 26.0 } else { 28.0 })
-            .px(if narrow { 8.5 } else { 11.0 })
+            .h(28.0)
+            .px(if narrow { 9.0 } else { 11.0 })
             .radius(14.0)
             .gap(4.0)
             .center_y()
@@ -7102,8 +7095,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .role("button")
             .label(tr("panel.try_again"))
             .help(tr("panel.try_again_help"))
-            .h(if narrow { 26.0 } else { 28.0 })
-            .px(if narrow { 8.5 } else { 11.0 })
+            .h(28.0)
+            .px(if narrow { 9.0 } else { 11.0 })
             .radius(14.0)
             .gap(4.5)
             .center_y()
@@ -7330,9 +7323,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
 fn empty_state(ui: &Ui, on_start: bool, dimmed: bool, narrow: bool, t: &Theme) -> El {
     let title_ink = if dimmed { t.text2 } else { t.text };
     let body_ink = if dimmed { t.text3 } else { t.text2 };
-    let chip_ink = if dimmed { t.text3 } else { t.text };
-    let chip_fill = if dimmed { t.glass.alpha(t.glass.a * 0.55) } else { t.glass };
-    let chip_edge = if dimmed { t.glass_edge.alpha(t.glass_edge.a * 0.55) } else { t.glass_edge };
+    let chip_ink = if dimmed { t.text2 } else { t.text };
+    let chip_fill = if dimmed { t.glass.alpha(t.glass.a * 0.72) } else { t.glass };
+    let chip_edge = if dimmed { t.glass_edge.alpha(t.glass_edge.a * 0.72) } else { t.glass_edge };
     let chip = |id: &'static str, s: &'static str| {
         el().key(format!("chip-{id}"))
             .role("button")
@@ -7432,11 +7425,13 @@ fn timeline_rows(
             let is_paused_tail = !is_live_tail && slice.iter().any(is_pause_note);
             let is_completed = slice.iter().any(|e| e.role == Role::Done)
                 || (!is_live_tail && !is_paused_tail && entries.get(i).is_some_and(|e| matches!(e.role, Role::Said | Role::Ask)));
-            let failed_reason = if !is_live_tail && !is_paused_tail && !is_completed {
-                entries.get(i).filter(|e| e.role == Role::Error).map(|e| e.text.as_str())
+            let failed_entry = if !is_live_tail && !is_paused_tail && !is_completed {
+                entries.get(i).filter(|e| e.role == Role::Error)
             } else {
                 None
             };
+            let failed_reason = failed_entry.map(|e| e.text.as_str());
+            let error_banner_active = failed_entry.is_some_and(|e| docked_error_id == Some(e.id));
             let is_failed = failed_reason.is_some();
             let is_redirected = !is_live_tail
                 && !is_paused_tail
@@ -7452,7 +7447,17 @@ fn timeline_rows(
                 } else {
                     None
                 };
-                out.push(work_group_el(t, slice, expanded.contains(&slice[0].id), tail, is_completed, is_paused_tail, failed_reason, is_redirected));
+                out.push(work_group_el(
+                    t,
+                    slice,
+                    expanded.contains(&slice[0].id),
+                    tail,
+                    is_completed,
+                    is_paused_tail,
+                    failed_reason,
+                    error_banner_active,
+                    is_redirected,
+                ));
             }
         } else {
             let e = &entries[i];
@@ -7542,6 +7547,7 @@ fn work_group_el(
     is_completed: bool,
     is_paused_tail: bool,
     failed_reason: Option<&str>,
+    error_banner_active: bool,
     is_redirected: bool,
 ) -> El {
     let group_id = steps[0].id;
@@ -7606,15 +7612,19 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Failed runs preserve their exact reason directly in the WorkLog header (so dismissing the
-    // tucked banner never loses why it failed). Expanded completed groups keep aggregate summaries
-    // ("Filled 2 fields") without duplicating a single last-step title already shown right below.
+    // T3 hierarchy: when the docked crimson Error banner explains the failure right below, keep
+    // the WorkLog header concise ("3 steps · Failed") with zero duplicated/truncated copy while
+    // preserving the full failure line inside the rail (and promoting it to the header once dismissed).
     let fill_count = steps.iter().filter(|e| e.role == Role::Step && is_fill_step(&e.text)).count();
     let preview = if is_live_tail {
         None
     } else if let Some(reason) = failed_reason {
         let trimmed = reason.trim().trim_end_matches('.');
-        Some(if trimmed.is_empty() { tr("panel.work_failed").to_owned() } else { trimmed.to_owned() })
+        Some(if error_banner_active || trimmed.is_empty() {
+            tr("panel.work_failed").to_owned()
+        } else {
+            trimmed.to_owned()
+        })
     } else if expanded && !is_paused_tail {
         (fill_count >= 2).then(|| tr_n("panel.filled_fields.one", "panel.filled_fields.other", fill_count))
     } else {
@@ -7741,15 +7751,15 @@ fn said_entry(
                 spans.push(Span::new(end, e.text.len()).color(upcoming_ink));
             }
             rich(e.text.clone(), spans)
-                .font(font(size::BODY, 400.0).lh(20.5))
+                .font(font(size::BODY, 400.0).lh(20.0))
                 .color(upcoming_ink)
                 .wrap()
                 .w_full()
         } else {
-            text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.5)).color(t.text).wrap().w_full()
+            text(e.text.clone()).font(font(size::BODY, 400.0).lh(20.0)).color(t.text).wrap().w_full()
         }
     } else {
-        text(e.text.clone()).font(font(size::BODY, 400.0).lh(19.5)).color(t.text).wrap().w_full()
+        text(e.text.clone()).font(font(size::BODY, 400.0).lh(20.0)).color(t.text).wrap().w_full()
     };
     let mut block = col().key(key).w_full().gap(6.0).child(prose);
 
@@ -8218,7 +8228,7 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         if let Some(first_step) = ui.log.iter().find(|e| e.role == Role::Step) {
             ui.expanded_groups.insert(first_step.id);
         }
-        ui.add_log(Role::Done, "Opened Financial Services Application".into(), false);
+        ui.add_log(Role::Done, "Filled contact details on Financial Services Application".into(), false);
         ui.add_log(Role::Said, "I opened the Financial Services Application form and filled in your sample contact details. Ready to review before submitting.".into(), false);
     }),
     ("panel-light", |ui| {
@@ -9114,6 +9124,43 @@ mod tests {
         assert!(r.find("error-banner").is_none());
         assert!(r.find("banner-retry").is_none());
         assert!(r.find(&format!("m{err_id}")).is_some());
+    }
+
+    #[test]
+    fn read_aloud_and_narrow_banners_cause_zero_layout_jump() {
+        crate::i18n::apply("en");
+        let reply = "I reached the Logiforms sample forms page. Which demo form would you like me to open and fill out?";
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        demo_multistep_log(&mut ui);
+        ui.add_log(Role::Said, reply.into(), false);
+        let said_id = ui.log.last().unwrap().id;
+        let copy_key = format!("m{said_id}-copy");
+        let mut r = rt(ui);
+        let y_idle = rect(&r, &copy_key)[1];
+        r.state.tts_speaking = true;
+        r.state.tts_text = reply.into();
+        r.state.tts_active_range = crate::split_sentence_ranges(reply).get(1).copied();
+        r.frame(0.1);
+        let y_speaking = rect(&r, &copy_key)[1];
+        assert!((y_idle - y_speaking).abs() < 0.01, "Read aloud shifted Copy button: idle={y_idle} speaking={y_speaking}");
+
+        // Narrow composer top edge must stay identical between idle, paused, and error states.
+        let mut ui = Ui::headless();
+        ui.prefs.panel = true;
+        ui.prefs.panel_width = PANEL_MIN;
+        ui.add_log(Role::User, "Open the form".into(), false);
+        let mut r = rt(ui);
+        let top_idle = rect(&r, "composer")[1];
+        r.state.resumable = Some(ResumableRun { command: "Open the form".into(), steps_done: 25, reason: agent::PauseReason::StepLimit(25) });
+        r.frame(0.1);
+        let top_paused = rect(&r, "composer")[1];
+        assert!((top_idle - top_paused).abs() < 0.01, "Narrow composer jumped on Paused: idle={top_idle} paused={top_paused}");
+        r.state.resumable = None;
+        r.state.add_log(Role::Error, "The form page timed out before loading.".into(), false);
+        r.frame(0.1);
+        let top_error = rect(&r, "composer")[1];
+        assert!((top_idle - top_error).abs() < 0.01, "Narrow composer jumped on Error: idle={top_idle} error={top_error}");
     }
 
     #[test]
