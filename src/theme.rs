@@ -381,9 +381,9 @@ pub mod icons {
     line_icon!(BOOK, r#"<path d="M12 6.5c-2.2-1.6-4.9-2-7.5-1.5v13c2.6-.5 5.3-.1 7.5 1.5 2.2-1.6 4.9-2 7.5-1.5V5c-2.6-.5-5.3-.1-7.5 1.5zM12 6.5v13"/>"#);
     line_icon!(IMPORT, r#"<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14"/>"#);
     // Assistant controls & T3-style work log icons.
-    fill_icon!(STOP, r#"<rect x="6" y="6" width="12" height="12" rx="2.4"/>"#);
-    fill_icon!(PLAY, r#"<path d="M7.5 5.2v13.6L19 12z"/>"#);
-    fill_icon!(PAUSE, r#"<rect x="6.5" y="5.5" width="3.8" height="13" rx="1.4"/><rect x="13.7" y="5.5" width="3.8" height="13" rx="1.4"/>"#);
+    fill_icon!(STOP, r#"<rect x="4.5" y="4.5" width="15" height="15" rx="2.8"/>"#);
+    fill_icon!(PLAY, r#"<path d="M6 4.2v15.6L19.5 12z"/>"#);
+    fill_icon!(PAUSE, r#"<rect x="5.5" y="4" width="4.4" height="16" rx="1.5"/><rect x="14.1" y="4" width="4.4" height="16" rx="1.5"/>"#);
     line_icon!(SPEAKER, r#"<path d="M11 5.5 6.5 9.2H3.5v5.6h3L11 18.5z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M18 6.8a7.8 7.8 0 0 1 0 10.4"/>"#);
     line_icon!(REDIRECT, r#"<path d="m15 14 5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>"#);
     line_icon!(COPY, r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>"#);
