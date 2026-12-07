@@ -203,6 +203,7 @@ pub const TABLE: super::Table = &[
     ("panel.filled_fields.other", "Filled {n} fields"),
     ("panel.filled_prefix", "Filled {text}"),
     ("panel.paused_step_limit", "{count}-step check-in"),
+    ("panel.paused_step_limit_short", "check-in"),
     ("panel.steps_detail", "{count} steps"),
     ("panel.paused_stopped_title", "Stopped"),
     ("panel.takeover_detail", "You took over"),

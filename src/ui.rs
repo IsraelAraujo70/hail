@@ -6619,7 +6619,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(glyph(
                 if ui.tts_paused { &icons::PLAY } else { &icons::PAUSE },
                 12.5,
-                if ui.tts_paused { speaking_ink } else { bar_icon_ink },
+                bar_icon_ink,
             ));
 
         let bars: &[f32] = if narrow { &[0.55, 0.95, 0.7] } else { &[0.5, 0.95, 0.65, 0.85] };
@@ -6715,7 +6715,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             agent::PauseReason::StepLimit(n) => (
                 tr("panel.paused"),
                 if narrow {
-                    tr_with("panel.steps_detail", &[("count", &n)])
+                    tr("panel.paused_step_limit_short").to_owned()
                 } else {
                     tr_with("panel.paused_step_limit", &[("count", &n)])
                 },
@@ -6780,40 +6780,43 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     //     explanation ALSO stays permanently inside the WorkLog rail above.
     if let Some((_, err_text)) = &active_error {
         let err_red = if t.dark { Rgba(248, 113, 113, 0.94).color() } else { Rgba(200, 42, 42, 0.94).color() };
-        let dismiss_ink = if t.dark { Rgba(235, 235, 245, 0.78).color() } else { Rgba(0, 0, 0, 0.66).color() };
         let banner_msg = short_error_title(err_text);
-        let dismiss_err = el()
+        let dismiss_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.84).color() };
+        let dismiss_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(200, 42, 42, 0.22).color() };
+        let dismiss_err = row()
             .key("error-dismiss")
             .role("button")
             .label(tr("panel.dismiss_error"))
             .help(tr("panel.dismiss_error_help"))
-            .size(22.0, 22.0)
+            .h(22.0)
+            .px(8.5)
             .corners([6.0, 7.5, 6.0, 6.0])
-            .center()
+            .center_y()
+            .fill(dismiss_fill)
+            .border(0.75, dismiss_edge)
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| {
                 ui.dismiss_active_error();
             })
-            .child(glyph(&icons::CLOSE, 12.5, dismiss_ink));
+            .child(text(tr("panel.dismiss_error")).font(font(11.0, 500.0)).color(t.text));
 
         attached_banners.push((
             row()
                 .key("error-banner")
                 .w_full()
                 .h(32.0)
-                .pl(8.0)
-                .pr(4.5)
-                .gap(5.0)
+                .px(8.0)
+                .gap(6.0)
                 .center_y()
                 .child(
                     row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(5.5)
+                        .gap(6.0)
                         .center_y()
                         .child(glyph(&icons::WARN, 12.0, err_red))
-                        .child(text(banner_msg).font(font(11.5, 450.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
+                        .child(text(banner_msg).font(font(11.5, 600.0)).color(t.text).truncate().grow(1.0).min_w(0.0)),
                 )
                 .child(dismiss_err),
             BannerTone::Error,
@@ -7537,7 +7540,11 @@ fn work_step_row(t: &Theme, e: &Entry, nested: bool) -> El {
     // Keep uniform semantic action-type icons across all completed steps (including Role::Done inside a group);
     // completion status belongs in the group header, never replacing a site/click icon mid-list.
     let (ic, icon_color, body) = match e.role {
-        Role::Done => (step_icon(&e.text), t.text2, format_step_text(&e.text)),
+        Role::Done => {
+            let icon = step_icon(&e.text);
+            let done_ic = if std::ptr::eq(icon, &icons::ARROW) { &icons::TICK } else { icon };
+            (done_ic, t.text2, format_step_text(&e.text))
+        }
         Role::Note if is_pause_note(e) => {
             let amber = if t.dark { Rgba(251, 191, 36, 1.0).color() } else { Rgba(180, 83, 9, 1.0).color() };
             (&icons::PAUSE, amber, e.text.clone())
@@ -7657,18 +7664,19 @@ fn work_group_el(
         .child(glyph(chev, 11.5, chev_ink))
         .child(count_badge);
 
-    // Concise header summary: failed runs show "Failed" while expanded (the exact reason sits
-    // right at the bottom of the rail) and show the reason when manually collapsed.
+    // Concise header summary: when a failed run is expanded, omit redundant "· Failed" (the red ×
+    // icon + calm failure explanation row inside the rail already tell the story without shouting
+    // error three times). When manually collapsed, promote the concise reason into the header.
     let fill_count = steps.iter().filter(|e| e.role == Role::Step && is_fill_step(&e.text)).count();
     let preview = if is_live_tail {
         None
     } else if let Some(reason) = failed_reason {
-        let trimmed = reason.trim().trim_end_matches('.');
-        Some(if expanded || trimmed.is_empty() {
-            tr("panel.work_failed").to_owned()
+        if expanded {
+            None
         } else {
-            trimmed.to_owned()
-        })
+            let trimmed = reason.trim().trim_end_matches('.');
+            Some(if trimmed.is_empty() { tr("panel.work_failed").to_owned() } else { trimmed.to_owned() })
+        }
     } else if expanded && !is_paused_tail {
         (fill_count >= 2).then(|| tr_n("panel.filled_fields.one", "panel.filled_fields.other", fill_count))
     } else {
@@ -7737,8 +7745,8 @@ fn work_group_el(
             rail = rail.child(work_step_row(t, step, true));
         }
         if let Some(reason) = failed_reason.filter(|r| !r.trim().is_empty()) {
-            // Subtle top hairline separates the permanent failure cause from the completed steps above
-            // so the step count ("3 steps · Failed") matches the 3 action rows unambiguously.
+            // Subtle top hairline + calm primary prose separates the permanent failure explanation
+            // from the completed steps above so only the docked crimson banner carries high-chroma urgency.
             rail = rail.child(
                 row()
                     .key(format!("wgf-{group_id}"))
@@ -7751,7 +7759,7 @@ fn work_group_el(
                     .gap(7.0)
                     .items_start()
                     .child(el().pt(2.0).child(glyph(&icons::WARN, 12.0, fail_red)))
-                    .child(text(reason.to_owned()).font(font(size::SMALL, 450.0)).color(fail_red).wrap().grow(1.0).min_w(0.0)),
+                    .child(text(reason.to_owned()).font(font(size::SMALL, 400.0)).color(t.text).wrap().grow(1.0).min_w(0.0)),
             );
         }
         if let Some((live_status, started, stopping)) = live_tail {
@@ -7839,7 +7847,7 @@ fn said_entry(
             // Subtle non-competing ownership indicator linking this reply to the tucked ReadAloudBar
             // using lifted AA foreground blue in dark mode and rich royal blue in light mode.
             let state_label = if is_paused { tr("panel.reading_paused") } else { tr("panel.reading_short") };
-            let active_blue = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(29, 78, 216, 1.0).color() };
+            let active_blue = if t.dark { Rgba(125, 185, 255, 1.0).color() } else { Rgba(29, 78, 216, 1.0).color() };
             let state_ink = if is_paused { action_ink } else { active_blue };
             meta = meta.child(
                 row()
