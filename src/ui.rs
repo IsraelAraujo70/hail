@@ -8995,18 +8995,22 @@ mod tests {
     #[test]
     fn skipper_has_a_pose_for_every_mood() {
         let cases: [(Mood, fn(&mut Ui), &[&str], &[&str]); 6] = [
-            (Mood::Idle, |_| {}, &["head-eye-l", "hero-eye-r"], &["head-helm", "head-eyes-happy", "head-eyes-oops", "head-spray"]),
-            (Mood::Listening, |ui| ui.vad_speaking = true, &["head-eye-l"], &["head-helm"]),
-            (Mood::Thinking, |ui| ui.busy = true, &["head-eye-l"], &["head-helm", "head-brows"]),
-            (Mood::Acting, |ui| (ui.busy, ui.acting) = (true, true), &["head-helm", "head-brows", "head-eye-l"], &["head-eyes-happy"]),
-            (Mood::Done, |ui| ui.flash = Some((Mood::Done, 9.0)), &["head-eyes-happy"], &["head-eye-l", "head-helm"]),
-            (Mood::Error, |ui| ui.flash = Some((Mood::Error, 9.0)), &["head-eyes-oops", "head-spray"], &["head-eye-l"]),
+            (Mood::Idle, |_| {}, &["hud-eye-l", "hud-eye-r"], &["hud-helm", "hud-eyes-happy", "hud-eyes-oops", "hud-spray"]),
+            (Mood::Listening, |ui| ui.vad_speaking = true, &["hud-eye-l"], &["hud-helm"]),
+            (Mood::Thinking, |ui| ui.busy = true, &["hud-eye-l"], &["hud-helm", "hud-brows"]),
+            (Mood::Acting, |ui| (ui.busy, ui.acting) = (true, true), &["hud-helm", "hud-brows", "hud-eye-l"], &["hud-eyes-happy"]),
+            (Mood::Done, |ui| ui.flash = Some((Mood::Done, 9.0)), &["hud-eyes-happy"], &["hud-eye-l", "hud-helm"]),
+            (Mood::Error, |ui| ui.flash = Some((Mood::Error, 9.0)), &["hud-eyes-oops", "hud-spray"], &["hud-eye-l"]),
         ];
         for (mood, set, shown, hidden) in cases {
-            let r = panel_with(set);
+            let mut ui = Ui::headless();
+            ui.prefs.panel = false;
+            ui.hud = Hud::Working("Working".into());
+            set(&mut ui);
+            let r = rt(ui);
             assert_eq!(r.state.mood(), mood);
             let els = r.elements();
-            assert!(els.iter().any(|e| e.key.as_deref() == Some("head-skipper") && e.label.as_deref() == Some(mood.label())), "{mood:?} names Skipper's mood");
+            assert!(els.iter().any(|e| e.key.as_deref() == Some("hud-skipper") && e.label.as_deref() == Some(mood.label())), "{mood:?} names Skipper's mood");
             for k in shown {
                 assert!(r.find(k).is_some(), "{mood:?} shows {k}");
             }
@@ -9014,6 +9018,9 @@ mod tests {
                 assert!(r.find(k).is_none(), "{mood:?} hides {k}");
             }
         }
+        // Empty panel renders the hero mascot in Idle mood as well.
+        let r = panel_with(|_| {});
+        assert!(r.elements().iter().any(|e| e.key.as_deref() == Some("hero-skipper") && e.label.as_deref() == Some(Mood::Idle.label())));
     }
 
     #[test]
