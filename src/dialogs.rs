@@ -114,14 +114,18 @@ pub fn default_port(protocol: &str, port: isize) -> isize {
     }
 }
 
-/// Who a frame's question comes from, given its own site, the page's, and whether it's the page's
-/// own (main) frame.
-pub fn from(own: Option<String>, page: Option<String>, main: bool) -> From {
-    match (own, page) {
-        (Some(own), Some(page)) => From::Site(crate::media::display(&crate::media::site(&own, &page))),
-        (Some(own), None) => From::Site(crate::media::display(&own)),
-        (None, Some(page)) if !main => From::FrameIn(crate::media::display(&page)),
-        (None, _) => From::ThisPage,
+/// Who a frame's question comes from, given its own site, whether it's the page's own (main)
+/// frame, and the site of the page on screen. `page` must be the committed document's, never the
+/// address a navigation is heading to: a page that starts loading bank.com would otherwise ask in
+/// bank.com's name until the new page arrives. The main frame is the page, so it's named by its
+/// own site alone.
+pub fn from(own: Option<String>, main: bool, page: Option<String>) -> From {
+    match (own, main, page) {
+        (Some(own), false, Some(page)) => From::Site(crate::media::display(&crate::media::site(&own, &page))),
+        (Some(own), _, _) => From::Site(crate::media::display(&own)),
+        (None, false, Some(page)) => From::FrameIn(crate::media::display(&page)),
+        // A subframe always has a committed page around it.
+        (None, _, _) => From::ThisPage,
     }
 }
 
@@ -169,7 +173,7 @@ mod mac {
         NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize, NSString, NSURLAuthenticationChallenge, NSURLCredential, NSURLCredentialPersistence,
         NSURLSessionAuthChallengeDisposition,
     };
-    use objc2_web_kit::{WKFrameInfo, WKNavigationDelegate, WKUIDelegate, WKWebView};
+    use objc2_web_kit::{WKFrameInfo, WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView};
 
     use super::{Answer, Ask, From, PageState, Question, Reply};
     use crate::i18n::tr;
@@ -181,6 +185,8 @@ mod mac {
         inner: Option<Retained<ProtocolObject<dyn WKUIDelegate>>>,
         state: RefCell<PageState>,
         show: Show,
+        /// The site of the page on screen, as of its last committed navigation (`from`).
+        page: RefCell<Option<String>>,
     }
 
     pub struct NavIvars {
@@ -224,20 +230,20 @@ mod mac {
         unsafe impl WKUIDelegate for UiDelegate {
             #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
             fn alert(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn()>) {
-                self.ask(frame_site(web_view, frame), Ask::Alert { message: message.to_string() });
+                self.ask(self.from(frame), Ask::Alert { message: message.to_string() });
                 done.call(());
             }
 
             #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
             fn confirm(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn(Bool)>) {
-                let ok = self.ask(frame_site(web_view, frame), Ask::Confirm { message: message.to_string() }) == Answer::Ok(true);
+                let ok = self.ask(self.from(frame), Ask::Confirm { message: message.to_string() }) == Answer::Ok(true);
                 done.call((Bool::new(ok),));
             }
 
             #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
             fn prompt(&self, web_view: &WKWebView, message: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, done: &Block<dyn Fn(*mut NSString)>) {
                 let ask = Ask::Prompt { message: message.to_string(), default: default.map(|d| d.to_string()).unwrap_or_default() };
-                match self.ask(frame_site(web_view, frame), ask) {
+                match self.ask(self.from(frame), ask) {
                     Answer::Text(text) => {
                         let text = NSString::from_str(&text);
                         done.call((Retained::as_ptr(&text) as *mut NSString,));
@@ -272,8 +278,23 @@ mod mac {
         unsafe impl NSObjectProtocol for NavDelegate {}
 
         unsafe impl WKNavigationDelegate for NavDelegate {
+            #[unsafe(method(webView:didCommitNavigation:))]
+            fn did_commit(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
+                // The address is the new document's from here on.
+                *self.ivars().ui.ivars().page.borrow_mut() = page_origin(web_view);
+                // Implementing it here stops the forwarding, so pass it on by hand: wry runs its
+                // pending scripts on it.
+                if let Some(inner) = &self.ivars().inner {
+                    let sel = objc2::sel!(webView:didCommitNavigation:);
+                    if inner.respondsToSelector(sel) {
+                        // SAFETY: the inner delegate implements this selector, with these arguments.
+                        let _: () = unsafe { msg_send![&**inner, webView: web_view, didCommitNavigation: navigation] };
+                    }
+                }
+            }
+
             #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
-            fn challenge(&self, web_view: &WKWebView, challenge: &NSURLAuthenticationChallenge, done: &Block<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
+            fn challenge(&self, _web_view: &WKWebView, challenge: &NSURLAuthenticationChallenge, done: &Block<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
                 let space = challenge.protectionSpace();
                 let protocol = space.protocol().map(|p| p.to_string()).unwrap_or_default();
                 let server = super::login_server(&space.authenticationMethod().to_string(), space.isProxy(), &protocol, &space.host().to_string(), space.port());
@@ -281,11 +302,9 @@ mod mac {
                     done.call((NSURLSessionAuthChallengeDisposition::PerformDefaultHandling, null_mut()));
                     return;
                 };
-                // Named by the server that gets the password, never only by the page around it.
-                let from = From::Site(match page_origin(web_view) {
-                    Some(page) => crate::media::display(&crate::media::site(&server, &page)),
-                    None => crate::media::display(&server),
-                });
+                // Named by the server that gets the password, as Safari does: whatever page asks, that's
+                // who the user is trusting with it.
+                let from = From::Site(crate::media::display(&server));
                 let user = challenge.proposedCredential().and_then(|c| c.user()).map(|u| u.to_string()).unwrap_or_default();
                 let ask = Ask::Login { user, retry: challenge.previousFailureCount() > 0, insecure: protocol != "https" || !space.receivesCredentialSecurely() };
                 match self.ivars().ui.ask(from, ask) {
@@ -308,13 +327,14 @@ mod mac {
         crate::media::origin(url.scheme(), url.host_str().unwrap_or(""), url.port().map_or(0, |p| p as isize))
     }
 
-    /// Who a frame's question comes from (`From`).
-    fn frame_site(web_view: &WKWebView, frame: &WKFrameInfo) -> From {
-        // SAFETY: property reads on objects WebKit hands us, on the main thread.
-        let o = unsafe { frame.securityOrigin() };
-        let main = unsafe { frame.isMainFrame() };
-        let own = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
-        super::from(own, page_origin(web_view), main)
+    impl UiDelegate {
+        /// Who a frame's question comes from (`From`).
+        fn from(&self, frame: &WKFrameInfo) -> From {
+            // SAFETY: property reads on objects WebKit hands us, on the main thread.
+            let o = unsafe { frame.securityOrigin() };
+            let own = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
+            super::from(own, unsafe { frame.isMainFrame() }, self.ivars().page.borrow().clone())
+        }
     }
 
     const WIDTH: f64 = 260.0;
@@ -412,7 +432,7 @@ mod mac {
         // SAFETY: WebKit calls on the main thread; `Hooks` (kept next to the webview) retains the
         // delegates WebKit only holds weakly, and they retain the ones they pass calls on to.
         unsafe {
-            let ui = mtm.alloc::<UiDelegate>().set_ivars(UiIvars { inner: wk.UIDelegate(), state: RefCell::default(), show });
+            let ui = mtm.alloc::<UiDelegate>().set_ivars(UiIvars { inner: wk.UIDelegate(), state: RefCell::default(), show, page: RefCell::new(page_origin(wk)) });
             let ui: Retained<UiDelegate> = msg_send![super(ui), init];
             let nav = mtm.alloc::<NavDelegate>().set_ivars(NavIvars { inner: wk.navigationDelegate(), ui: ui.clone() });
             let nav: Retained<NavDelegate> = msg_send![super(nav), init];
@@ -499,11 +519,13 @@ mod tests {
     #[test]
     fn a_frame_without_a_site_is_named_by_the_page_around_it() {
         let site = |s: &str| Some(s.to_owned());
-        assert_eq!(from(None, site("https://bank.example"), false), From::FrameIn("bank.example".into()), "a data: or sandboxed iframe");
-        assert_eq!(from(None, site("https://bank.example"), true), From::ThisPage);
-        assert_eq!(from(None, None, true), From::ThisPage, "a local file");
-        assert_eq!(from(site("https://ads.example"), site("https://bank.example"), false), From::Site("ads.example (on bank.example)".into()));
-        assert_eq!(from(site("https://bank.example"), site("https://bank.example"), true), From::Site("bank.example".into()));
+        assert_eq!(from(None, false, site("https://bank.example")), From::FrameIn("bank.example".into()), "a data: or sandboxed iframe");
+        assert_eq!(from(None, true, None), From::ThisPage, "a local file");
+        assert_eq!(from(site("https://ads.example"), false, site("https://bank.example")), From::Site("ads.example (on bank.example)".into()));
+        assert_eq!(from(site("https://bank.example"), true, site("https://bank.example")), From::Site("bank.example".into()));
+        // A page heading somewhere else is still itself until the new page commits; even if the
+        // address it heads to were passed, the main frame names only its own site.
+        assert_eq!(from(site("https://evil.example"), true, site("https://bank.example")), From::Site("evil.example".into()));
         let q = Question { from: From::FrameIn("bank.example".into()), ask: Ask::Alert { message: "hi".into() }, offer_block: false };
         let title = texts(&q).0;
         assert!(title.contains("bank.example") && title != tr("dialogs.this_page_says"), "{title}");
