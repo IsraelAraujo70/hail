@@ -6629,9 +6629,11 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             ));
 
         let bars: &[f32] = if narrow { &[0.55, 0.95, 0.7] } else { &[0.5, 0.95, 0.65, 0.85] };
+        let paused_bars: &[f32] = if narrow { &[4.5, 7.0, 5.0] } else { &[4.5, 7.0, 5.0, 6.0] };
         let mut wave = row().key("tts-wave").center_y().gap(if narrow { 1.5 } else { 2.0 }).h(12.0);
         for (i, amp) in bars.iter().enumerate() {
-            let h = if ui.tts_paused { 3.5 } else { (3.5 + 8.0 * amp).round() };
+            // Calm uneven low bars when paused (clearly reads as a paused waveform instead of `····` dots).
+            let h = if ui.tts_paused { paused_bars[i] } else { (3.5 + 8.0 * amp).round() };
             let mut b = el()
                 .key(format!("tts-b{i}"))
                 .w(if narrow { 1.8 } else { 2.0 })
@@ -6740,8 +6742,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
 
         // Explicit framed pill "End" button with concentric top-right corner radius matching the
         // outer tucked banner (`11px - 4px = 7px`), making ending the paused task unmistakably clickable.
-        let end_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.84).color() };
+        let end_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.94).color() };
         let end_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(180, 83, 9, 0.24).color() };
+        let end_label = if narrow { tr("panel.end_task_short") } else { tr("panel.end_task") };
         let dismiss_btn = row()
             .key("banner-dismiss")
             .role("button")
@@ -6756,7 +6759,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .hover(t.hover)
             .press(t.press)
             .on_press(|ui: &mut Ui| ui.dismiss_resumable())
-            .child(text(tr("panel.end_task")).font(font(11.0, 500.0)).color(t.text));
+            .child(text(end_label).font(font(11.0, 500.0)).color(t.text));
 
         attached_banners.push((
             row()
@@ -6787,8 +6790,8 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     if let Some((_, err_text)) = &active_error {
         let err_red = if t.dark { Rgba(248, 113, 113, 0.94).color() } else { Rgba(200, 42, 42, 0.94).color() };
         let banner_msg = short_error_title(err_text);
-        let dismiss_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.84).color() };
-        let dismiss_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(200, 42, 42, 0.22).color() };
+        let dismiss_fill = if t.dark { Rgba(255, 255, 255, 0.09).color() } else { Rgba(255, 255, 255, 0.94).color() };
+        let dismiss_edge = if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(200, 42, 42, 0.24).color() };
         let dismiss_err = row()
             .key("error-dismiss")
             .role("button")
@@ -7000,16 +7003,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         let (ic, fg, mic_fill, mic_edge) = match look {
             MicLook::Off => (&icons::MIC_OFF, t.text3, Color::TRANSPARENT, Color::TRANSPARENT),
             MicLook::Error => (&icons::MIC_OFF, stop_ink, stop_ink.alpha(0.10), stop_ink.alpha(0.32)),
-            _ => (
-                &icons::MIC,
-                t.text,
-                if t.dark { Rgba(255, 255, 255, 0.08).color() } else { Rgba(0, 0, 0, 0.045).color() },
-                if t.dark { Rgba(255, 255, 255, 0.16).color() } else { Rgba(0, 0, 0, 0.12).color() },
-            ),
+            _ => (&icons::MIC, t.text, Color::TRANSPARENT, Color::TRANSPARENT),
         };
-        // Voice-first tactile circular Mic button: unmistakably ready next to the dimmed disabled
-        // Send arrow without competing with active solid-blue primary CTAs.
-        // Uniform 28px height across idle/active/narrow keeps composer-bar height 0.0px rock-steady.
+        // Clean ghost Mic with crisp full-contrast `t.text` glyph: unmistakably ready next to the
+        // muted disabled Send circle without duplicating circular chrome or crowding 260px bars.
         let mut b = el()
             .key("pmic")
             .role("button")
@@ -7021,7 +7018,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .fill(mic_fill)
             .hover(t.hover)
             .press(t.press)
-            .child(glyph(ic, 15.0, fg));
+            .child(glyph(ic, 15.5, fg));
         if mic_edge.a > 0.0 {
             b = b.border(0.75, mic_edge);
         }
@@ -7636,7 +7633,7 @@ fn work_group_el(
     } else if is_completed {
         el().size(13.0, 13.0).center().child(glyph(&icons::TICK, 13.0, done_green))
     } else if is_failed {
-        el().size(13.0, 13.0).center().child(glyph(&icons::CLOSE, 12.5, fail_red))
+        el().size(13.0, 13.0).center().child(glyph(&icons::WARN, 12.5, fail_red))
     } else if is_paused_tail {
         el().size(13.0, 13.0).center().child(glyph(&icons::PAUSE, 11.0, pause_amber))
     } else if is_redirected {
