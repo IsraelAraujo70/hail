@@ -266,7 +266,7 @@ mod webkit {
         check("the login is kept for the session", fetch(&view, "/spec") == "200 inside /spec" && asked().is_empty());
 
         // A frame from another site: localhost is another host name for the same server.
-        let embedded = From::Site(format!("localhost:{port} (on {site})"));
+        let embedded = From::Embedded(Some(format!("localhost:{port}")));
         let frame = |src: &str| eval(&view, &format!("(document.body.insertAdjacentHTML('beforeend', '<iframe src=\"{src}\"></iframe>'), 0)"));
         will(Answer::Ok(true), false);
         frame(&format!("http://localhost:{port}/alerting"));
@@ -275,7 +275,7 @@ mod webkit {
             q.extend(asked());
             !q.is_empty()
         });
-        check("a frame's alert names the frame's site and the page's", q[0].from == embedded);
+        check("a frame's alert names the frame's own site, as embedded", q[0].from == embedded);
         will(Answer::Ok(true), false);
         frame("data:text/html,<script>alert(1)</script>");
         let mut q = Vec::new();
@@ -283,7 +283,7 @@ mod webkit {
             q.extend(asked());
             !q.is_empty()
         });
-        check("a frame with no site of its own never speaks as the page", q[0].from == From::FrameIn(site.clone()));
+        check("a frame with no site of its own never speaks as the page", q[0].from == From::Embedded(None));
         will(Answer::Ok(false), false);
         frame(&format!("http://localhost:{port}/framed"));
         let mut q = Vec::new();
@@ -301,8 +301,8 @@ mod webkit {
         let q = asked();
         check("asking for its own host", q.len() == 1 && q[0].from == From::Site(format!("localhost:{port}")));
 
-        // A page that starts loading another site is still itself until the new page arrives: its
-        // frames can't ask in the name of the site it's heading to.
+        // A page that starts loading another site is still itself until the new page arrives: it and
+        // its frames can't ask in the name of the site it's heading to.
         load(&view, &format!("http://{site}/"));
         will(Answer::Text("hunter2".into()), false);
         will(Answer::Ok(true), false);
@@ -313,7 +313,7 @@ mod webkit {
             q.extend(asked());
             q.len() == 2
         });
-        check("a frame asking while its page navigates away is named by the page on screen", q.iter().any(|q| q.from == From::FrameIn(site.clone())));
+        check("a frame asking while its page navigates away is still a nameless frame", q.iter().any(|q| q.from == From::Embedded(None)));
         check("and so is the page itself", q.iter().any(|q| q.from == From::Site(site.clone())));
         check("never by the site it's heading to", q.iter().all(|q| !format!("{:?}", q.from).contains("localhost")));
         wait_for("the new page", || eval(&view, "document.body.innerText") == "\"Arrived\"");

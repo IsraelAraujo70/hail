@@ -467,7 +467,8 @@ pub const TABLE: super::Table = &[
     // ── Page dialogs and site logins (src/dialogs.rs)
     ("dialogs.says", "The page at {site} says:"),
     ("dialogs.this_page_says", "This page says:"),
-    ("dialogs.frame_says", "A frame on {page} says:"),
+    ("dialogs.embedded_says", "An embedded page at {site} says:"),
+    ("dialogs.nameless_frame_says", "An embedded frame on this page says:"),
     ("dialogs.ok", "OK"),
     ("dialogs.cancel", "Cancel"),
     ("dialogs.block", "Prevent this page from creating more dialogs"),

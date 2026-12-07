@@ -27,16 +27,19 @@ pub enum Ask {
     Login { user: String, retry: bool, insecure: bool },
 }
 
-/// Who asks, as people read it.
+/// Who asks, as people read it: only ever the asker's own site, from its own security origin.
+/// Never the page around a frame: which document is on screen can't be told reliably while
+/// navigations are in flight (WKWebView.URL runs ahead of the document, and a page's late commit
+/// can land after the app started loading somewhere else), and a wrong page name lets an attacker's
+/// frame speak as the site the user is heading to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum From {
-    /// "example.com", or "frame.example (on page.example)" (see `media::display`).
+    /// The page's own site ("example.com"), or the server a login goes to.
     Site(String),
-    /// A page that isn't a web site (a local file, about:blank): it has no name to give.
+    /// A page that isn't a web site (a local file, about:blank, a sandboxed page): it has no name.
     ThisPage,
-    /// A frame with no name of its own (a data: or sandboxed iframe) inside the page named here.
-    /// Never "this page": that would let an ad in a bank's page speak as the bank.
-    FrameIn(String),
+    /// A frame inside the page: its own site, or None for one without (a data: or sandboxed iframe).
+    Embedded(Option<String>),
 }
 
 /// One question: who asks, what, and whether to offer "Prevent this page from creating more
@@ -114,18 +117,14 @@ pub fn default_port(protocol: &str, port: isize) -> isize {
     }
 }
 
-/// Who a frame's question comes from, given its own site, whether it's the page's own (main)
-/// frame, and the site of the page on screen. `page` must be the committed document's, never the
-/// address a navigation is heading to: a page that starts loading bank.com would otherwise ask in
-/// bank.com's name until the new page arrives. The main frame is the page, so it's named by its
-/// own site alone.
-pub fn from(own: Option<String>, main: bool, page: Option<String>) -> From {
-    match (own, main, page) {
-        (Some(own), false, Some(page)) => From::Site(crate::media::display(&crate::media::site(&own, &page))),
-        (Some(own), _, _) => From::Site(crate::media::display(&own)),
-        (None, false, Some(page)) => From::FrameIn(crate::media::display(&page)),
-        // A subframe always has a committed page around it.
-        (None, _, _) => From::ThisPage,
+/// Who a frame's question comes from, given its own site and whether it's the page's own (main)
+/// frame.
+pub fn from(own: Option<String>, main: bool) -> From {
+    let own = own.map(|o| crate::media::display(&o));
+    match (own, main) {
+        (Some(own), true) => From::Site(own),
+        (None, true) => From::ThisPage,
+        (own, false) => From::Embedded(own),
     }
 }
 
@@ -134,14 +133,15 @@ pub fn texts(q: &Question) -> (String, String) {
     let says = || match &q.from {
         From::Site(site) => crate::i18n::tr_with("dialogs.says", &[("site", site)]),
         From::ThisPage => tr("dialogs.this_page_says").to_owned(),
-        From::FrameIn(page) => crate::i18n::tr_with("dialogs.frame_says", &[("page", page)]),
+        From::Embedded(Some(site)) => crate::i18n::tr_with("dialogs.embedded_says", &[("site", site)]),
+        From::Embedded(None) => tr("dialogs.nameless_frame_says").to_owned(),
     };
     match &q.ask {
         Ask::Alert { message } | Ask::Confirm { message } | Ask::Prompt { message, .. } => (says(), message.clone()),
         Ask::Login { retry, insecure, .. } => {
             let site = match &q.from {
-                From::Site(site) | From::FrameIn(site) => site.as_str(),
-                From::ThisPage => tr("media.this_page"),
+                From::Site(site) | From::Embedded(Some(site)) => site.as_str(),
+                From::ThisPage | From::Embedded(None) => tr("media.this_page"),
             };
             let title = crate::i18n::tr_with("dialogs.login_title", &[("site", &site)]);
             let mut detail = Vec::new();
@@ -173,7 +173,7 @@ mod mac {
         NSPoint as CGPoint, NSRect as CGRect, NSSize as CGSize, NSString, NSURLAuthenticationChallenge, NSURLCredential, NSURLCredentialPersistence,
         NSURLSessionAuthChallengeDisposition,
     };
-    use objc2_web_kit::{WKFrameInfo, WKNavigation, WKNavigationDelegate, WKUIDelegate, WKWebView};
+    use objc2_web_kit::{WKFrameInfo, WKNavigationDelegate, WKUIDelegate, WKWebView};
 
     use super::{Answer, Ask, From, PageState, Question, Reply};
     use crate::i18n::tr;
@@ -185,8 +185,6 @@ mod mac {
         inner: Option<Retained<ProtocolObject<dyn WKUIDelegate>>>,
         state: RefCell<PageState>,
         show: Show,
-        /// The site of the page on screen, as of its last committed navigation (`from`).
-        page: RefCell<Option<String>>,
     }
 
     pub struct NavIvars {
@@ -229,21 +227,21 @@ mod mac {
 
         unsafe impl WKUIDelegate for UiDelegate {
             #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
-            fn alert(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn()>) {
-                self.ask(self.from(frame), Ask::Alert { message: message.to_string() });
+            fn alert(&self, _web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn()>) {
+                self.ask(frame_from(frame), Ask::Alert { message: message.to_string() });
                 done.call(());
             }
 
             #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
-            fn confirm(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn(Bool)>) {
-                let ok = self.ask(self.from(frame), Ask::Confirm { message: message.to_string() }) == Answer::Ok(true);
+            fn confirm(&self, _web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, done: &Block<dyn Fn(Bool)>) {
+                let ok = self.ask(frame_from(frame), Ask::Confirm { message: message.to_string() }) == Answer::Ok(true);
                 done.call((Bool::new(ok),));
             }
 
             #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
-            fn prompt(&self, web_view: &WKWebView, message: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, done: &Block<dyn Fn(*mut NSString)>) {
+            fn prompt(&self, _web_view: &WKWebView, message: &NSString, default: Option<&NSString>, frame: &WKFrameInfo, done: &Block<dyn Fn(*mut NSString)>) {
                 let ask = Ask::Prompt { message: message.to_string(), default: default.map(|d| d.to_string()).unwrap_or_default() };
-                match self.ask(self.from(frame), ask) {
+                match self.ask(frame_from(frame), ask) {
                     Answer::Text(text) => {
                         let text = NSString::from_str(&text);
                         done.call((Retained::as_ptr(&text) as *mut NSString,));
@@ -278,21 +276,6 @@ mod mac {
         unsafe impl NSObjectProtocol for NavDelegate {}
 
         unsafe impl WKNavigationDelegate for NavDelegate {
-            #[unsafe(method(webView:didCommitNavigation:))]
-            fn did_commit(&self, web_view: &WKWebView, navigation: Option<&WKNavigation>) {
-                // The address is the new document's from here on.
-                *self.ivars().ui.ivars().page.borrow_mut() = page_origin(web_view);
-                // Implementing it here stops the forwarding, so pass it on by hand: wry runs its
-                // pending scripts on it.
-                if let Some(inner) = &self.ivars().inner {
-                    let sel = objc2::sel!(webView:didCommitNavigation:);
-                    if inner.respondsToSelector(sel) {
-                        // SAFETY: the inner delegate implements this selector, with these arguments.
-                        let _: () = unsafe { msg_send![&**inner, webView: web_view, didCommitNavigation: navigation] };
-                    }
-                }
-            }
-
             #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
             fn challenge(&self, _web_view: &WKWebView, challenge: &NSURLAuthenticationChallenge, done: &Block<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>) {
                 let space = challenge.protectionSpace();
@@ -320,21 +303,12 @@ mod mac {
         }
     );
 
-    fn page_origin(web_view: &WKWebView) -> Option<String> {
-        // SAFETY: a property read on a live WKWebView, on the main thread.
-        let url = unsafe { web_view.URL() }?;
-        let url = url::Url::parse(&url.absoluteString()?.to_string()).ok()?;
-        crate::media::origin(url.scheme(), url.host_str().unwrap_or(""), url.port().map_or(0, |p| p as isize))
-    }
-
-    impl UiDelegate {
-        /// Who a frame's question comes from (`From`).
-        fn from(&self, frame: &WKFrameInfo) -> From {
-            // SAFETY: property reads on objects WebKit hands us, on the main thread.
-            let o = unsafe { frame.securityOrigin() };
-            let own = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
-            super::from(own, unsafe { frame.isMainFrame() }, self.ivars().page.borrow().clone())
-        }
+    /// Who a frame's question comes from (`From`).
+    fn frame_from(frame: &WKFrameInfo) -> From {
+        // SAFETY: property reads on objects WebKit hands us, on the main thread.
+        let o = unsafe { frame.securityOrigin() };
+        let own = unsafe { crate::media::origin(&o.protocol().to_string(), &o.host().to_string(), o.port()) };
+        super::from(own, unsafe { frame.isMainFrame() })
     }
 
     const WIDTH: f64 = 260.0;
@@ -432,7 +406,7 @@ mod mac {
         // SAFETY: WebKit calls on the main thread; `Hooks` (kept next to the webview) retains the
         // delegates WebKit only holds weakly, and they retain the ones they pass calls on to.
         unsafe {
-            let ui = mtm.alloc::<UiDelegate>().set_ivars(UiIvars { inner: wk.UIDelegate(), state: RefCell::default(), show, page: RefCell::new(page_origin(wk)) });
+            let ui = mtm.alloc::<UiDelegate>().set_ivars(UiIvars { inner: wk.UIDelegate(), state: RefCell::default(), show });
             let ui: Retained<UiDelegate> = msg_send![super(ui), init];
             let nav = mtm.alloc::<NavDelegate>().set_ivars(NavIvars { inner: wk.navigationDelegate(), ui: ui.clone() });
             let nav: Retained<NavDelegate> = msg_send![super(nav), init];
@@ -517,18 +491,18 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_without_a_site_is_named_by_the_page_around_it() {
+    fn a_question_is_named_by_its_own_frame_only() {
         let site = |s: &str| Some(s.to_owned());
-        assert_eq!(from(None, false, site("https://bank.example")), From::FrameIn("bank.example".into()), "a data: or sandboxed iframe");
-        assert_eq!(from(None, true, None), From::ThisPage, "a local file");
-        assert_eq!(from(site("https://ads.example"), false, site("https://bank.example")), From::Site("ads.example (on bank.example)".into()));
-        assert_eq!(from(site("https://bank.example"), true, site("https://bank.example")), From::Site("bank.example".into()));
-        // A page heading somewhere else is still itself until the new page commits; even if the
-        // address it heads to were passed, the main frame names only its own site.
-        assert_eq!(from(site("https://evil.example"), true, site("https://bank.example")), From::Site("evil.example".into()));
-        let q = Question { from: From::FrameIn("bank.example".into()), ask: Ask::Alert { message: "hi".into() }, offer_block: false };
-        let title = texts(&q).0;
-        assert!(title.contains("bank.example") && title != tr("dialogs.this_page_says"), "{title}");
+        assert_eq!(from(site("https://bank.example"), true), From::Site("bank.example".into()));
+        assert_eq!(from(None, true), From::ThisPage, "a local file");
+        assert_eq!(from(site("https://ads.example"), false), From::Embedded(Some("ads.example".into())));
+        assert_eq!(from(None, false), From::Embedded(None), "a data: or sandboxed iframe");
+        let title = |from| texts(&Question { from, ask: Ask::Alert { message: "hi".into() }, offer_block: false }).0;
+        // An embedded frame never reads like the page itself, with or without a site.
+        let ads = title(From::Embedded(Some("ads.example".into())));
+        assert!(ads.contains("ads.example") && ads != title(From::Site("ads.example".into())), "{ads}");
+        let nameless = title(From::Embedded(None));
+        assert!(nameless != title(From::ThisPage) && !nameless.contains("bank"), "{nameless}");
     }
 
     #[test]
