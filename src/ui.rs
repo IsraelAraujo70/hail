@@ -3024,7 +3024,7 @@ impl Ui {
     }
 
     pub fn read_aloud(&mut self, text: String) {
-        if self.tts_speaking && self.tts_text == text {
+        if self.tts_speaking && self.tts_text.trim() == text.trim() {
             self.stop_speaking();
             return;
         }
@@ -3065,8 +3065,17 @@ impl Ui {
             return;
         }
         self.dismissed_error_id = None;
-        if let Some(cmd) = self.log.iter().rev().find(|e| e.role == Role::User).map(|e| e.text.clone()) {
-            crate::request(&self.shared, &cmd, false);
+        // Prefer the last non-steered, non-local user goal (ignoring partial mid-run redirects
+        // and "continue" resume commands), falling back to any user entry, and preserve voice flag.
+        let target = self
+            .log
+            .iter()
+            .rev()
+            .find(|e| e.role == Role::User && !e.steered && !crate::is_local_command(&e.text))
+            .or_else(|| self.log.iter().rev().find(|e| e.role == Role::User))
+            .map(|e| (e.text.clone(), e.voice));
+        if let Some((cmd, voice)) = target {
+            crate::request(&self.shared, &cmd, voice);
         }
     }
 
@@ -7519,14 +7528,20 @@ fn timeline_rows(
             let e = &entries[i];
             let _ = docked_error_id;
             if e.role == Role::Said {
-                let is_playing = tts_speaking && tts_text == e.text;
+                let is_playing = tts_speaking && tts_text.trim() == e.text.trim();
                 let is_last = last_said_id == Some(e.id);
+                let lead = e.text.len() - e.text.trim_start().len();
+                let mapped_range = if is_playing {
+                    tts_active_range.map(|(s, end)| (s + lead, end + lead))
+                } else {
+                    None
+                };
                 out.push(said_entry(
                     t,
                     e,
                     is_playing,
                     is_playing && tts_paused,
-                    if is_playing { tts_active_range } else { None },
+                    mapped_range,
                     is_last,
                     copied_id == Some(e.id),
                 ));

@@ -138,14 +138,19 @@ impl OpenAiCompat {
 
 struct OpenRouterChat(OpenAiCompat);
 
-impl ChatProvider for OpenRouterChat {
-    fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
-        let extra = json!({
+impl OpenRouterChat {
+    fn routing_extra() -> Value {
+        json!({
             "reasoning": { "enabled": false },
             // Of the providers serving the model, take the one generating fastest right now.
             "provider": { "sort": "throughput" },
-        });
-        self.0.chat_completion(model, messages, tools, extra)
+        })
+    }
+}
+
+impl ChatProvider for OpenRouterChat {
+    fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
+        self.0.chat_completion(model, messages, tools, Self::routing_extra())
     }
 
     fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
@@ -158,11 +163,7 @@ impl ChatProvider for OpenRouterChat {
         let tools = tools.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let extra = json!({
-                "reasoning": { "enabled": false },
-                "provider": { "sort": "throughput" },
-            });
-            let _ = tx.send(client.chat_completion(&model, &messages, &tools, extra));
+            let _ = tx.send(client.chat_completion(&model, &messages, &tools, Self::routing_extra()));
         });
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -177,11 +178,7 @@ impl ChatProvider for OpenRouterChat {
     }
 
     fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
-        let extra = json!({
-            "reasoning": { "enabled": false },
-            "provider": { "sort": "throughput" },
-        });
-        self.0.text_completion(model, system, user, extra)
+        self.0.text_completion(model, system, user, Self::routing_extra())
     }
 }
 

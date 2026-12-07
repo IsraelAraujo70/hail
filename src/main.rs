@@ -40,8 +40,8 @@ mod bombadil_tests;
 #[cfg(target_os = "macos")]
 mod webkit_store;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -118,29 +118,33 @@ pub fn split_sentence_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
+#[derive(Default)]
+struct SpeechState {
+    epoch: u64,
+    speaking: bool,
+    paused: bool,
+    current_text: String,
+    sentence_idx: usize,
+    child: Option<std::process::Child>,
+    queue: VecDeque<String>,
+}
+
 /// Interruptible text-to-speech controller (`say` on macOS, `espeak-ng`/`espeak` on Linux).
 /// Supports immediate stop, pause/resume (SIGSTOP/SIGCONT), sentence-level highlight tracking,
-/// and playback speed changes without restarting from the first sentence.
+/// sequential queueing for back-to-back agent utterances, and playback speed changes without
+/// restarting from the first sentence.
 pub struct SpeechPlayer {
     pub speaking: AtomicBool,
-    pub paused: AtomicBool,
     pub rate_pct: AtomicU32,
-    current_text: Mutex<String>,
-    sentence_idx: std::sync::atomic::AtomicUsize,
-    child: Mutex<Option<std::process::Child>>,
-    epoch: AtomicU64,
+    state: Mutex<SpeechState>,
 }
 
 impl Default for SpeechPlayer {
     fn default() -> Self {
         Self {
             speaking: AtomicBool::new(false),
-            paused: AtomicBool::new(false),
             rate_pct: AtomicU32::new(100),
-            current_text: Mutex::new(String::new()),
-            sentence_idx: std::sync::atomic::AtomicUsize::new(0),
-            child: Mutex::new(None),
-            epoch: AtomicU64::new(0),
+            state: Mutex::new(SpeechState::default()),
         }
     }
 }
@@ -155,7 +159,21 @@ impl SpeechPlayer {
         }
     }
 
-    fn spawn_tts(text: &str, rate_pct: u32) -> Option<std::process::Child> {
+    pub fn is_epoch(&self, epoch: u64) -> bool {
+        self.state.lock().unwrap().epoch == epoch
+    }
+
+    fn kill_child(mut child: std::process::Child) {
+        #[cfg(unix)]
+        unsafe {
+            // Resume before killing so a SIGSTOP'd child exits promptly.
+            libc::kill(child.id() as libc::pid_t, libc::SIGCONT);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn spawn_tts(text: String, rate_pct: u32) -> Option<std::process::Child> {
         use std::io::Write;
         let clamped = rate_pct.clamp(75, 250);
         #[cfg(target_os = "macos")]
@@ -171,7 +189,8 @@ impl SpeechPlayer {
         ];
 
         for (bin, args) in candidates {
-            // Text goes in on stdin so text starting with "-" is never parsed as a CLI flag.
+            // Text goes in on stdin (via a background writer thread so large unpunctuated text
+            // never blocks on the OS pipe buffer) and can never be parsed as a CLI flag.
             if let Ok(mut child) = std::process::Command::new(bin)
                 .args(args)
                 .stdin(std::process::Stdio::piped())
@@ -180,7 +199,10 @@ impl SpeechPlayer {
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+                    let bytes = text.into_bytes();
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                    });
                 }
                 return Some(child);
             }
@@ -189,74 +211,87 @@ impl SpeechPlayer {
     }
 
     pub fn stop(&self, shared: &Shared) -> bool {
-        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
-        self.paused.store(false, Ordering::SeqCst);
-        self.sentence_idx.store(0, Ordering::SeqCst);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.current_text.lock().unwrap().clear();
-        if let Some(mut child) = self.child.lock().unwrap().take() {
-            #[cfg(unix)]
-            unsafe {
-                // Resume before killing so a SIGSTOP'd child exits promptly.
-                libc::kill(child.id() as libc::pid_t, libc::SIGCONT);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+        let (was_speaking, old_child, stop_epoch) = {
+            let mut st = self.state.lock().unwrap();
+            let was = st.speaking;
+            st.epoch += 1;
+            st.speaking = false;
+            st.paused = false;
+            st.sentence_idx = 0;
+            st.current_text.clear();
+            st.queue.clear();
+            self.speaking.store(false, Ordering::SeqCst);
+            shared.mic.muted.store(false, Ordering::Relaxed);
+            (was, st.child.take(), st.epoch)
+        };
+        if let Some(child) = old_child {
+            Self::kill_child(child);
         }
-        shared.mic.muted.store(false, Ordering::Relaxed);
-        shared.ui(|ui, _| {
-            ui.tts_speaking = false;
-            ui.tts_paused = false;
-            ui.tts_text.clear();
-            ui.tts_active_range = None;
+        shared.ui(move |ui, _| {
+            if ui.shared.speech.is_epoch(stop_epoch) {
+                ui.tts_speaking = false;
+                ui.tts_paused = false;
+                ui.tts_text.clear();
+                ui.tts_active_range = None;
+            }
         });
         was_speaking
     }
 
     pub fn toggle_pause(&self, shared: &Shared) -> bool {
-        if !self.speaking.load(Ordering::SeqCst) {
-            return false;
-        }
-        let next_paused = !self.paused.load(Ordering::SeqCst);
-        #[cfg(unix)]
-        if let Some(child) = self.child.lock().unwrap().as_ref() {
-            let sig = if next_paused { libc::SIGSTOP } else { libc::SIGCONT };
-            unsafe {
-                libc::kill(child.id() as libc::pid_t, sig);
+        let (next_paused, my_epoch) = {
+            let mut st = self.state.lock().unwrap();
+            if !st.speaking {
+                return false;
             }
-        }
-        self.paused.store(next_paused, Ordering::SeqCst);
-        // Unmute mic while paused so the user can speak cleanly; mute again on resume.
-        shared.mic.muted.store(!next_paused, Ordering::Relaxed);
+            let next_paused = !st.paused;
+            st.paused = next_paused;
+            #[cfg(unix)]
+            if let Some(child) = st.child.as_ref() {
+                let sig = if next_paused { libc::SIGSTOP } else { libc::SIGCONT };
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, sig);
+                }
+            }
+            // Unmute mic while paused so the user can speak cleanly; mute again on resume.
+            shared.mic.muted.store(!next_paused, Ordering::Relaxed);
+            (next_paused, st.epoch)
+        };
         shared.ui(move |ui, _| {
-            ui.tts_paused = next_paused;
+            if ui.shared.speech.is_epoch(my_epoch) {
+                ui.tts_paused = next_paused;
+            }
         });
         next_paused
     }
 
     pub fn cycle_speed(shared: &Arc<Shared>) -> u32 {
-        let cur = shared.speech.rate_pct.load(Ordering::SeqCst);
-        let next = Self::next_speed(cur);
-        shared.speech.rate_pct.store(next, Ordering::SeqCst);
+        let (next, restart) = {
+            let st = shared.speech.state.lock().unwrap();
+            let cur = shared.speech.rate_pct.load(Ordering::SeqCst);
+            let next = Self::next_speed(cur);
+            shared.speech.rate_pct.store(next, Ordering::SeqCst);
+            let restart = (st.speaking && !st.paused && !st.current_text.is_empty()).then(|| (st.current_text.clone(), st.sentence_idx));
+            (next, restart)
+        };
         shared.ui(move |ui, _| {
             ui.tts_speed_pct = next;
         });
         // If actively speaking (and not paused), restart at the current sentence at the new speed.
-        if shared.speech.speaking.load(Ordering::SeqCst) && !shared.speech.paused.load(Ordering::SeqCst) {
-            let text = shared.speech.current_text.lock().unwrap().clone();
-            let idx = shared.speech.sentence_idx.load(Ordering::SeqCst);
-            if !text.is_empty() {
-                Self::speak_from(shared, &text, idx, true);
-            }
+        if let Some((text, idx)) = restart {
+            Self::speak_from(shared, &text, idx, true, true);
         }
         next
     }
 
+    /// Speaks `text`. `force = true` (user-triggered Read Aloud) interrupts any active speech;
+    /// `force = false` (agent-triggered) respects the voice-reply setting and queues sequentially
+    /// behind an in-progress utterance so consecutive agent announcements never cut each other off.
     pub fn speak(shared: &Arc<Shared>, text: &str, force: bool) {
-        Self::speak_from(shared, text, 0, force);
+        Self::speak_from(shared, text, 0, force, force);
     }
 
-    fn speak_from(shared: &Arc<Shared>, text: &str, start_idx: usize, force: bool) {
+    fn speak_from(shared: &Arc<Shared>, text: &str, start_idx: usize, force: bool, interrupt: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -271,91 +306,197 @@ impl SpeechPlayer {
             return;
         }
         let start_idx = start_idx.min(ranges.len() - 1);
-        let player = &shared.speech;
-        // Stop any earlier speech cleanly before starting the new utterance.
-        player.stop(shared);
-        let my_epoch = player.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let rate = player.rate_pct.load(Ordering::SeqCst);
         let first_range = ranges[start_idx];
-        let Some(child) = Self::spawn_tts(&trimmed[first_range.0..first_range.1], rate) else {
-            return;
+        let player = &shared.speech;
+
+        let (my_epoch, old_child) = {
+            let mut st = player.state.lock().unwrap();
+            if !interrupt && st.speaking {
+                st.queue.push_back(trimmed.to_owned());
+                return;
+            }
+            st.epoch += 1;
+            let my_epoch = st.epoch;
+            let old_child = st.child.take();
+            if interrupt {
+                st.queue.clear();
+            }
+            st.current_text = trimmed.to_owned();
+            st.sentence_idx = start_idx;
+            st.speaking = true;
+            st.paused = false;
+            player.speaking.store(true, Ordering::SeqCst);
+            shared.mic.muted.store(true, Ordering::Relaxed);
+            (my_epoch, old_child)
         };
-        *player.child.lock().unwrap() = Some(child);
-        *player.current_text.lock().unwrap() = trimmed.to_owned();
-        player.sentence_idx.store(start_idx, Ordering::SeqCst);
-        player.speaking.store(true, Ordering::SeqCst);
-        player.paused.store(false, Ordering::SeqCst);
-        shared.mic.muted.store(true, Ordering::Relaxed);
+
+        if let Some(child) = old_child {
+            Self::kill_child(child);
+        }
+
         let ui_text = trimmed.to_owned();
         shared.ui(move |ui, _| {
-            ui.tts_speaking = true;
-            ui.tts_paused = false;
-            ui.tts_text = ui_text;
-            ui.tts_active_range = Some(first_range);
+            if ui.shared.speech.is_epoch(my_epoch) {
+                ui.tts_speaking = true;
+                ui.tts_paused = false;
+                ui.tts_text = ui_text;
+                ui.tts_active_range = Some(first_range);
+            }
         });
 
         let shared_bg = Arc::clone(shared);
-        let full_text = trimmed.to_owned();
+        let initial_text = trimmed.to_owned();
         std::thread::spawn(move || {
-            for (offset, &range) in ranges[start_idx..].iter().enumerate() {
-                let idx = start_idx + offset;
-                if offset > 0 {
-                    if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
-                        return;
-                    }
-                    while shared_bg.speech.paused.load(Ordering::SeqCst) {
-                        if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
-                            return;
+            let mut cur_text = initial_text;
+            let mut cur_start = start_idx;
+            loop {
+                let ranges = split_sentence_ranges(&cur_text);
+                if !ranges.is_empty() {
+                    let from = cur_start.min(ranges.len() - 1);
+                    for (offset, &range) in ranges[from..].iter().enumerate() {
+                        let idx = from + offset;
+                        loop {
+                            let (stale, paused) = {
+                                let st = shared_bg.speech.state.lock().unwrap();
+                                (st.epoch != my_epoch, st.paused)
+                            };
+                            if stale {
+                                return;
+                            }
+                            if !paused {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(35));
                         }
-                        std::thread::sleep(Duration::from_millis(35));
-                    }
-                    let rate = shared_bg.speech.rate_pct.load(Ordering::SeqCst);
-                    let Some(next_child) = Self::spawn_tts(&full_text[range.0..range.1], rate) else {
-                        break;
-                    };
-                    *shared_bg.speech.child.lock().unwrap() = Some(next_child);
-                    shared_bg.speech.sentence_idx.store(idx, Ordering::SeqCst);
-                    shared_bg.ui(move |ui, _| {
-                        ui.tts_active_range = Some(range);
-                    });
-                }
-                loop {
-                    if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
-                        return;
-                    }
-                    let done = {
-                        let mut slot = shared_bg.speech.child.lock().unwrap();
-                        match slot.as_mut() {
-                            Some(ch) => match ch.try_wait() {
-                                Ok(Some(_)) | Err(_) => {
-                                    *slot = None;
-                                    true
+
+                        let rate = shared_bg.speech.rate_pct.load(Ordering::SeqCst);
+                        let Some(child) = Self::spawn_tts(cur_text[range.0..range.1].to_owned(), rate) else {
+                            break;
+                        };
+                        let replaced = {
+                            let mut st = shared_bg.speech.state.lock().unwrap();
+                            if st.epoch != my_epoch {
+                                drop(st);
+                                Self::kill_child(child);
+                                return;
+                            }
+                            #[cfg(unix)]
+                            if st.paused {
+                                unsafe {
+                                    libc::kill(child.id() as libc::pid_t, libc::SIGSTOP);
                                 }
-                                Ok(None) => false,
-                            },
-                            None => true,
+                            }
+                            st.sentence_idx = idx;
+                            st.child.replace(child)
+                        };
+                        if let Some(prev) = replaced {
+                            Self::kill_child(prev);
                         }
-                    };
-                    if done {
-                        break;
+                        shared_bg.ui(move |ui, _| {
+                            if ui.shared.speech.is_epoch(my_epoch) {
+                                ui.tts_active_range = Some(range);
+                            }
+                        });
+
+                        loop {
+                            let (stale, done) = {
+                                let mut st = shared_bg.speech.state.lock().unwrap();
+                                if st.epoch != my_epoch {
+                                    (true, true)
+                                } else {
+                                    let finished = match st.child.as_mut() {
+                                        Some(ch) => match ch.try_wait() {
+                                            Ok(Some(_)) | Err(_) => {
+                                                st.child = None;
+                                                true
+                                            }
+                                            Ok(None) => false,
+                                        },
+                                        None => true,
+                                    };
+                                    (false, finished)
+                                }
+                            };
+                            if stale {
+                                return;
+                            }
+                            if done {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(35));
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(35));
                 }
-            }
-            // Short acoustic tail so always-listening VAD doesn't catch room echo.
-            std::thread::sleep(Duration::from_millis(180));
-            if shared_bg.speech.epoch.load(Ordering::SeqCst) == my_epoch {
-                shared_bg.speech.speaking.store(false, Ordering::SeqCst);
-                shared_bg.speech.paused.store(false, Ordering::SeqCst);
-                shared_bg.speech.sentence_idx.store(0, Ordering::SeqCst);
-                shared_bg.speech.current_text.lock().unwrap().clear();
-                shared_bg.mic.muted.store(false, Ordering::Relaxed);
-                shared_bg.ui(|ui, _| {
-                    ui.tts_speaking = false;
-                    ui.tts_paused = false;
-                    ui.tts_text.clear();
-                    ui.tts_active_range = None;
+
+                // Check for another queued agent utterance before entering the acoustic tail.
+                let queued_now = {
+                    let mut st = shared_bg.speech.state.lock().unwrap();
+                    if st.epoch != my_epoch {
+                        return;
+                    }
+                    st.queue.pop_front().map(|next| {
+                        st.current_text = next.clone();
+                        st.sentence_idx = 0;
+                        next
+                    })
+                };
+                if let Some(next_text) = queued_now {
+                    let next_range = split_sentence_ranges(&next_text).into_iter().next();
+                    let ui_next = next_text.clone();
+                    shared_bg.ui(move |ui, _| {
+                        if ui.shared.speech.is_epoch(my_epoch) {
+                            ui.tts_text = ui_next;
+                            ui.tts_active_range = next_range;
+                        }
+                    });
+                    cur_text = next_text;
+                    cur_start = 0;
+                    continue;
+                }
+
+                // Short acoustic tail so always-listening VAD doesn't catch room echo.
+                std::thread::sleep(Duration::from_millis(180));
+                let queued_after_tail = {
+                    let mut st = shared_bg.speech.state.lock().unwrap();
+                    if st.epoch != my_epoch {
+                        return;
+                    }
+                    if let Some(next) = st.queue.pop_front() {
+                        st.current_text = next.clone();
+                        st.sentence_idx = 0;
+                        Some(next)
+                    } else {
+                        st.speaking = false;
+                        st.paused = false;
+                        st.sentence_idx = 0;
+                        st.current_text.clear();
+                        shared_bg.speech.speaking.store(false, Ordering::SeqCst);
+                        shared_bg.mic.muted.store(false, Ordering::Relaxed);
+                        None
+                    }
+                };
+                if let Some(next_text) = queued_after_tail {
+                    let next_range = split_sentence_ranges(&next_text).into_iter().next();
+                    let ui_next = next_text.clone();
+                    shared_bg.ui(move |ui, _| {
+                        if ui.shared.speech.is_epoch(my_epoch) {
+                            ui.tts_text = ui_next;
+                            ui.tts_active_range = next_range;
+                        }
+                    });
+                    cur_text = next_text;
+                    cur_start = 0;
+                    continue;
+                }
+                shared_bg.ui(move |ui, _| {
+                    if ui.shared.speech.is_epoch(my_epoch) {
+                        ui.tts_speaking = false;
+                        ui.tts_paused = false;
+                        ui.tts_text.clear();
+                        ui.tts_active_range = None;
+                    }
                 });
+                break;
             }
         });
     }
@@ -375,8 +516,8 @@ pub struct Shared {
     pub loading: AtomicBool,
     /// Interruptible text-to-speech playback state.
     pub speech: SpeechPlayer,
-    /// Latest steering instruction sent by the user while the agent is already working.
-    pub steer: Mutex<Option<String>>,
+    /// Latest steering instruction (text, voice) sent by the user while the agent is already working.
+    pub steer: Mutex<Option<(String, bool)>>,
     /// Unfinished run that can be resumed with one click or by voice.
     pub resumable: Mutex<Option<ResumableRun>>,
     /// Title, URL, persona, pin and group state of each tab and the active index, for the agent.
@@ -739,7 +880,7 @@ impl Browser for PageHandle {
     }
 
     fn take_steer(&self) -> Option<String> {
-        self.0.steer.lock().unwrap().take()
+        self.0.steer.lock().unwrap().take().map(|(text, _)| text)
     }
 }
 
@@ -771,6 +912,10 @@ fn local_command(text: &str) -> Option<Local> {
         "bloquear senhas" | "bloquear minhas senhas" | "trancar senhas" | "bloquear bitwarden" | "bloquear cofre" => Some(Local::LockPasswords),
         _ => None,
     }
+}
+
+pub(crate) fn is_local_command(text: &str) -> bool {
+    local_command(text).is_some()
 }
 
 /// A request heard or typed: handled locally, steered mid-run, or queued for the agent.
@@ -838,7 +983,23 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
             });
         }
         Some(Local::ResumeAgent) | None => {
-            let steering = shared.working.load(Ordering::Relaxed);
+            // Only steer an active, non-cancelling run; if the run finishes in the tiny window
+            // between reading `working` and writing `steer`, fall back cleanly to a normal Run
+            // so user input is never silently stranded.
+            let mut steering = shared.working.load(Ordering::SeqCst) && !shared.cancel.load(Ordering::SeqCst);
+            if steering {
+                *shared.steer.lock().unwrap() = Some((text.to_owned(), voice));
+                if !shared.working.load(Ordering::SeqCst) || shared.cancel.load(Ordering::SeqCst) {
+                    if let Some((cmd, v)) = shared.steer.lock().unwrap().take() {
+                        steering = false;
+                        shared.set_resumable(None);
+                        let _ = shared.commands.send(AgentCommand::Run { command: cmd, voice: v });
+                    }
+                }
+            } else {
+                shared.set_resumable(None);
+                let _ = shared.commands.send(AgentCommand::Run { command: text.to_owned(), voice });
+            }
             shared.ui(move |ui, _| {
                 ui.heard = heard.clone();
                 if steering {
@@ -848,13 +1009,6 @@ pub fn request(shared: &Arc<Shared>, text: &str, voice: bool) {
                     ui.add_log(Role::User, heard, voice);
                 }
             });
-            if steering {
-                // Redirect the running agent between steps instead of waiting for the entire run.
-                *shared.steer.lock().unwrap() = Some(text.to_owned());
-            } else {
-                shared.set_resumable(None);
-                let _ = shared.commands.send(AgentCommand::Run { command: text.to_owned(), voice });
-            }
         }
     }
 }
@@ -934,14 +1088,21 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sen
                 a.client = client;
                 a
             }
-            slot => &mut slot.insert((config.agent_provider.clone(), Agent::new(client, config.model.clone()))).1,
+            slot => {
+                // Carry any resumable checkpoint across provider/model switches so the visible
+                // Resume banner and Agent state never diverge.
+                let carried_paused = slot.as_mut().and_then(|(_, old)| old.take_paused());
+                let mut fresh = Agent::new(client, config.model.clone());
+                fresh.restore_paused(carried_paused);
+                &mut slot.insert((config.agent_provider.clone(), fresh)).1
+            }
         };
         agent.instructions = config.instructions.clone();
         agent.memory = shared.memory.clone();
         agent.show_cursor = config.show_cursor;
-        shared.cancel.store(false, Ordering::Relaxed);
+        shared.cancel.store(false, Ordering::SeqCst);
         shared.steer.lock().unwrap().take();
-        shared.working.store(true, Ordering::Relaxed);
+        shared.working.store(true, Ordering::SeqCst);
         shared.set_resumable(None);
         shared.ui(|ui, tx| {
             ui.busy = true;
@@ -955,7 +1116,15 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sen
             AgentCommand::Resume => agent.resume(&page, &shared.cancel),
             AgentCommand::ClearPaused => unreachable!(),
         };
-        shared.working.store(false, Ordering::Relaxed);
+        shared.working.store(false, Ordering::SeqCst);
+        // Drain any steering instruction that arrived right as the run exited so it runs next
+        // instead of being silently lost (unless the user explicitly cancelled).
+        let unconsumed_steer = if shared.cancel.load(Ordering::SeqCst) {
+            shared.steer.lock().unwrap().take();
+            None
+        } else {
+            shared.steer.lock().unwrap().take()
+        };
         shared.ui(|ui, _| {
             ui.busy = false;
             ui.stopping = false;
@@ -964,11 +1133,15 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sen
             ui.live_status.clear();
         });
         // Surface resumable state whenever the agent stopped, was taken over, or paused at its step limit.
-        let resumable = agent.paused().map(|p| ResumableRun {
-            command: p.command.clone(),
-            steps_done: p.steps.len(),
-            reason: p.reason,
-        });
+        let resumable = if unconsumed_steer.is_some() {
+            None
+        } else {
+            agent.paused().map(|p| ResumableRun {
+                command: p.command.clone(),
+                steps_done: p.steps.len(),
+                reason: p.reason,
+            })
+        };
         shared.set_resumable(resumable);
         // Skipper hops when a request lands and winces when one fails.
         let mood = match &outcome {
@@ -998,23 +1171,19 @@ fn agent_thread(shared: Arc<Shared>, commands: Receiver<AgentCommand>, idle: Sen
                 shared.status(tr("status.took_over"), Kind::Done);
                 shared.log(Role::Note, tr("note.took_over"));
             }
-            Outcome::Paused(agent::PauseReason::StepLimit(n)) => {
+            Outcome::Paused(n) => {
                 let msg = tr_with("agent.paused_steps", &[("count", &n)]);
                 shared.status(&msg, Kind::Done);
                 shared.log(Role::Note, &msg);
-            }
-            Outcome::Paused(agent::PauseReason::Stopped) => {
-                shared.status(tr("status.cancelled"), Kind::Done);
-                shared.log(Role::Note, tr("status.cancelled"));
-            }
-            Outcome::Paused(agent::PauseReason::TakenOver) => {
-                shared.status(tr("status.took_over"), Kind::Done);
-                shared.log(Role::Note, tr("note.took_over"));
             }
             Outcome::Failed(e) => {
                 shared.status(&e, Kind::Error);
                 shared.log(Role::Error, &e);
             }
+        }
+        if let Some((steer_cmd, steer_voice)) = unconsumed_steer {
+            let _ = shared.commands.send(AgentCommand::Run { command: steer_cmd, voice: steer_voice });
+            continue;
         }
         let _ = idle.send(());
     }

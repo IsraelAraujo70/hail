@@ -30,6 +30,8 @@ const MAX_OUTPUT_BYTES: usize = 128 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(35);
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_millis(450);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub const PROVIDER: Provider = Provider {
     id: "antigravity",
@@ -121,7 +123,10 @@ impl Drop for AcpProcess {
 }
 
 impl AcpProcess {
-    fn spawn(binary: &Path, cwd: PathBuf) -> Result<Self, String> {
+    fn spawn(binary: &Path, cwd: PathBuf, cancel: Option<&AtomicBool>) -> Result<Self, String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Antigravity cancelled the turn.".into());
+        }
         fs::create_dir_all(&cwd).map_err(|e| format!("create Antigravity scratch dir: {e}"))?;
         let mut child = Command::new(binary)
             .arg("acp")
@@ -207,17 +212,28 @@ impl AcpProcess {
             }),
             None,
             None,
-            None,
+            cancel,
+            Some(Instant::now() + CONTROL_RPC_TIMEOUT),
         )?;
         proc.supports_system_prompt_append = init["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"].as_bool() == Some(true);
 
         // `agy acp` 1.5+ requires an eager `authenticate` call before `session/new` even when the
         // user is already signed in (matching T3 Code's `authenticateEagerly: true`).
         if let Some(method_id) = pick_auth_method(&init) {
-            match proc.rpc("authenticate", json!({"methodId": method_id}), None, None, None) {
+            match proc.rpc(
+                "authenticate",
+                json!({"methodId": method_id}),
+                None,
+                None,
+                cancel,
+                Some(Instant::now() + CONTROL_RPC_TIMEOUT),
+            ) {
                 Ok(_) => {}
                 // Older ACP servers that do not expose `authenticate` return -32601.
                 Err(e) if e.contains("(-32601)") => {}
+                Err(e) if e.contains("timed out") => {
+                    return Err("Sign in to Antigravity CLI first (run `agy acp --login` in Terminal).".into());
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -243,9 +259,25 @@ impl AcpProcess {
         }));
     }
 
+    fn close_session_async(&mut self, sid: &str) {
+        let id = self.next_id;
+        self.next_id += 1;
+        if self
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/close",
+                "params": {"sessionId": sid},
+            }))
+            .is_err()
+        {
+            self.dirty = true;
+        }
+    }
+
     fn close_active_session(&mut self) {
         if let Some(prev) = self.session.take() {
-            let _ = self.rpc("session/close", json!({"sessionId": prev.id}), None, None, None);
+            self.close_session_async(&prev.id);
         }
     }
 
@@ -256,6 +288,7 @@ impl AcpProcess {
         mut collect_text: Option<&mut String>,
         cancel_sid: Option<&str>,
         cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> Result<Value, String> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("Antigravity cancelled the turn.".into());
@@ -266,6 +299,10 @@ impl AcpProcess {
 
         let mut cancel_sent_at: Option<Instant> = None;
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                self.dirty = true;
+                return Err(format!("Antigravity ACP timed out waiting for {method}."));
+            }
             let line = match self.lines_rx.recv_timeout(CANCEL_POLL_INTERVAL) {
                 Ok(Some(line)) => line,
                 Ok(None) => {
@@ -405,6 +442,7 @@ impl AcpProcess {
             Some(&mut collected),
             Some(&sid),
             cancel,
+            None,
         );
 
         let result = match prompt_res {
@@ -450,11 +488,11 @@ impl AcpProcess {
                 }
             });
         }
-        let session = self.rpc("session/new", session_params, None, None, cancel)?;
+        let session = self.rpc("session/new", session_params, None, None, cancel, Some(Instant::now() + SESSION_RPC_TIMEOUT))?;
         let sid = session["sessionId"].as_str().ok_or("Antigravity ACP returned no sessionId")?.to_owned();
 
         if !model.is_empty() {
-            self.select_model(&sid, model, &session)?;
+            self.select_model(&sid, model, &session, cancel)?;
         }
         Ok(sid)
     }
@@ -481,8 +519,9 @@ impl AcpProcess {
             Some(&mut collected),
             Some(&sid),
             None,
+            None,
         );
-        let _ = self.rpc("session/close", json!({"sessionId": sid}), None, None, None);
+        self.close_session_async(&sid);
 
         let result = prompt_res?;
         if result["stopReason"].as_str() == Some("cancelled") {
@@ -491,7 +530,8 @@ impl AcpProcess {
         Ok(collected.trim().to_owned())
     }
 
-    fn select_model(&mut self, sid: &str, model: &str, session: &Value) -> Result<(), String> {
+    fn select_model(&mut self, sid: &str, model: &str, session: &Value, cancel: Option<&AtomicBool>) -> Result<(), String> {
+        let deadline = || Some(Instant::now() + SESSION_RPC_TIMEOUT);
         let current_model = session["models"]["currentModelId"].as_str().unwrap_or("");
         let available_models: Vec<&str> = session["models"]["availableModels"]
             .as_array()
@@ -525,28 +565,28 @@ impl AcpProcess {
             if !exact_advertised && family_advertised && thinking_config.is_some() {
                 if current_model != family {
                     if let Some((mid, _)) = &model_config {
-                        let resp = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": family}), None, None, None)?;
+                        let resp = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": family}), None, None, cancel, deadline())?;
                         let updated_thinking = find_option(resp["configOptions"].as_array(), "thought_level", None).or(thinking_config);
                         if let Some((tid, cur)) = updated_thinking
                             && cur != effort
                         {
-                            let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, None);
+                            let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, cancel, deadline());
                         }
                         return Ok(());
                     }
-                    self.rpc("session/set_model", json!({"sessionId": sid, "modelId": family}), None, None, None)?;
+                    self.rpc("session/set_model", json!({"sessionId": sid, "modelId": family}), None, None, cancel, deadline())?;
                 }
                 if let Some((tid, cur)) = thinking_config
                     && cur != effort
                 {
-                    let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, None);
+                    let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, cancel, deadline());
                 }
                 return Ok(());
             }
         }
 
         // Prefer `session/set_model` (works on agy 1.5+ with full model IDs like `gemini-4-hydrogen-low`).
-        let set_model_err = match self.rpc("session/set_model", json!({"sessionId": sid, "modelId": model}), None, None, None) {
+        let set_model_err = match self.rpc("session/set_model", json!({"sessionId": sid, "modelId": model}), None, None, cancel, deadline()) {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
@@ -554,15 +594,15 @@ impl AcpProcess {
         // Fallback for runtimes exposing separate `model` + `thought_level` config options.
         if let Some((mid, _)) = &model_config {
             if let Some((family, effort)) = split_model_effort(model)
-                && let Ok(resp) = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": family}), None, None, None)
+                && let Ok(resp) = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": family}), None, None, cancel, deadline())
             {
                 let tid = find_option(resp["configOptions"].as_array(), "thought_level", None).or(thinking_config);
                 if let Some((tid, _)) = tid {
-                    let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, None);
+                    let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, cancel, deadline());
                 }
                 return Ok(());
             }
-            if self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": model}), None, None, None).is_ok() {
+            if self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": mid, "value": model}), None, None, cancel, deadline()).is_ok() {
                 return Ok(());
             }
         }
@@ -570,10 +610,10 @@ impl AcpProcess {
         // Fallback for runtimes where `session/set_model` takes a base model family ID and
         // reasoning effort is set separately via `thought_level`.
         if let Some((family, effort)) = split_model_effort(model)
-            && self.rpc("session/set_model", json!({"sessionId": sid, "modelId": family}), None, None, None).is_ok()
+            && self.rpc("session/set_model", json!({"sessionId": sid, "modelId": family}), None, None, cancel, deadline()).is_ok()
         {
             if let Some((tid, _)) = thinking_config {
-                let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, None);
+                let _ = self.rpc("session/set_config_option", json!({"sessionId": sid, "configId": tid, "value": effort}), None, None, cancel, deadline());
             }
             return Ok(());
         }
@@ -593,7 +633,7 @@ fn pick_auth_method(init: &Value) -> Option<&str> {
     if has("oauth-personal") {
         return Some("oauth-personal");
     }
-    methods.first().and_then(|m| m["id"].as_str())
+    None
 }
 
 fn split_model_effort(model: &str) -> Option<(&str, &str)> {
@@ -623,20 +663,20 @@ struct AntigravityChat {
 
 impl ChatProvider for AntigravityChat {
     fn chat(&self, model: &str, messages: &[Value], tools: &Value) -> Result<Value, String> {
-        self.with_proc(|proc| proc.chat_turn(model, messages, tools, None))
+        self.with_proc(None, |proc| proc.chat_turn(model, messages, tools, None))
     }
 
     fn chat_cancellable(&self, model: &str, messages: &[Value], tools: &Value, cancel: &AtomicBool) -> Result<Value, String> {
-        self.with_proc(|proc| proc.chat_turn(model, messages, tools, Some(cancel)))
+        self.with_proc(Some(cancel), |proc| proc.chat_turn(model, messages, tools, Some(cancel)))
     }
 
     fn complete_text(&self, model: &str, system: &str, user: &str) -> Result<String, String> {
-        self.with_proc(|proc| proc.text_turn(model, system, user))
+        self.with_proc(None, |proc| proc.text_turn(model, system, user))
     }
 }
 
 impl AntigravityChat {
-    fn with_proc<T>(&self, f: impl FnOnce(&mut AcpProcess) -> Result<T, String>) -> Result<T, String> {
+    fn with_proc<T>(&self, cancel: Option<&AtomicBool>, f: impl FnOnce(&mut AcpProcess) -> Result<T, String>) -> Result<T, String> {
         let lock = WARM_ACP.get_or_init(|| Mutex::new(None));
         let mut guard = lock.lock().unwrap();
         let needs_spawn = match guard.as_mut() {
@@ -646,7 +686,7 @@ impl AntigravityChat {
         if needs_spawn {
             *guard = None;
             let cwd = config::dir().join("antigravity-acp-cwd");
-            *guard = Some(AcpProcess::spawn(&self.binary, cwd)?);
+            *guard = Some(AcpProcess::spawn(&self.binary, cwd, cancel)?);
         }
         let proc = guard.as_mut().unwrap();
         let res = f(proc);
@@ -716,19 +756,21 @@ fn format_compact_tools(tools: &Value) -> String {
 }
 
 fn format_all_turns(messages: &[Value], call_names: &mut HashMap<String, String>) -> String {
-    format_turns(messages, call_names)
+    format_turns(messages, call_names, false)
 }
 
 fn format_delta_turns(delta: &[Value], call_names: &mut HashMap<String, String>) -> String {
-    let body = format_turns(delta, call_names);
+    // The warm ACP session already generated the leading assistant message in `delta`; record its
+    // tool call IDs for tool-result labeling without echoing it back as redundant text.
+    let body = format_turns(delta, call_names, true);
     format!(
         "Next step results below. Return ONLY raw JSON {{\"tool_calls\":[{{\"name\":\"...\",\"arguments\":{{...}}}}]}} (no prose, no markdown fences, never use local tools).\n\n{body}"
     )
 }
 
-fn format_turns(messages: &[Value], call_names: &mut HashMap<String, String>) -> String {
+fn format_turns(messages: &[Value], call_names: &mut HashMap<String, String>, skip_leading_assistant: bool) -> String {
     let mut turns: Vec<String> = Vec::new();
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         match msg["role"].as_str().unwrap_or("") {
             "user" => {
                 if let Some(s) = msg["content"].as_str() {
@@ -747,7 +789,7 @@ fn format_turns(messages: &[Value], call_names: &mut HashMap<String, String>) ->
                         }
                         rendered.push(format!("{name}({args})"));
                     }
-                    if !rendered.is_empty() {
+                    if !rendered.is_empty() && !(skip_leading_assistant && idx == 0) {
                         turns.push(format!("ASSISTANT:\n{}", rendered.join("\n")));
                     }
                 }
@@ -975,9 +1017,10 @@ for line in sys.stdin:
             assert perm_reply["result"]["outcome"]["outcome"] == "cancelled"
             reply = json.dumps({"tool_calls": [{"name": "click", "arguments": {"index": 2, "finish": False}}]})
         else:
-            # Step 2 must reuse sess-1 and only send incremental delta (no full Tools: block).
+            # Step 2 must reuse sess-1 and only send incremental delta (no full Tools: block or echoed assistant turn).
             assert msg["params"]["sessionId"] == "sess-1", f"expected reused session, got {msg['params']['sessionId']}"
             assert "Tools:" not in prompt_text, "delta turn must not resend full tool list"
+            assert "ASSISTANT:" not in prompt_text, "delta turn must not echo own assistant turn"
             assert "TOOL RESULT (click): clicked" in prompt_text
             reply = json.dumps({"tool_calls": [{"name": "done", "arguments": {"summary": f"sessions={new_count}"}}]})
         print(json.dumps({
@@ -992,7 +1035,7 @@ for line in sys.stdin:
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut proc = AcpProcess::spawn(&script, dir.join("cwd")).unwrap();
+        let mut proc = AcpProcess::spawn(&script, dir.join("cwd"), None).unwrap();
         assert!(proc.supports_system_prompt_append);
         let tools = agent::tools(&["Personal".into(), "Work".into()]);
         let mut messages = vec![
@@ -1051,7 +1094,7 @@ for line in sys.stdin:
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut proc = AcpProcess::spawn(&script, dir.join("cwd")).unwrap();
+        let mut proc = AcpProcess::spawn(&script, dir.join("cwd"), None).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let c2 = Arc::clone(&cancel);
         std::thread::spawn(move || {
@@ -1147,7 +1190,7 @@ for line in sys.stdin:
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut proc = AcpProcess::spawn(&script, dir.join("cwd")).unwrap();
+        let mut proc = AcpProcess::spawn(&script, dir.join("cwd"), None).unwrap();
         let messages = vec![json!({"role": "user", "content": "Go back"})];
 
         // Turn 1: `session/set_model` rejects combined ID, falls back to `configOptions` (`llm_model` + updated `thinking_v2`).

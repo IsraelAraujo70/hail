@@ -159,12 +159,34 @@ impl ClaudeCodeChat {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdin_writer {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_reader {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_reader {
+                    let _ = h.join();
+                }
                 return Err("cancelled".into());
             }
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) => std::thread::sleep(Duration::from_millis(35)),
-                Err(e) => return Err(tr_with("providers.claude_code.cli_error", &[("error", &e)])),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdin_writer {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(tr_with("providers.claude_code.cli_error", &[("error", &e)]));
+                }
             }
         };
 
