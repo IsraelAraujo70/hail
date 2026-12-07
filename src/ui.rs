@@ -6390,6 +6390,24 @@ fn panel_hotkey_label(spec: &str) -> String {
     }
 }
 
+/// Summarizes an error message into a concise, non-truncating single-line banner title while the
+/// full explanation stays permanently inside the failed WorkLog rail above.
+fn short_error_title(err: &str) -> String {
+    let trimmed = err.trim().trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("expirou") {
+        tr("panel.error_timed_out").to_owned()
+    } else if lower.contains("network") || lower.contains("connection") || lower.contains("offline") || lower.contains("conexão") {
+        tr("panel.error_connection").to_owned()
+    } else if lower.contains("auth") || lower.contains("sign in") || lower.contains("login") || lower.contains("token") || lower.contains("autentic") {
+        tr("panel.error_signin").to_owned()
+    } else if !trimmed.is_empty() && trimmed.chars().count() <= 24 {
+        trimmed.to_owned()
+    } else {
+        tr("panel.error_generic").to_owned()
+    }
+}
+
 fn enter_key_name() -> &'static str {
     if cfg!(target_os = "macos") { "Return" } else { "Enter" }
 }
@@ -6688,13 +6706,20 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         attached_banners.push((bar, BannerTone::Neutral));
     }
 
-    // 2. Calm amber Paused banner: states the concrete pause reason ("step limit") consistently
-    //    at both standard and 260px narrow widths without repeating the WorkLog's step count.
+    // 2. Calm amber Paused banner: states the concrete browser-user pause reason ("25-step check-in")
+    //    consistently at both standard and 260px narrow widths with zero agent jargon.
     if !ui.busy
         && let Some(res) = &ui.resumable
     {
         let (primary_word, detail) = match res.reason {
-            agent::PauseReason::StepLimit(_) => (tr("panel.paused"), tr("panel.paused_step_limit").to_owned()),
+            agent::PauseReason::StepLimit(n) => (
+                tr("panel.paused"),
+                if narrow {
+                    tr_with("panel.steps_detail", &[("count", &n)])
+                } else {
+                    tr_with("panel.paused_step_limit", &[("count", &n)])
+                },
+            ),
             agent::PauseReason::Stopped => (tr("panel.paused_stopped_title"), tr_with("panel.steps_detail", &[("count", &res.steps_done)])),
             agent::PauseReason::TakenOver => (tr("panel.paused"), tr("panel.takeover_detail").to_owned()),
         };
@@ -6756,11 +6781,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     if let Some((_, err_text)) = &active_error {
         let err_red = if t.dark { Rgba(248, 113, 113, 0.94).color() } else { Rgba(200, 42, 42, 0.94).color() };
         let dismiss_ink = if t.dark { Rgba(235, 235, 245, 0.78).color() } else { Rgba(0, 0, 0, 0.66).color() };
-        let banner_msg = if err_text.trim().is_empty() {
-            tr("panel.work_failed").to_owned()
-        } else {
-            err_text.trim().to_owned()
-        };
+        let banner_msg = short_error_title(err_text);
         let dismiss_err = el()
             .key("error-dismiss")
             .role("button")
@@ -7817,7 +7838,7 @@ fn said_entry(
         if is_playing {
             // Subtle non-competing ownership indicator linking this reply to the tucked ReadAloudBar
             // using lifted AA foreground blue in dark mode and rich royal blue in light mode.
-            let state_label = if is_paused { tr("panel.paused") } else { tr("panel.reading_short") };
+            let state_label = if is_paused { tr("panel.reading_paused") } else { tr("panel.reading_short") };
             let active_blue = if t.dark { Rgba(96, 165, 250, 1.0).color() } else { Rgba(29, 78, 216, 1.0).color() };
             let state_ink = if is_paused { action_ink } else { active_blue };
             meta = meta.child(
