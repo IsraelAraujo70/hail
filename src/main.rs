@@ -76,13 +76,57 @@ pub struct ResumableRun {
     pub reason: agent::PauseReason,
 }
 
+/// Splits `text` into trimmed sentence UTF-8 byte ranges for sentence-by-sentence TTS and live highlight.
+pub fn split_sentence_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let ch = text[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        let is_break = match ch {
+            '\n' => true,
+            '.' | '!' | '?' => next == len || text[next..].starts_with(char::is_whitespace),
+            _ => false,
+        };
+        if is_break {
+            let slice = &text[start..next];
+            let trim_start = start + (slice.len() - slice.trim_start().len());
+            let trim_end = start + slice.trim_end().len();
+            if trim_start < trim_end {
+                ranges.push((trim_start, trim_end));
+            }
+            start = next;
+        }
+        i = next;
+    }
+    if start < len {
+        let slice = &text[start..len];
+        let trim_start = start + (slice.len() - slice.trim_start().len());
+        let trim_end = start + slice.trim_end().len();
+        if trim_start < trim_end {
+            ranges.push((trim_start, trim_end));
+        }
+    }
+    if ranges.is_empty() && !text.trim().is_empty() {
+        let trim_start = text.len() - text.trim_start().len();
+        let trim_end = text.trim_end().len();
+        ranges.push((trim_start, trim_end));
+    }
+    ranges
+}
+
 /// Interruptible text-to-speech controller (`say` on macOS, `espeak-ng`/`espeak` on Linux).
-/// Supports immediate stop, pause/resume (SIGSTOP/SIGCONT), and playback speed changes.
+/// Supports immediate stop, pause/resume (SIGSTOP/SIGCONT), sentence-level highlight tracking,
+/// and playback speed changes without restarting from the first sentence.
 pub struct SpeechPlayer {
     pub speaking: AtomicBool,
     pub paused: AtomicBool,
     pub rate_pct: AtomicU32,
     current_text: Mutex<String>,
+    sentence_idx: std::sync::atomic::AtomicUsize,
     child: Mutex<Option<std::process::Child>>,
     epoch: AtomicU64,
 }
@@ -94,6 +138,7 @@ impl Default for SpeechPlayer {
             paused: AtomicBool::new(false),
             rate_pct: AtomicU32::new(100),
             current_text: Mutex::new(String::new()),
+            sentence_idx: std::sync::atomic::AtomicUsize::new(0),
             child: Mutex::new(None),
             epoch: AtomicU64::new(0),
         }
@@ -146,6 +191,7 @@ impl SpeechPlayer {
     pub fn stop(&self, shared: &Shared) -> bool {
         let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
+        self.sentence_idx.store(0, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.current_text.lock().unwrap().clear();
         if let Some(mut child) = self.child.lock().unwrap().take() {
@@ -162,6 +208,7 @@ impl SpeechPlayer {
             ui.tts_speaking = false;
             ui.tts_paused = false;
             ui.tts_text.clear();
+            ui.tts_active_range = None;
         });
         was_speaking
     }
@@ -194,17 +241,22 @@ impl SpeechPlayer {
         shared.ui(move |ui, _| {
             ui.tts_speed_pct = next;
         });
-        // If actively speaking (and not paused), restart at the new speed immediately.
+        // If actively speaking (and not paused), restart at the current sentence at the new speed.
         if shared.speech.speaking.load(Ordering::SeqCst) && !shared.speech.paused.load(Ordering::SeqCst) {
             let text = shared.speech.current_text.lock().unwrap().clone();
+            let idx = shared.speech.sentence_idx.load(Ordering::SeqCst);
             if !text.is_empty() {
-                Self::speak(shared, &text, true);
+                Self::speak_from(shared, &text, idx, true);
             }
         }
         next
     }
 
     pub fn speak(shared: &Arc<Shared>, text: &str, force: bool) {
+        Self::speak_from(shared, text, 0, force);
+    }
+
+    fn speak_from(shared: &Arc<Shared>, text: &str, start_idx: usize, force: bool) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
@@ -214,16 +266,23 @@ impl SpeechPlayer {
         if !force && !shared.config.lock().unwrap().speak {
             return;
         }
+        let ranges = split_sentence_ranges(trimmed);
+        if ranges.is_empty() {
+            return;
+        }
+        let start_idx = start_idx.min(ranges.len() - 1);
         let player = &shared.speech;
         // Stop any earlier speech cleanly before starting the new utterance.
         player.stop(shared);
         let my_epoch = player.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let rate = player.rate_pct.load(Ordering::SeqCst);
-        let Some(child) = Self::spawn_tts(trimmed, rate) else {
+        let first_range = ranges[start_idx];
+        let Some(child) = Self::spawn_tts(&trimmed[first_range.0..first_range.1], rate) else {
             return;
         };
         *player.child.lock().unwrap() = Some(child);
         *player.current_text.lock().unwrap() = trimmed.to_owned();
+        player.sentence_idx.store(start_idx, Ordering::SeqCst);
         player.speaking.store(true, Ordering::SeqCst);
         player.paused.store(false, Ordering::SeqCst);
         shared.mic.muted.store(true, Ordering::Relaxed);
@@ -232,43 +291,70 @@ impl SpeechPlayer {
             ui.tts_speaking = true;
             ui.tts_paused = false;
             ui.tts_text = ui_text;
+            ui.tts_active_range = Some(first_range);
         });
 
         let shared_bg = Arc::clone(shared);
+        let full_text = trimmed.to_owned();
         std::thread::spawn(move || {
-            loop {
-                if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
-                    return;
-                }
-                let done = {
-                    let mut slot = shared_bg.speech.child.lock().unwrap();
-                    match slot.as_mut() {
-                        Some(ch) => match ch.try_wait() {
-                            Ok(Some(_)) | Err(_) => {
-                                *slot = None;
-                                true
-                            }
-                            Ok(None) => false,
-                        },
-                        None => true,
+            for (offset, &range) in ranges[start_idx..].iter().enumerate() {
+                let idx = start_idx + offset;
+                if offset > 0 {
+                    if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
+                        return;
                     }
-                };
-                if done {
-                    break;
+                    while shared_bg.speech.paused.load(Ordering::SeqCst) {
+                        if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(35));
+                    }
+                    let rate = shared_bg.speech.rate_pct.load(Ordering::SeqCst);
+                    let Some(next_child) = Self::spawn_tts(&full_text[range.0..range.1], rate) else {
+                        break;
+                    };
+                    *shared_bg.speech.child.lock().unwrap() = Some(next_child);
+                    shared_bg.speech.sentence_idx.store(idx, Ordering::SeqCst);
+                    shared_bg.ui(move |ui, _| {
+                        ui.tts_active_range = Some(range);
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(35));
+                loop {
+                    if shared_bg.speech.epoch.load(Ordering::SeqCst) != my_epoch {
+                        return;
+                    }
+                    let done = {
+                        let mut slot = shared_bg.speech.child.lock().unwrap();
+                        match slot.as_mut() {
+                            Some(ch) => match ch.try_wait() {
+                                Ok(Some(_)) | Err(_) => {
+                                    *slot = None;
+                                    true
+                                }
+                                Ok(None) => false,
+                            },
+                            None => true,
+                        }
+                    };
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                }
             }
             // Short acoustic tail so always-listening VAD doesn't catch room echo.
             std::thread::sleep(Duration::from_millis(180));
             if shared_bg.speech.epoch.load(Ordering::SeqCst) == my_epoch {
                 shared_bg.speech.speaking.store(false, Ordering::SeqCst);
                 shared_bg.speech.paused.store(false, Ordering::SeqCst);
+                shared_bg.speech.sentence_idx.store(0, Ordering::SeqCst);
                 shared_bg.speech.current_text.lock().unwrap().clear();
                 shared_bg.mic.muted.store(false, Ordering::Relaxed);
                 shared_bg.ui(|ui, _| {
                     ui.tts_speaking = false;
                     ui.tts_paused = false;
                     ui.tts_text.clear();
+                    ui.tts_active_range = None;
                 });
             }
         });
