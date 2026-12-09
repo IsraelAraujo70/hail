@@ -5,7 +5,7 @@
 //! room's noise floor.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, sync_channel};
 use std::time::Duration;
@@ -22,16 +22,31 @@ pub struct Control {
     pub muted: AtomicBool,
     /// Push-to-talk mode: no voice detection, the held audio is the utterance.
     pub push: AtomicBool,
-    /// The push-to-talk key is down: keep everything heard.
+    /// The push-to-talk key is down (or a dictation records): keep everything heard.
     pub holding: AtomicBool,
-    /// The key was released: send what was held.
-    pub flush: AtomicBool,
+    /// What to do with what was held, taken by the worker on its next pass.
+    pub flush: Mutex<Option<Flush>>,
+    /// A dictation records or transcribes: the app holds its speech, which would mute the mic.
+    pub dictating: AtomicBool,
+}
+
+/// Where the held audio goes. It travels with the flush, so a later change of mode or a newer
+/// capture can't turn a dictation into a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    Request,
+    /// The composer's dictation with this capture number.
+    Dictation(u64),
+    Discard,
 }
 
 pub enum AudioEvent {
     Level(f32),
     Speaking(bool),
     Utterance(Vec<f32>),
+    /// A finished dictation and its capture number; empty when nothing was said, so the composer
+    /// still stops waiting.
+    Dictation(u64, Vec<f32>),
 }
 
 /// Energy-based voice activity detector over 20 ms frames at 16 kHz.
@@ -70,7 +85,8 @@ pub enum VadStep {
 
 impl Vad {
     const START_FRAMES: u32 = 3;
-    const END_SILENCE_MS: u32 = 650;
+    /// A breath mid-sentence lasts well past half a second; ending there cut people off.
+    const END_SILENCE_MS: u32 = 1300;
     const MIN_SPEECH_MS: u32 = 300;
     /// Nothing anyone says to a browser lasts this long: it's a fan or music, so learn it as noise.
     const MAX_MS: u32 = 15_000;
@@ -135,6 +151,14 @@ impl Vad {
         }
         VadStep::Nothing
     }
+
+    /// Drops a half-heard utterance (push-to-talk or a dictation took over the mic).
+    fn abort(&mut self) -> bool {
+        self.loud_frames = 0;
+        self.utterance.clear();
+        self.preroll.clear();
+        std::mem::take(&mut self.speaking)
+    }
 }
 
 /// Linear resampler from the device rate to 16 kHz.
@@ -189,11 +213,12 @@ pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            if let Some(chunk) = chunk {
-                if control.muted.load(Ordering::Relaxed) {
-                    pending.clear();
-                    continue;
-                }
+            // Muted, the input is dropped, but a release still flushes below.
+            let muted = control.muted.load(Ordering::Relaxed);
+            if muted {
+                pending.clear();
+            }
+            if let Some(chunk) = chunk.filter(|_| !muted) {
                 resampler.process(&chunk, &mut pending);
                 let push = control.push.load(Ordering::Relaxed);
                 let holding = control.holding.load(Ordering::Relaxed);
@@ -208,6 +233,9 @@ pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::
                         level_peak = 0.0;
                     }
                     if push {
+                        if vad.abort() {
+                            let _ = events.send(AudioEvent::Speaking(false));
+                        }
                         if holding {
                             held.extend_from_slice(frame);
                         }
@@ -225,11 +253,15 @@ pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::
                 }
                 pending.drain(..start);
             }
-            if control.flush.swap(false, Ordering::Relaxed) {
+            let flush = control.flush.lock().unwrap().take();
+            if let Some(flush) = flush {
                 let utterance = std::mem::take(&mut held);
                 // A tap without words is not a request.
-                if utterance.len() >= RATE as usize * 3 / 10 && Vad::rms(&utterance) > 0.004 {
-                    let _ = events.send(AudioEvent::Utterance(utterance));
+                let words = utterance.len() >= RATE as usize * 3 / 10 && Vad::rms(&utterance) > 0.004;
+                match flush {
+                    Flush::Request if words => drop(events.send(AudioEvent::Utterance(utterance))),
+                    Flush::Dictation(id) => drop(events.send(AudioEvent::Dictation(id, if words { utterance } else { Vec::new() }))),
+                    _ => {}
                 }
             }
         }
@@ -313,12 +345,21 @@ mod tests {
     #[test]
     fn speech_between_silences_becomes_one_utterance() {
         let mut vad = Vad::default();
-        let audio = [tone(500, 0.001), tone(1200, 0.3), tone(1000, 0.001)].concat();
+        let audio = [tone(500, 0.001), tone(1200, 0.3), tone(2000, 0.001)].concat();
         let cuts = run(&mut vad, &audio);
         assert_eq!(cuts.len(), 1);
         // Includes the pre-roll and trailing silence, never the whole recording.
         let ms = cuts[0] * 1000 / RATE as usize;
-        assert!((1200..2300).contains(&ms), "{ms} ms");
+        assert!((1200..3000).contains(&ms), "{ms} ms");
+    }
+
+    #[test]
+    fn a_breath_mid_sentence_does_not_end_the_request() {
+        let mut vad = Vad::default();
+        let audio = [tone(500, 0.001), tone(1200, 0.3), tone(900, 0.001), tone(1200, 0.3), tone(2000, 0.001)].concat();
+        let cuts = run(&mut vad, &audio);
+        assert_eq!(cuts.len(), 1, "both halves are one request");
+        assert!(cuts[0] * 1000 / RATE as usize >= 3300);
     }
 
     #[test]

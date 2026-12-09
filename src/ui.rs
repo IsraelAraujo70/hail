@@ -19,6 +19,7 @@ use rune::{
 };
 use serde_json::{Value, json};
 
+use crate::audio::Flush;
 use crate::config::{Config, PANEL_MAX, PANEL_MIN, PANEL_WIDTH, SIDEBAR_MAX, SIDEBAR_MIN, SIDEBAR_WIDTH};
 use crate::i18n::{tr, tr_n, tr_with};
 use crate::history::History;
@@ -181,6 +182,15 @@ pub enum MicLook {
     Error,
 }
 
+/// The composer's dictation. Its words land in the box to review; they never reach the agent alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dictation {
+    Off,
+    Recording,
+    /// Stopped; the words are on their way to the box.
+    Transcribing,
+}
+
 /// A favicon download: waiting, decoded, or not available (draw a letter tile).
 #[derive(Clone)]
 pub enum Favicon {
@@ -242,6 +252,9 @@ pub struct Ui {
     // Voice.
     pub vad_speaking: bool,
     pub holding: bool,
+    pub dictation: Dictation,
+    /// Counts captures (holds and dictations), so the late end of an earlier one is ignored.
+    pub capture: u64,
     pub level: f32,
     pub mic_error: Option<String>,
     pub simulating: bool,
@@ -349,6 +362,8 @@ impl Ui {
             suggest: None,
             vad_speaking: false,
             holding: false,
+            dictation: Dictation::Off,
+            capture: 0,
             level: 0.0,
             mic_error: None,
             simulating: true,
@@ -2672,6 +2687,10 @@ impl Ui {
     }
 
     fn stream_should_run(&self) -> bool {
+        // A dictation keeps the mic on until its last syllable is held, whatever the mode.
+        if self.dictation != Dictation::Off && self.shared.mic.holding.load(Ordering::Relaxed) {
+            return true;
+        }
         match self.prefs.mic_mode.as_str() {
             "push" => self.holding,
             // Toggle and always: paused means the mic is off, and so is macOS's indicator.
@@ -2682,15 +2701,14 @@ impl Ui {
     /// Starts or stops the capture to match the mode, so macOS's mic indicator is off when idle.
     pub fn sync_stream(&mut self) {
         web::run_stream(self.stream_should_run());
-        self.shared.mic.push.store(self.prefs.mic_mode == "push", Ordering::Relaxed);
+        self.shared.mic.push.store(self.prefs.mic_mode == "push" || self.dictation != Dictation::Off, Ordering::Relaxed);
         if self.mic_look() != MicLook::Speaking && self.hud == Hud::Listening {
             self.hud = Hud::Hidden;
         }
     }
 
     pub fn set_mode(&mut self) {
-        self.holding = false;
-        self.shared.mic.holding.store(false, Ordering::Relaxed);
+        self.discard_capture();
         let mut listening = match self.prefs.mic_mode.as_str() {
             "toggle" => self.simulating,
             "always" => self.simulating || !self.prefs.mic_paused,
@@ -2738,29 +2756,128 @@ impl Ui {
         if down && !self.holding {
             self.stop_speaking();
             self.holding = true;
+            self.capture += 1;
             self.heard.clear();
             self.shared.listening.store(true, Ordering::Relaxed);
             self.shared.mic.holding.store(true, Ordering::Relaxed);
             self.sync_stream();
             self.hud_listening();
         } else if !down && self.holding {
-            // Keep recording a moment so the last syllable isn't cut, then send what was held.
-            let shared = self.shared.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(250));
-                shared.mic.holding.store(false, Ordering::Relaxed);
-                shared.mic.flush.store(true, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(120));
-                shared.ui(|ui, _| {
-                    ui.holding = false;
-                    ui.sync_stream();
-                });
-            });
+            self.release_capture(Flush::Request);
+        }
+    }
+
+    /// Keeps recording a moment so the last syllable isn't cut, then hands what was held to `flush`.
+    fn release_capture(&mut self, flush: Flush) {
+        let (capture, shared) = (self.capture, self.shared.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            shared.ui(move |ui, _| ui.end_capture(capture, flush));
+        });
+    }
+
+    /// The end of a release, on the UI thread so it can't interleave with a discard: skipped when
+    /// that capture was discarded or another one started meanwhile.
+    fn end_capture(&mut self, capture: u64, flush: Flush) {
+        if capture != self.capture {
+            return;
+        }
+        self.shared.mic.holding.store(false, Ordering::Relaxed);
+        *self.shared.mic.flush.lock().unwrap() = Some(flush);
+        self.holding = false;
+        self.sync_stream();
+    }
+
+    /// Hears you right now: the shortcut or a dictation capturing, or hands-free speech detected.
+    fn hearing(&self) -> bool {
+        self.mic_look() == MicLook::Speaking || self.holding || self.dictation == Dictation::Recording
+    }
+
+    /// The composer's mic: a click starts a dictation and another stops it, whatever the shortcut's
+    /// mode. No pause detection, so stopping to think never cuts it, and the agent keeps quiet
+    /// meanwhile (speaking mutes the mic). Hands-free listening is not touched.
+    pub fn toggle_dictation(&mut self, tx: &mut Tx) {
+        match self.dictation {
+            Dictation::Off if !self.holding && self.mic_error.is_none() => {
+                // Enter (stop and review) and Esc (discard) must reach the box.
+                tx.focus("ask", false);
+                self.stop_speaking();
+                self.heard.clear();
+                self.capture += 1;
+                self.dictation = Dictation::Recording;
+                self.shared.mic.dictating.store(true, Ordering::Relaxed);
+                self.shared.mic.holding.store(true, Ordering::Relaxed);
+                self.sync_stream();
+            }
+            Dictation::Recording => self.finish_dictation(),
+            // No mic, the shortcut is held (that capture owns the mic), or the words are on their way.
+            _ => {}
+        }
+    }
+
+    /// Stops a dictation: its words go into the box (`dictated`), never straight to the agent.
+    pub fn finish_dictation(&mut self) {
+        if self.dictation != Dictation::Recording {
+            return;
+        }
+        self.dictation = Dictation::Transcribing;
+        self.release_capture(Flush::Dictation(self.capture));
+    }
+
+    /// × or Esc while dictating: the words are dropped; the agent and the box stay as they were.
+    pub fn cancel_dictation(&mut self) {
+        if self.dictation == Dictation::Off {
+            return;
+        }
+        self.dictation = Dictation::Off;
+        self.capture += 1;
+        self.shared.mic.dictating.store(false, Ordering::Relaxed);
+        self.shared.mic.holding.store(false, Ordering::Relaxed);
+        *self.shared.mic.flush.lock().unwrap() = Some(Flush::Discard);
+        self.sync_stream();
+    }
+
+    /// A finished dictation's words, added after whatever was already typed, ready to review.
+    pub fn dictated(&mut self, capture: u64, text: String, tx: &mut Tx) {
+        if self.dictation != Dictation::Transcribing || capture != self.capture {
+            return; // Discarded meanwhile.
+        }
+        self.dictation = Dictation::Off;
+        self.shared.mic.dictating.store(false, Ordering::Relaxed);
+        self.sync_stream();
+        if !text.is_empty() {
+            let typed = &self.composer.text;
+            let sep = if typed.is_empty() || typed.ends_with(char::is_whitespace) { "" } else { " " };
+            let end = typed.len();
+            self.composer.set_caret(end);
+            self.composer.insert(&format!("{sep}{text}"));
+        }
+        if self.prefs.panel {
+            tx.focus("ask", false);
+        }
+    }
+
+    /// × on the capture capsule: drops what's being said, without stopping the agent.
+    fn discard_capture(&mut self) {
+        if self.dictation != Dictation::Off {
+            self.cancel_dictation();
+        } else if self.holding {
+            self.holding = false;
+            self.capture += 1;
+            self.shared.mic.holding.store(false, Ordering::Relaxed);
+            *self.shared.mic.flush.lock().unwrap() = Some(Flush::Discard);
+            self.sync_stream();
+            self.hide_hud();
         }
     }
 
     /// Voice › Start or Stop Listening: a press with no release, so push-to-talk toggles holding.
     pub fn toggle_from_menu(&mut self) {
+        // The shortcut or the menu during a dictation stops it rather than starting a second capture.
+        if self.dictation != Dictation::Off {
+            self.finish_dictation();
+            return;
+        }
         if self.prefs.mic_mode == "push" {
             let down = !self.holding;
             self.push(down);
@@ -2770,6 +2887,12 @@ impl Ui {
     }
 
     pub fn hotkey(&mut self, pressed: bool) {
+        if self.dictation != Dictation::Off {
+            if pressed {
+                self.finish_dictation();
+            }
+            return;
+        }
         match self.prefs.mic_mode.as_str() {
             "push" => self.push(pressed),
             _ if pressed => self.toggle_listening(),
@@ -3177,6 +3300,11 @@ impl Ui {
     }
 
     fn submit(&mut self, tx: &mut Tx) {
+        // Enter or Send while dictating stops it; the words land in the box, a second Enter sends.
+        if self.dictation != Dictation::Off {
+            self.finish_dictation();
+            return;
+        }
         let text = self.composer.text.trim().to_owned();
         if text.is_empty() {
             if !self.busy && self.resumable.is_some() {
@@ -3235,7 +3363,13 @@ impl Ui {
                     web::with(t.id, |v| v.load_url(START));
                 }
             }
-            "panel" => self.hide_hud(),
+            "panel" => {
+                self.hide_hud();
+                // Closing mid-dictation keeps the words in the box for later, not a hidden open mic.
+                if !self.prefs.panel {
+                    self.finish_dictation();
+                }
+            }
             "restore_tabs" => {
                 self.save_session();
             }
@@ -4399,10 +4533,14 @@ pub fn poll(ui: &mut Ui, _t: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Keys nothing else took: Escape silences active speech or stops a running agent (in both HUD
+/// Keys nothing else took: Escape drops a dictation, silences active speech or stops a running agent (in both HUD
 /// and panel modes), then dismisses any save-password banner.
 pub fn on_key(ui: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.key == Key::Escape {
+        if ui.dictation != Dictation::Off {
+            ui.cancel_dictation();
+            return true;
+        }
         if ui.tts_speaking {
             ui.stop_speaking();
             return true;
@@ -4786,7 +4924,7 @@ fn mic_help(ui: &Ui) -> String {
 }
 
 /// The mic: a slashed mic when paused, the accent while listening, and filled with the accent,
-/// glowing with your voice, while it hears you. Push-to-talk listens while it's held.
+/// glowing with your voice, while it hears you. In push-to-talk a click starts and a click sends.
 fn mic_button(ui: &Ui, t: &Theme, key: &str, d: f32) -> El {
     let look = ui.mic_look();
     let (ic, fg, bg): (&'static Icon, Color, Color) = match look {
@@ -4813,15 +4951,8 @@ fn mic_button(ui: &Ui, t: &Theme, key: &str, d: f32) -> El {
         let l = (ui.level * 30.0).min(1.0);
         b = b.shadow(0.0, 4.0 + 10.0 * l, t.accent.alpha(0.35 + 0.35 * l));
     }
-    if ui.prefs.mic_mode == "push" {
-        b.on_drag(|ui: &mut Ui, d: &mut rune::Drag, _: &mut Tx| match d.phase {
-            rune::Phase::Down => ui.push(true),
-            rune::Phase::Up => ui.push(false),
-            _ => {}
-        })
-    } else {
-        b.on_press(|ui: &mut Ui| ui.toggle_listening())
-    }
+    // A mic on screen is always a click to start and a click to stop; holding is for the shortcut.
+    b.on_press(|ui: &mut Ui| ui.toggle_from_menu())
 }
 
 fn assist_button(ui: &Ui, t: &Theme) -> El {
@@ -6569,7 +6700,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
 
     let mut log = col().key("log").w_full().gap(10.0).px(16.0).pt(12.0).pb(10.0);
     if is_empty {
-        let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
+        let is_hearing = ui.hearing();
         log = log.grow(1.0).child(empty_state(ui, on_start, is_hearing, narrow, t));
     } else {
         let live_tail = if ui.busy {
@@ -6903,10 +7034,17 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
 
     // ── Two-tier T3 Code Composer Card (100% browser-agent native, voice-first) ──
     let can_send = !ui.composer.text.trim().is_empty();
-    let is_hearing = ui.mic_look() == MicLook::Speaking || ui.holding;
-    let has_partial_voice = is_hearing && !ui.heard.trim().is_empty();
+    let is_hearing = ui.hearing();
+    let dictating = ui.dictation == Dictation::Recording;
+    // The capsule is for a capture you started and stop: a dictation or a held shortcut.
+    let capturing = dictating || ui.holding;
+    let has_partial_voice = is_hearing && !dictating && !ui.heard.trim().is_empty();
     let last_is_error = active_error.is_some();
-    let placeholder = if has_partial_voice {
+    let placeholder = if ui.dictation == Dictation::Transcribing {
+        tr("status.transcribing")
+    } else if dictating {
+        tr("panel.ask_placeholder_dictating")
+    } else if has_partial_voice {
         ui.heard.as_str()
     } else if is_hearing {
         tr("panel.ask_placeholder_listening")
@@ -6949,7 +7087,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // into one unified accent-tinted voice capture capsule `[ × | ● |||| ]` so Cancel is visibly
     // bound to voice recording (never floating next to the site pill) while Send `↑` owns the right edge.
     let live_red = if t.dark { Rgba(255, 86, 78, 1.0).color() } else { Rgba(220, 38, 38, 1.0).color() };
-    let voice_ctl = if is_hearing {
+    let voice_ctl = if capturing {
         let l = (ui.level * 30.0).min(1.0).max(0.45);
         let shape = [0.55f32, 1.0, 0.7, 0.9];
         let mut wave = row().center_y().gap(2.0).h(14.0);
@@ -6965,20 +7103,21 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         let cancel_voice = el()
             .key("voice-cancel")
             .role("button")
-            .label(tr("panel.close"))
-            .help(tr("panel.close"))
+            .label(tr("mic.discard"))
+            .help(tr("mic.discard"))
             .size(24.0, 24.0)
             .radius(12.0)
             .center()
             .hover(t.hover)
             .press(t.press)
-            .on_press(|ui: &mut Ui| ui.cancel())
+            .on_press(|ui: &mut Ui| ui.discard_capture())
             .child(glyph(&icons::CLOSE, 13.0, bar_icon_ink));
+        let stop_label = if dictating { tr("mic.stop_dictating") } else { tr("mic.hearing") };
         let stop_capture = row()
             .key("pmic")
             .role("button")
-            .label(tr("mic.hearing"))
-            .help(tr("mic.hearing"))
+            .label(stop_label)
+            .help(stop_label)
             .h(22.0)
             .pl(5.0)
             .pr(6.0)
@@ -6987,10 +7126,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .center_y()
             .hover(t.accent.alpha(0.14))
             .on_press(|ui: &mut Ui| {
-                if ui.prefs.mic_mode == "push" {
-                    ui.push(false);
+                if ui.dictation == Dictation::Recording {
+                    ui.finish_dictation();
                 } else {
-                    ui.toggle_listening();
+                    ui.push(false);
                 }
             })
             .child(el().size(6.5, 6.5).radius(3.25).fill(live_red))
@@ -7008,19 +7147,22 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
             .child(el().w(1.0).h(12.0).fill(inner_sep))
             .child(stop_capture)
     } else {
-        let look = ui.mic_look();
-        let (ic, fg, mic_fill, mic_edge) = match look {
-            MicLook::Off => (&icons::MIC_OFF, t.text3, Color::TRANSPARENT, Color::TRANSPARENT),
-            MicLook::Error => (&icons::MIC_OFF, stop_ink, stop_ink.alpha(0.10), stop_ink.alpha(0.32)),
-            _ => (&icons::MIC, t.text, Color::TRANSPARENT, Color::TRANSPARENT),
+        // Dictation works whether hands-free listening is paused or not, so only an error shows.
+        let (ic, fg, mic_fill, mic_edge) = if ui.mic_look() == MicLook::Error {
+            (&icons::MIC_OFF, stop_ink, stop_ink.alpha(0.10), stop_ink.alpha(0.32))
+        } else if ui.dictation == Dictation::Transcribing {
+            (&icons::MIC, t.text3, Color::TRANSPARENT, Color::TRANSPARENT)
+        } else {
+            (&icons::MIC, t.text, Color::TRANSPARENT, Color::TRANSPARENT)
         };
+        let help = if ui.mic_look() == MicLook::Error { mic_help(ui) } else { tr("mic.dictate").to_owned() };
         // Clean ghost Mic with crisp full-contrast `t.text` glyph: unmistakably ready next to the
         // muted disabled Send circle without duplicating circular chrome or crowding 260px bars.
         let mut b = el()
             .key("pmic")
             .role("button")
             .label(tr("mic.label"))
-            .help(mic_help(ui))
+            .help(help)
             .size(28.0, 28.0)
             .radius(14.0)
             .center()
@@ -7031,15 +7173,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
         if mic_edge.a > 0.0 {
             b = b.border(0.75, mic_edge);
         }
-        if ui.prefs.mic_mode == "push" {
-            b.on_drag(|ui: &mut Ui, d: &mut rune::Drag, _: &mut Tx| match d.phase {
-                rune::Phase::Down => ui.push(true),
-                rune::Phase::Up => ui.push(false),
-                _ => {}
-            })
-        } else {
-            b.on_press(|ui: &mut Ui| ui.toggle_listening())
-        }
+        b.on_press_tx(|ui: &mut Ui, tx| ui.toggle_dictation(tx))
     };
 
     // Faithful T3 Code `ComposerPrimaryActions` with browser-agent safety & clear single-CTA hierarchy:
@@ -7107,7 +7241,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                     .on_press_tx(|ui: &mut Ui, tx| ui.submit(tx))
                     .child(glyph(&icons::REDIRECT, 13.5, t.on_accent)),
             );
-    } else if can_send || is_hearing {
+    } else if can_send || capturing {
         // Matches T3 `ComposerPrimaryActions` (`voiceInputActive`): primary blue Send stays in the
         // far-right slot so click-to-talk users have an unmistakable "Send now" button.
         right_actions = right_actions.child(
@@ -7121,7 +7255,7 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                 .fill(t.accent)
                 .hover_brightness(1.06)
                 .on_press_tx(move |ui: &mut Ui, tx| {
-                    if is_hearing && ui.composer.text.trim().is_empty() {
+                    if ui.holding && ui.composer.text.trim().is_empty() {
                         ui.push(false);
                     } else {
                         ui.submit(tx);
@@ -7237,6 +7371,10 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
                         return true;
                     }
                     if ev.key == Key::Escape {
+                        if ui.dictation != Dictation::Off {
+                            ui.cancel_dictation();
+                            return true;
+                        }
                         if ui.tts_speaking {
                             ui.stop_speaking();
                             return true;
@@ -7329,7 +7467,9 @@ fn assistant(ui: &Ui, t: &Theme, chrome: rune::ChromeInsets) -> El {
     // Fixed-height footer caption slot across ALL states (zero vertical bounce on transitions)
     // restoring idle voice shortcut discoverability ("Hold ⌥Space to talk" / "Hold Alt+Space to talk").
     let key = panel_hotkey_label(&ui.prefs.hotkey);
-    let footer_hint = if is_hearing {
+    let footer_hint = if dictating {
+        tr_with("panel.hint_dictating", &[("enter", &enter_key_name())])
+    } else if is_hearing {
         if narrow {
             tr("panel.hint_listening_narrow").to_owned()
         } else {
@@ -8187,6 +8327,19 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         ui.level = 0.032;
         ui.heard = "Open the Accounting Month-End form".into();
     }),
+    ("panel-dictating", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.panel = true;
+        ui.dictation = Dictation::Recording;
+        ui.level = 0.032;
+        ui.composer = TextEdit::new("Open the Accounting form and");
+        ui.composer_focus = true;
+    }),
+    ("panel-transcribing", |ui| {
+        demo_logiforms_tab(ui);
+        ui.prefs.panel = true;
+        ui.dictation = Dictation::Transcribing;
+    }),
     ("panel-error", |ui| {
         demo_logiforms_tab(ui);
         ui.prefs.panel = true;
@@ -8976,24 +9129,158 @@ mod tests {
     }
 
     #[test]
-    fn push_to_talk_listens_while_the_mic_button_is_held() {
+    fn push_to_talk_mic_button_is_a_click_to_start_and_a_click_to_send() {
         let mut ui = Ui::headless();
         ui.prefs.mic_mode = "push".into();
         ui.set_mode();
         ui.heard = "open YouTube".into();
         let mut r = rt(ui);
-        let (x, y) = r.find("mic").unwrap();
-        r.pointer_down(x, y);
-        r.frame(0.1);
-        assert!(r.state.holding && r.state.shared.mic.holding.load(Ordering::Relaxed));
+        click_key(&mut r, "mic");
+        assert!(r.state.holding && r.state.shared.mic.holding.load(Ordering::Relaxed), "a click starts, no holding the mouse");
         assert!(r.state.heard.is_empty(), "the last request's words don't stand in for this one");
         assert_eq!(r.state.mic_look(), MicLook::Speaking);
         assert_eq!(r.state.hud, Hud::Listening);
-        r.pointer_up(x, y);
-        r.frame(0.2);
-        // The release keeps recording 250 ms, then flushes the utterance.
-        std::thread::sleep(Duration::from_millis(450));
-        assert!(!r.state.shared.mic.holding.load(Ordering::Relaxed) && r.state.shared.mic.flush.load(Ordering::Relaxed));
+        click_key(&mut r, "mic");
+        // The second click keeps recording 250 ms (the release thread), then flushes a request.
+        end_release(&mut r);
+        assert!(!r.state.holding && !r.state.shared.mic.holding.load(Ordering::Relaxed));
+        assert_eq!(flush(&r), Some(Flush::Request), "the toolbar mic talks to the agent, it doesn't dictate");
+    }
+
+    fn click_key(r: &mut rune::Runtime<Ui>, key: &str) {
+        r.click(key);
+        r.frame(0.1);
+    }
+
+    fn flush(r: &rune::Runtime<Ui>) -> Option<Flush> {
+        *r.state.shared.mic.flush.lock().unwrap()
+    }
+
+    /// What the release thread does after 250 ms (headless, `Shared::ui` has no app to post to).
+    fn end_release(r: &mut rune::Runtime<Ui>) {
+        let (capture, kind) = (r.state.capture, if r.state.dictation == Dictation::Off { Flush::Request } else { Flush::Dictation(r.state.capture) });
+        r.update(move |ui, _| ui.end_capture(capture, kind));
+    }
+
+    #[test]
+    fn composer_mic_dictates_into_the_box_in_every_mode() {
+        for mode in ["always", "toggle", "push"] {
+            let mut r = panel_with(|ui| {
+                ui.prefs.mic_mode = mode.into();
+                ui.set_mode();
+                ui.composer = TextEdit::new("procura");
+            });
+            let listening_before = r.state.shared.listening.load(Ordering::Relaxed);
+            click_key(&mut r, "pmic");
+            assert_eq!(r.state.dictation, Dictation::Recording, "{mode}: a click starts dictating");
+            let mic = &r.state.shared.mic;
+            assert!(mic.dictating.load(Ordering::Relaxed) && mic.holding.load(Ordering::Relaxed));
+            assert!(mic.push.load(Ordering::Relaxed), "{mode}: no pause detection while dictating");
+            assert_eq!(r.state.shared.listening.load(Ordering::Relaxed), listening_before, "{mode}: hands-free listening is untouched");
+            assert!(!r.state.prefs.mic_paused, "{mode}: dictating never saves a paused mic");
+            assert!(r.find("voice-capsule").is_some());
+
+            click_key(&mut r, "pmic");
+            assert_eq!(r.state.dictation, Dictation::Transcribing, "{mode}: a second click stops it");
+            end_release(&mut r);
+            let capture = r.state.capture;
+            assert_eq!(flush(&r), Some(Flush::Dictation(capture)), "{mode}: the held audio is marked as this dictation");
+            assert!(!r.state.shared.mic.holding.load(Ordering::Relaxed));
+
+            r.update(move |ui, tx| ui.dictated(capture, "o relatório da Metropolis".into(), tx));
+            assert_eq!(r.state.composer.text, "procura o relatório da Metropolis", "{mode}: the words join what was typed");
+            assert_eq!(r.state.dictation, Dictation::Off);
+            assert!(!r.state.shared.mic.dictating.load(Ordering::Relaxed));
+            assert!(r.state.log.is_empty() && !r.state.busy, "{mode}: nothing goes to the agent until you send");
+        }
+    }
+
+    #[test]
+    fn enter_stops_a_dictation_and_a_second_enter_sends() {
+        let mut r = panel_with(|ui| ui.prefs.mic_mode = "push".into());
+        click_key(&mut r, "pmic");
+        r.key(Key::Enter.into());
+        r.frame(0.1);
+        assert_eq!(r.state.dictation, Dictation::Transcribing, "Enter stops it without sending");
+        assert!(r.state.log.is_empty());
+        let capture = r.state.capture;
+        r.update(move |ui, tx| ui.dictated(capture, "open the weather".into(), tx));
+        r.key(Key::Enter.into());
+        r.frame(0.1);
+        assert_eq!(r.state.dictation, Dictation::Off);
+        assert!(r.state.composer.text.is_empty(), "the second Enter sends what was dictated");
+    }
+
+    #[test]
+    fn discarding_a_dictation_leaves_the_agent_running() {
+        let mut r = panel_with(|ui| ui.busy = true);
+        click_key(&mut r, "pmic");
+        click_key(&mut r, "voice-cancel");
+        assert_eq!(r.state.dictation, Dictation::Off);
+        assert_eq!(flush(&r), Some(Flush::Discard), "what was said is thrown away");
+        assert!(!r.state.shared.cancel.load(Ordering::Relaxed) && r.state.busy, "the × drops the dictation, not the agent's work");
+
+        click_key(&mut r, "pmic");
+        r.key(Key::Escape.into());
+        r.frame(0.1);
+        assert_eq!(r.state.dictation, Dictation::Off, "Esc drops the dictation first");
+        assert!(!r.state.shared.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_late_end_of_a_discarded_dictation_never_reaches_a_newer_one() {
+        let mut r = panel_with(|_| {});
+        // Dictation 1 stops, then is discarded while its words are on their way.
+        click_key(&mut r, "pmic");
+        click_key(&mut r, "pmic");
+        let first = r.state.capture;
+        r.key(Key::Escape.into());
+        r.frame(0.1);
+        // Dictation 2 starts; the first one's release thread and transcription land late.
+        click_key(&mut r, "pmic");
+        *r.state.shared.mic.flush.lock().unwrap() = None;
+        r.update(move |ui, _| ui.end_capture(first, Flush::Dictation(first)));
+        assert!(r.state.shared.mic.holding.load(Ordering::Relaxed) && flush(&r).is_none(), "the old release doesn't cut the new dictation");
+        click_key(&mut r, "pmic");
+        r.update(move |ui, tx| ui.dictated(first, "discarded words".into(), tx));
+        assert!(r.state.composer.text.is_empty(), "discarded words never fill the box");
+        assert_eq!(r.state.dictation, Dictation::Transcribing, "the newer dictation still waits for its own words");
+        assert!(r.state.shared.mic.dictating.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_shortcut_during_a_dictation_stops_it_instead_of_a_second_capture() {
+        for mode in ["always", "toggle", "push"] {
+            let mut r = panel_with(|ui| {
+                ui.prefs.mic_mode = mode.into();
+                ui.set_mode();
+            });
+            let listening_before = r.state.shared.listening.load(Ordering::Relaxed);
+            click_key(&mut r, "pmic");
+            r.update(|ui, _| ui.hotkey(true));
+            r.update(|ui, _| ui.hotkey(false));
+            assert_eq!(r.state.dictation, Dictation::Transcribing, "{mode}");
+            // Pressed again while the words are on their way: still no second capture.
+            r.update(|ui, _| ui.hotkey(true));
+            r.update(|ui, _| ui.toggle_from_menu());
+            assert!(!r.state.holding, "{mode}: no push-to-talk hold started");
+            assert_eq!(r.state.shared.listening.load(Ordering::Relaxed), listening_before, "{mode}");
+        }
+    }
+
+    #[test]
+    fn without_a_microphone_the_composer_mic_does_not_start_a_dictation() {
+        let mut r = panel_with(|ui| ui.mic_error = Some("no mic".into()));
+        click_key(&mut r, "pmic");
+        assert_eq!(r.state.dictation, Dictation::Off);
+    }
+
+    #[test]
+    fn closing_the_panel_mid_dictation_keeps_the_words_instead_of_an_open_mic() {
+        let mut r = panel_with(|_| {});
+        click_key(&mut r, "pmic");
+        r.update(|ui, tx| ui.set_pref("panel", json!(false), tx));
+        assert_eq!(r.state.dictation, Dictation::Transcribing);
     }
 
     fn panel_with(set: impl FnOnce(&mut Ui)) -> rune::Runtime<Ui> {
