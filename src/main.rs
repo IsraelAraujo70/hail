@@ -304,6 +304,10 @@ impl SpeechPlayer {
         if !force && !shared.config.lock().unwrap().speak {
             return;
         }
+        // Speaking mutes the mic, which would cut a dictation; the answer stays in the conversation.
+        if !force && shared.mic.dictate.load(Ordering::Relaxed) {
+            return;
+        }
         let ranges = split_sentence_ranges(trimmed);
         if ranges.is_empty() {
             return;
@@ -1001,7 +1005,14 @@ fn request_inner(shared: &Arc<Shared>, text: &str, voice: bool, from_mic: bool) 
             // so user input is never silently stranded.
             let mut steering = shared.working.load(Ordering::SeqCst) && !shared.cancel.load(Ordering::SeqCst);
             if steering {
-                *shared.steer.lock().unwrap() = Some((text.to_owned(), voice));
+                // Words said in pieces while it works add up to one redirection, not the last piece.
+                let mut steer = shared.steer.lock().unwrap();
+                let joined = match steer.take() {
+                    Some((before, _)) => format!("{before} {text}"),
+                    None => text.to_owned(),
+                };
+                *steer = Some((joined, voice));
+                drop(steer);
                 if !shared.working.load(Ordering::SeqCst) || shared.cancel.load(Ordering::SeqCst) {
                     if let Some((cmd, v)) = shared.steer.lock().unwrap().take() {
                         steering = false;
@@ -1026,50 +1037,64 @@ fn request_inner(shared: &Arc<Shared>, text: &str, voice: bool, from_mic: bool) 
     }
 }
 
+/// Speech to cleaned-up text; None when nothing was said or transcription failed (status shown).
+fn transcribe(shared: &Arc<Shared>, samples: &[f32], is_local_cmd: impl Fn(&str) -> bool) -> Option<String> {
+    let config = shared.config();
+    let filtered;
+    let samples = if config.voice_silence_filter {
+        filtered = voice::filter_silence(samples);
+        if filtered.is_empty() {
+            shared.status("", Kind::Done);
+            return None;
+        }
+        &filtered[..]
+    } else {
+        samples
+    };
+    let speech = match providers::speech_provider(&config) {
+        Ok(p) => p,
+        Err(e) => {
+            shared.status(&e, Kind::Error);
+            // Credentials live in the Voice pane unless the assistant's provider is the same one.
+            let pane = if config.voice_provider == config.agent_provider { settings::Pane::Assistant } else { settings::Pane::Voice };
+            shared.ui(move |ui, tx| ui.open_settings(Some(pane), tx));
+            return None;
+        }
+    };
+    shared.status(tr("status.transcribing"), Kind::Busy);
+    let t0 = Instant::now();
+    let raw = match speech.transcribe(&audio::wav(samples)) {
+        Ok(t) => t,
+        Err(e) => {
+            shared.status(&e, Kind::Error);
+            shared.log(Role::Error, &e);
+            return None;
+        }
+    };
+    let text = voice::process_transcript(&raw, &config, is_local_cmd);
+    eprintln!("[voice] {:.1}s of audio -> \"{text}\" in {:.2}s", samples.len() as f32 / audio::RATE as f32, t0.elapsed().as_secs_f32());
+    if text.is_empty() {
+        shared.status("", Kind::Done);
+        return None;
+    }
+    Some(text)
+}
+
 fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
     for ev in audio_rx {
         match ev {
             AudioEvent::Level(l) => shared.ui(move |ui, _| ui.set_level(l)),
             AudioEvent::Speaking(on) => shared.ui(move |ui, tx| ui.set_speaking(on, tx)),
             AudioEvent::Utterance(samples) => {
-                let config = shared.config();
-                let samples = if config.voice_silence_filter {
-                    let filtered = voice::filter_silence(&samples);
-                    if filtered.is_empty() {
-                        shared.status("", Kind::Done);
-                        continue;
-                    }
-                    filtered
-                } else {
-                    samples
-                };
-                let speech = match providers::speech_provider(&config) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        shared.status(&e, Kind::Error);
-                        // Credentials live in the Voice pane unless the assistant's provider is the same one.
-                        let pane = if config.voice_provider == config.agent_provider { settings::Pane::Assistant } else { settings::Pane::Voice };
-                        shared.ui(move |ui, tx| ui.open_settings(Some(pane), tx));
-                        continue;
-                    }
-                };
-                shared.status(tr("status.transcribing"), Kind::Busy);
-                let t0 = Instant::now();
-                let raw = match speech.transcribe(&audio::wav(&samples)) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        shared.status(&e, Kind::Error);
-                        shared.log(Role::Error, &e);
-                        continue;
-                    }
-                };
-                let text = voice::process_transcript(&raw, &config, |s| local_command(s).is_some());
-                eprintln!("[voice] {:.1}s of audio -> \"{text}\" in {:.2}s", samples.len() as f32 / audio::RATE as f32, t0.elapsed().as_secs_f32());
-                if text.is_empty() {
-                    shared.status("", Kind::Done);
-                    continue;
+                if let Some(text) = transcribe(&shared, &samples, |s| local_command(s).is_some()) {
+                    request(&shared, &text, true);
                 }
-                request(&shared, &text, true);
+            }
+            // A dictation is words for the composer: never a command, never sent on its own.
+            AudioEvent::Dictation(samples) => {
+                eprintln!("[voice] dictation of {:.1}s", samples.len() as f32 / audio::RATE as f32);
+                let text = if samples.is_empty() { None } else { transcribe(&shared, &samples, |_| false) };
+                shared.ui(move |ui, tx| ui.dictated(text.unwrap_or_default(), tx));
             }
         }
     }
@@ -2211,5 +2236,9 @@ mod tests {
         super::request(&shared, "actually open calendar", false);
         assert_eq!(shared.steer.lock().unwrap().as_ref().map(|(s, _)| s.as_str()), Some("actually open calendar"));
         assert!(rx.try_recv().is_err());
+
+        // A sentence that arrives in pieces while it works adds up, instead of the last piece winning.
+        super::request(&shared, "for next week", false);
+        assert_eq!(shared.steer.lock().unwrap().as_ref().map(|(s, _)| s.as_str()), Some("actually open calendar for next week"));
     }
 }
