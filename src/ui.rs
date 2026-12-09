@@ -2708,9 +2708,7 @@ impl Ui {
     }
 
     pub fn set_mode(&mut self) {
-        self.cancel_dictation();
-        self.holding = false;
-        self.shared.mic.holding.store(false, Ordering::Relaxed);
+        self.discard_capture();
         let mut listening = match self.prefs.mic_mode.as_str() {
             "toggle" => self.simulating,
             "always" => self.simulating || !self.prefs.mic_paused,
