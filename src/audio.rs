@@ -5,7 +5,7 @@
 //! room's noise floor.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, sync_channel};
 use std::time::Duration;
@@ -22,22 +22,31 @@ pub struct Control {
     pub muted: AtomicBool,
     /// Push-to-talk mode: no voice detection, the held audio is the utterance.
     pub push: AtomicBool,
-    /// The push-to-talk key is down: keep everything heard.
+    /// The push-to-talk key is down (or a dictation records): keep everything heard.
     pub holding: AtomicBool,
-    /// The key was released: send what was held.
-    pub flush: AtomicBool,
-    /// What is held is a dictation for the composer, not a request for the agent.
-    pub dictate: AtomicBool,
-    /// Throw away what was held (a cancelled dictation or hold).
-    pub discard: AtomicBool,
+    /// What to do with what was held, taken by the worker on its next pass.
+    pub flush: Mutex<Option<Flush>>,
+    /// A dictation records or transcribes: the app holds its speech, which would mute the mic.
+    pub dictating: AtomicBool,
+}
+
+/// Where the held audio goes. It travels with the flush, so a later change of mode or a newer
+/// capture can't turn a dictation into a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    Request,
+    /// The composer's dictation with this capture number.
+    Dictation(u64),
+    Discard,
 }
 
 pub enum AudioEvent {
     Level(f32),
     Speaking(bool),
     Utterance(Vec<f32>),
-    /// A finished dictation; empty when nothing was said, so the composer still stops waiting.
-    Dictation(Vec<f32>),
+    /// A finished dictation and its capture number; empty when nothing was said, so the composer
+    /// still stops waiting.
+    Dictation(u64, Vec<f32>),
 }
 
 /// Energy-based voice activity detector over 20 ms frames at 16 kHz.
@@ -147,6 +156,7 @@ impl Vad {
     fn abort(&mut self) -> bool {
         self.loud_frames = 0;
         self.utterance.clear();
+        self.preroll.clear();
         std::mem::take(&mut self.speaking)
     }
 }
@@ -203,11 +213,12 @@ pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            if let Some(chunk) = chunk {
-                if control.muted.load(Ordering::Relaxed) {
-                    pending.clear();
-                    continue;
-                }
+            // Muted, the input is dropped, but a release still flushes below.
+            let muted = control.muted.load(Ordering::Relaxed);
+            if muted {
+                pending.clear();
+            }
+            if let Some(chunk) = chunk.filter(|_| !muted) {
                 resampler.process(&chunk, &mut pending);
                 let push = control.push.load(Ordering::Relaxed);
                 let holding = control.holding.load(Ordering::Relaxed);
@@ -242,20 +253,15 @@ pub fn start(events: Sender<AudioEvent>, control: Arc<Control>) -> Result<cpal::
                 }
                 pending.drain(..start);
             }
-            if control.discard.swap(false, Ordering::Relaxed) {
-                held.clear();
-            }
-            if control.flush.swap(false, Ordering::Relaxed) {
-                let mut utterance = std::mem::take(&mut held);
+            let flush = control.flush.lock().unwrap().take();
+            if let Some(flush) = flush {
+                let utterance = std::mem::take(&mut held);
                 // A tap without words is not a request.
                 let words = utterance.len() >= RATE as usize * 3 / 10 && Vad::rms(&utterance) > 0.004;
-                if control.dictate.load(Ordering::Relaxed) {
-                    if !words {
-                        utterance.clear();
-                    }
-                    let _ = events.send(AudioEvent::Dictation(utterance));
-                } else if words {
-                    let _ = events.send(AudioEvent::Utterance(utterance));
+                match flush {
+                    Flush::Request if words => drop(events.send(AudioEvent::Utterance(utterance))),
+                    Flush::Dictation(id) => drop(events.send(AudioEvent::Dictation(id, if words { utterance } else { Vec::new() }))),
+                    _ => {}
                 }
             }
         }

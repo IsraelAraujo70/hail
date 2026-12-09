@@ -305,7 +305,7 @@ impl SpeechPlayer {
             return;
         }
         // Speaking mutes the mic, which would cut a dictation; the answer stays in the conversation.
-        if !force && shared.mic.dictate.load(Ordering::Relaxed) {
+        if !force && shared.mic.dictating.load(Ordering::Relaxed) {
             return;
         }
         let ranges = split_sentence_ranges(trimmed);
@@ -1037,14 +1037,21 @@ fn request_inner(shared: &Arc<Shared>, text: &str, voice: bool, from_mic: bool) 
     }
 }
 
-/// Speech to cleaned-up text; None when nothing was said or transcription failed (status shown).
-fn transcribe(shared: &Arc<Shared>, samples: &[f32], is_local_cmd: impl Fn(&str) -> bool) -> Option<String> {
+/// Speech to cleaned-up text; None when nothing was said or transcription failed (error shown).
+/// A dictation shows its progress in the composer, not the status line (whose busy state is the
+/// agent's), and its words are never commands.
+fn transcribe(shared: &Arc<Shared>, samples: &[f32], dictation: bool) -> Option<String> {
+    let quiet_status = |shared: &Arc<Shared>| {
+        if !dictation {
+            shared.status("", Kind::Done);
+        }
+    };
     let config = shared.config();
     let filtered;
     let samples = if config.voice_silence_filter {
         filtered = voice::filter_silence(samples);
         if filtered.is_empty() {
-            shared.status("", Kind::Done);
+            quiet_status(shared);
             return None;
         }
         &filtered[..]
@@ -1061,7 +1068,9 @@ fn transcribe(shared: &Arc<Shared>, samples: &[f32], is_local_cmd: impl Fn(&str)
             return None;
         }
     };
-    shared.status(tr("status.transcribing"), Kind::Busy);
+    if !dictation {
+        shared.status(tr("status.transcribing"), Kind::Busy);
+    }
     let t0 = Instant::now();
     let raw = match speech.transcribe(&audio::wav(samples)) {
         Ok(t) => t,
@@ -1071,10 +1080,10 @@ fn transcribe(shared: &Arc<Shared>, samples: &[f32], is_local_cmd: impl Fn(&str)
             return None;
         }
     };
-    let text = voice::process_transcript(&raw, &config, is_local_cmd);
+    let text = voice::process_transcript(&raw, &config, |s| !dictation && local_command(s).is_some());
     eprintln!("[voice] {:.1}s of audio -> \"{text}\" in {:.2}s", samples.len() as f32 / audio::RATE as f32, t0.elapsed().as_secs_f32());
     if text.is_empty() {
-        shared.status("", Kind::Done);
+        quiet_status(shared);
         return None;
     }
     Some(text)
@@ -1086,15 +1095,15 @@ fn voice_thread(shared: Arc<Shared>, audio_rx: Receiver<AudioEvent>) {
             AudioEvent::Level(l) => shared.ui(move |ui, _| ui.set_level(l)),
             AudioEvent::Speaking(on) => shared.ui(move |ui, tx| ui.set_speaking(on, tx)),
             AudioEvent::Utterance(samples) => {
-                if let Some(text) = transcribe(&shared, &samples, |s| local_command(s).is_some()) {
+                if let Some(text) = transcribe(&shared, &samples, false) {
                     request(&shared, &text, true);
                 }
             }
             // A dictation is words for the composer: never a command, never sent on its own.
-            AudioEvent::Dictation(samples) => {
+            AudioEvent::Dictation(id, samples) => {
                 eprintln!("[voice] dictation of {:.1}s", samples.len() as f32 / audio::RATE as f32);
-                let text = if samples.is_empty() { None } else { transcribe(&shared, &samples, |_| false) };
-                shared.ui(move |ui, tx| ui.dictated(text.unwrap_or_default(), tx));
+                let text = if samples.is_empty() { None } else { transcribe(&shared, &samples, true) };
+                shared.ui(move |ui, tx| ui.dictated(id, text.unwrap_or_default(), tx));
             }
         }
     }
