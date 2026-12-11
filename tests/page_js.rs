@@ -233,6 +233,148 @@ mod webkit {
 
         passkeys(mtm);
         login_capture(mtm);
+        chosen(mtm);
+    }
+
+    /// jQuery Chosen (static + AJAX) and Bootstrap-style stock forms in a real WKWebView:
+    /// hidden `<select>`, `<a class="chosen-single" tabindex="-1">`, `li.active-result` options,
+    /// broken `<label for>`, `.add-on` prepends, preserve checkboxes and offscreen submit buttons.
+    fn chosen(mtm: MainThreadMarker) {
+        const CHOSEN_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8"><title>Stock Add</title>
+<style>
+  body { margin: 0; font: 13px -apple-system; padding: 12px; }
+  .control-group { margin-bottom: 12px; }
+  .spacer { height: 800px; }
+  .chosen-container { display: inline-block; position: relative; width: 280px; }
+  .chosen-single { display: block; height: 26px; line-height: 24px; border: 1px solid #aaa; padding: 0 8px; }
+  .chosen-drop { position: absolute; top: 100%; left: -9000px; width: 100%; background: #fff; border: 1px solid #999; z-index: 1060; }
+  .chosen-container.chosen-with-drop .chosen-drop { left: 0; }
+  .chosen-results { max-height: 80px; overflow: hidden auto; margin: 0; padding: 0; }
+  .chosen-results li { list-style: none; padding: 6px; }
+  .chosen-results li.active-result { display: list-item; }
+  .chosen-results li.no-results { display: none; }
+  .chosen-search input { width: 95%; height: 22px; }
+</style></head><body>
+<form id="f" onsubmit="event.preventDefault(); window.__saved = { title: document.getElementById('title').value, grade: document.getElementById('grade').value, price: document.getElementById('price').value };">
+  <div class="control-group">
+    <label class="control-label" for="stock_input_* title_code">* Title Code</label>
+    <div class="controls">
+      <input class="control-preserve" type="checkbox">
+      <select id="title" name="title_code" class="chosen-ajax" style="display:none"><option value=""></option></select>
+      <div class="chosen-container chosen-container-single" id="title_chosen">
+        <a class="chosen-single chosen-default" tabindex="-1"><span>Select an Option</span></a>
+        <div class="chosen-drop">
+          <div class="chosen-search"><input type="text"></div>
+          <ul class="chosen-results"><li class="no-results">No results match</li></ul>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="spacer"></div>
+  <div class="control-group">
+    <label class="control-label" for="grade">* Grade</label>
+    <div class="controls">
+      <select id="grade" name="grade_id" class="chosen" style="display:none">
+        <option value=""></option><option value="98">9.8 (NM/M)</option><option value="65">6.5 (FN+)</option>
+      </select>
+      <div class="chosen-container chosen-container-single" id="grade_chosen">
+        <a class="chosen-single chosen-default" tabindex="-1"><span>Select an Option</span></a>
+        <div class="chosen-drop"><div class="chosen-search"><input type="text"></div><ul class="chosen-results"></ul></div>
+      </div>
+    </div>
+  </div>
+  <div class="control-group">
+    <label class="control-label" for="stock_input_* Price">* Price</label>
+    <div class="controls">
+      <span class="input-prepend"><span class="add-on">List $</span><input id="price" name="list_price" type="text"></span>
+      <span class="input-prepend"><span class="add-on">Disc. Price</span><input id="disc" name="discount_price" type="text" readonly></span>
+    </div>
+  </div>
+  <div class="form-actions"><button type="submit" name="save_new">Save &amp; New</button></div>
+</form>
+<script>
+const tc = document.getElementById('title_chosen');
+const ts = document.getElementById('title');
+const ti = tc.querySelector('.chosen-search input');
+const tr = tc.querySelector('.chosen-results');
+tc.querySelector('.chosen-single').addEventListener('mousedown', () => tc.classList.add('chosen-with-drop'));
+ti.addEventListener('keyup', () => {
+  const q = ti.value.trim().toUpperCase();
+  ti.style.background = 'transparent url("/img/loading.gif") no-repeat right 3px';
+  window.__finishAjax = () => {
+    ti.style.background = '';
+    tr.innerHTML = '';
+    if (q === 'FN012') {
+      ts.innerHTML = '<option value=""></option><option value="42">FN012 - Fantastic Four</option>';
+      tr.innerHTML = '<li class="active-result" data-v="42">FN012 - Fantastic Four</li>';
+    } else if (q === 'FAN') {
+      tr.innerHTML = '<li class="active-result" data-v="1">FAN1</li><li class="active-result" data-v="2">FAN2</li><li class="active-result" data-v="3">FAN3</li><li class="active-result" data-v="4">FAN4</li>';
+    } else {
+      tr.innerHTML = '<li class="no-results" style="display:list-item">No results match "' + q + '"</li>';
+    }
+  };
+});
+tr.addEventListener('mouseup', (e) => {
+  const li = e.target.closest('li.active-result');
+  if (!li) return;
+  ts.value = li.dataset.v;
+  const a = tc.querySelector('.chosen-single');
+  a.classList.remove('chosen-default');
+  a.querySelector('span').textContent = li.textContent;
+  tc.classList.remove('chosen-with-drop');
+});
+</script></body></html>"##;
+        let page = Page::load(mtm, CHOSEN_HTML);
+        let snap = page.eval("snapshot()");
+        let els: Vec<String> = snap["elements"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        let find = |list: &[String], needle: &str| list.iter().position(|e| e.contains(needle));
+
+        let title = find(&els, r#"dropdown-search "Title Code" empty"#);
+        let grade = find(&els, r#"dropdown "Grade" empty options: 9.8 (NM/M) | 6.5 (FN+)"#);
+        let price = find(&els, r#"input[text] "Price List $" empty"#);
+        let disc = find(&els, r#"input[text] "Disc. Price" empty readonly"#);
+        let save = find(&els, r#"button "Save & New""#);
+        check("Chosen AJAX field surfaces with broken-for group label", title.is_some());
+        check("preserve checkbox is labeled and doesn't steal Title Code", find(&els, r#"input[checkbox] "Preserve Title Code""#).is_some());
+        check("below-the-fold static Chosen, Price add-on, readonly and Save & New surface", grade.is_some() && price.is_some() && disc.is_some() && save.is_some());
+
+        page.eval(&format!("typeText({}, 'FN012', false)", title.unwrap()));
+        check("pageState detects chosen-ajax loading background", page.eval("pageState().searching") == true);
+        page.eval("(window.__finishAjax(), 0)");
+        check("pageState clears once chosen-ajax finishes", page.eval("pageState().searching") == false);
+
+        let snap2 = page.eval("snapshot()");
+        let els2: Vec<String> = snap2["elements"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        let opt = find(&els2, r#"option "FN012 - Fantastic Four""#);
+        check("open Chosen option appears in snapshot", opt.is_some());
+        page.eval(&format!("click({})", opt.unwrap()));
+
+        let snap3 = page.eval("snapshot()");
+        let els3: Vec<String> = snap3["elements"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        check("selected Chosen value shows up", find(&els3, r#"dropdown-search "Title Code" value="FN012 - Fantastic Four""#).is_some());
+
+        // Scrolled-out options inside a short max-height Chosen list still surface.
+        page.eval(&format!("typeText({}, 'FAN', false)", find(&els3, r#"dropdown-search "Title Code""#).unwrap()));
+        page.eval("(window.__finishAjax(), 0)");
+        let snap4 = page.eval("snapshot()");
+        let els4: Vec<String> = snap4["elements"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        check("options below Chosen's max-height scroll fold still appear", find(&els4, r#"option "FAN4""#).is_some());
+
+        // No results surfaces in notes.
+        page.eval(&format!("typeText({}, 'ZZZZ', false)", find(&els4, r#"dropdown-search-box "Title Code""#).unwrap()));
+        page.eval("(window.__finishAjax(), 0)");
+        let snap5 = page.eval("snapshot()");
+        check("Chosen no-results message surfaces in notes", snap5["notes"].to_string().contains("No results match"));
+
+        // Fill static Chosen, Price and click off-viewport Save & New.
+        let snap6 = page.eval("snapshot()");
+        let els6: Vec<String> = snap6["elements"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        page.eval(&format!("typeText({}, '6.5', false)", find(&els6, r#"dropdown "Grade""#).unwrap()));
+        page.eval(&format!("typeText({}, '48', false)", find(&els6, r#"input[text] "Price List $""#).unwrap()));
+        page.eval(&format!("click({})", find(&els6, r#"button "Save & New""#).unwrap()));
+        let saved = page.eval("window.__saved");
+        check("full Chosen stock form submits expected values", saved["title"] == "42" && saved["grade"] == "65" && saved["price"] == "48");
+        println!("chosen: all checks passed");
     }
 
     /// `login_capture.js` in a real WKWebView: captures login, sign-up (`autocomplete="new-password"`),

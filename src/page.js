@@ -1,6 +1,6 @@
 // Helpers evaluated inside the page. Each call from Rust wraps this file and one expression in
 // a function, so nothing leaks into the page between calls except `window.__vb*`.
-const INTERACTIVE = 'a[href], button, input:not([type=hidden]), textarea, select, summary, [contenteditable=""], [contenteditable=true], [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio], [role=switch], [role=option], [role=treeitem], [role=textbox], [role=searchbox], [role=combobox], [onclick], [tabindex]:not([tabindex="-1"])';
+const INTERACTIVE = 'a[href], button, input:not([type=hidden]), textarea, select, summary, [contenteditable=""], [contenteditable=true], [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio], [role=switch], [role=option], [role=treeitem], [role=textbox], [role=searchbox], [role=combobox], [onclick], [tabindex]:not([tabindex="-1"]), .chosen-container .chosen-single, .chosen-container.chosen-with-drop .chosen-results li.active-result';
 
 // Remember when the DOM last changed, so the agent can wait for searches and re-renders to land.
 if (!window.__vbObserver) {
@@ -9,12 +9,17 @@ if (!window.__vbObserver) {
   window.__vbObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
 }
 
-function visible(el) {
+function inLayout(el) {
   const r = el.getBoundingClientRect();
   if (r.width < 2 || r.height < 2) return false;
-  if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return false;
   const s = getComputedStyle(el);
-  if (s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) === 0) return false;
+  return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0;
+}
+
+function visible(el) {
+  if (!inLayout(el)) return false;
+  const r = el.getBoundingClientRect();
+  if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return false;
   // Covered by something else (modal, sticky header)? Check the element's center.
   const x = Math.min(Math.max(r.left + r.width / 2, 0), innerWidth - 1);
   const y = Math.min(Math.max(r.top + r.height / 2, 0), innerHeight - 1);
@@ -36,13 +41,76 @@ function select2Of(el) {
   return select && select.tagName === 'SELECT' && select.classList.contains('select2-hidden-accessible') ? select : null;
 }
 
+// jQuery Chosen hides the real <select> and puts a .chosen-container right after it.
+function chosenSelect(container) {
+  if (!container) return null;
+  const prev = container.previousElementSibling;
+  if (prev && prev.tagName === 'SELECT') return prev;
+  if (container.id && container.id.endsWith('_chosen')) {
+    const byId = document.getElementById(container.id.slice(0, -7));
+    if (byId && byId.tagName === 'SELECT') return byId;
+  }
+  return null;
+}
+
+function chosenOf(el) {
+  const container = el.closest && el.closest('.chosen-container');
+  if (!container) return null;
+  // Only the field trigger (single box or multi-select input) maps back; not the open search box or options.
+  if (el.classList.contains('chosen-single') || (el.matches && el.matches('.chosen-choices .search-field input'))) {
+    return chosenSelect(container);
+  }
+  return null;
+}
+
+function realSelectOptions(select) {
+  return [...select.options].filter((o) => o.value && !(o.value === '0' && /^select\b/i.test(o.text.trim())));
+}
+
+function isAjaxChosen(select) {
+  if (!select) return false;
+  if (select.classList.contains('chosen-ajax')) return true;
+  return realSelectOptions(select).length === 0;
+}
+
+function chosenSearchInput(el) {
+  return el.matches && el.matches('.chosen-search input') ? el : null;
+}
+
+function isPreserveCheckbox(el) {
+  return el.type === 'checkbox' && (el.classList.contains('control-preserve') || el.classList.contains('group-preserve'));
+}
+
+function groupLabelOf(el) {
+  const grp = el.closest && el.closest('.control-group, .form-group');
+  if (!grp) return '';
+  const lbl = grp.querySelector(':scope > label.control-label, :scope > label');
+  return lbl ? clean(lbl.innerText.replace(/^\*\s*/, ''), 60) : '';
+}
+
 function fieldLabel(el) {
-  const source = select2Of(el) || el;
-  if (source.labels && source.labels.length) return source.labels[0].innerText;
+  const s2 = select2Of(el);
+  const ch = chosenOf(el) || (chosenSearchInput(el) ? chosenSelect(el.closest('.chosen-container')) : null);
+  const source = s2 || ch || el;
+  if (source.labels && source.labels.length) return source.labels[0].innerText.replace(/^\*\s*/, '');
   const by = source.getAttribute('aria-labelledby');
   if (by && source === el) {
     const t = by.split(/\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ');
     if (t.trim()) return t;
+  }
+  const isField = !!(s2 || ch || /^(input|select|textarea)$/i.test(source.tagName));
+  if (!isField) return '';
+  const grpLabel = groupLabelOf(source);
+  if (isPreserveCheckbox(source)) return grpLabel ? 'Preserve ' + grpLabel : '';
+  const prev = source.previousElementSibling;
+  if (prev && prev.classList.contains('add-on') && clean(prev.innerText, 40)) {
+    const addon = clean(prev.innerText, 40);
+    return grpLabel && !addon.toLowerCase().includes(grpLabel.toLowerCase()) ? grpLabel + ' ' + addon : addon;
+  }
+  if (grpLabel) {
+    const grp = source.closest('.control-group, .form-group');
+    const fields = grp ? [...grp.querySelectorAll('select, textarea, input:not([type=hidden])')].filter((f) => !isPreserveCheckbox(f) && !chosenSearchInput(f) && !(f.matches && f.matches('.chosen-choices .search-field input'))) : [];
+    if (fields.length <= 1) return grpLabel;
   }
   return '';
 }
@@ -52,12 +120,19 @@ function describe(el) {
   const role = el.getAttribute('role');
   const type = el.getAttribute('type');
   const s2 = select2Of(el);
-  let kind = s2 ? 'dropdown-search' : role || (tag === 'a' ? 'link' : tag === 'input' ? 'input' + (type ? '[' + type + ']' : '') : tag === 'select' ? 'dropdown' : tag);
-  if (el.classList.contains('select2-search__field')) kind = 'dropdown-search-box';
+  const ch = chosenOf(el);
+  const chSearch = chosenSearchInput(el);
+  const chOpt = el.matches && el.matches('.chosen-results li.active-result');
+  const chStatic = ch && !ch.multiple && !isAjaxChosen(ch);
+  let kind = s2 ? 'dropdown-search'
+    : ch ? (chStatic ? 'dropdown' : 'dropdown-search')
+    : chOpt ? 'option'
+    : role || (tag === 'a' ? 'link' : tag === 'input' ? 'input' + (type ? '[' + type + ']' : '') : tag === 'select' ? 'dropdown' : tag);
+  if (el.classList.contains('select2-search__field') || chSearch) kind = 'dropdown-search-box';
   const label = clean(
-    fieldLabel(el) || el.getAttribute('aria-label') || (s2 ? '' : el.innerText) || el.getAttribute('placeholder') ||
+    fieldLabel(el) || el.getAttribute('aria-label') || (s2 || ch || tag === 'select' ? '' : el.innerText) || el.getAttribute('placeholder') ||
       el.getAttribute('title') || el.getAttribute('alt') || (el.querySelector && el.querySelector('img[alt]')?.getAttribute('alt')) ||
-      el.getAttribute('name') || '',
+      (ch && ch.getAttribute('name')) || (s2 && s2.getAttribute('name')) || el.getAttribute('name') || '',
     80,
   );
   let extra = '';
@@ -65,6 +140,20 @@ function describe(el) {
     const chosen = clean(el.querySelector('.select2-selection__rendered')?.innerText.replace(/^×/, ''), 60);
     const placeholder = el.querySelector('.select2-selection__placeholder');
     extra += placeholder || !chosen ? ' empty' : ' value="' + chosen + '"';
+  } else if (ch) {
+    if (chStatic) {
+      const opt = ch.selectedOptions[0];
+      const hasVal = opt && opt.value && !(opt.value === '0' && /^select\b/i.test(opt.text.trim()));
+      extra += hasVal ? ' value="' + clean(opt.text, 40) + '"' : ' empty';
+      extra += ' options: ' + clean(realSelectOptions(ch).map((o) => o.text).join(' | '), 160);
+    } else if (ch.multiple) {
+      const chosen = [...ch.selectedOptions].filter((o) => o.value).map((o) => o.text).join(', ');
+      extra += chosen ? ' value="' + clean(chosen, 60) + '"' : ' empty';
+    } else {
+      const span = clean(el.querySelector('span')?.innerText, 60);
+      const isDefault = el.classList.contains('chosen-default');
+      extra += isDefault || !span ? ' empty' : ' value="' + span + '"';
+    }
   } else if (tag === 'select') {
     const opt = el.selectedOptions[0];
     extra += opt && opt.value ? ' value="' + clean(opt.text, 40) + '"' : ' empty';
@@ -75,9 +164,10 @@ function describe(el) {
   } else if ('value' in el && tag !== 'button' && type !== 'submit' && type !== 'checkbox' && type !== 'radio') {
     extra += el.value ? ' value="' + clean(el.value, 40) + '"' : (tag === 'input' || tag === 'textarea' ? ' empty' : '');
   }
-  // Not marking select2's keyboard highlight: the model read it as a default choice and guessed.
+  // Not marking select2/chosen keyboard highlight: the model read it as a default choice and guessed.
   if (el.checked) extra += ' checked';
-  if (el.disabled) extra += ' disabled';
+  if (el.readOnly && !s2 && !ch) extra += ' readonly';
+  if (el.disabled || (s2 && s2.disabled) || (ch && ch.disabled)) extra += ' disabled';
   if (document.activeElement === el) extra += ' focused';
   return kind + ' "' + label + '"' + extra;
 }
@@ -88,12 +178,30 @@ function nameOf(el) {
   return m && m[2] ? m[2] : m ? m[1] : el.tagName.toLowerCase();
 }
 
+function formOf(el) {
+  const s2 = select2Of(el);
+  if (s2) return s2.form;
+  const ch = chosenOf(el);
+  if (ch) return ch.form;
+  return el.form || (el.closest && el.closest('form')) || null;
+}
+
 function snapshot() {
   const seen = new Set();
   const els = [];
+  const activeForms = new Set();
+  let openOpts = 0;
   for (const el of document.querySelectorAll(INTERACTIVE)) {
     if (els.length >= 180) break;
-    if (!visible(el)) continue;
+    // Open dropdown menus clip results inside a short scroll box (e.g. 240px); keep up to 40
+    // options in layout so the model can see and click matches further down without scrolling first.
+    const isOpenOpt = el.matches && el.matches('.chosen-container.chosen-with-drop .chosen-results li.active-result, .select2-container--open .select2-results__option[role=option]');
+    if (isOpenOpt) {
+      if (openOpts >= 40 || !inLayout(el)) continue;
+      openOpts++;
+    } else if (!visible(el)) {
+      continue;
+    }
     // The start page's suggestion chips are requests for the assistant itself, not page actions.
     if (el.href && el.href.startsWith('vb://command')) continue;
     // Skip elements nested in an already listed clickable parent with the same text.
@@ -102,12 +210,37 @@ function snapshot() {
     if (dup) continue;
     seen.add(el);
     els.push(el);
+    const f = formOf(el);
+    if (f && (select2Of(el) || chosenOf(el) || /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName))) activeForms.add(f);
+  }
+  // Long forms (e.g. inventory entry) often keep later fields and submit buttons below the fold.
+  // Surface them from forms already visible on screen (when no modal covers the page) so one voice
+  // request can fill and save without blind scrolling; aim/click/typeText scroll them into view.
+  const modalOpen = !!document.querySelector('.modal.in, .modal.show, [aria-modal="true"]');
+  if (!modalOpen && activeForms.size && els.length < 180) {
+    const submitSel = 'button[type=submit], button:not([type]), input[type=submit]';
+    const fieldSel = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=file]), textarea, select, .chosen-container .chosen-single, [role=combobox]';
+    let added = 0;
+    for (const form of activeForms) {
+      for (const sel of [submitSel, fieldSel]) {
+        for (const el of form.querySelectorAll(sel)) {
+          if (els.length >= 180 || added >= 40) break;
+          if (seen.has(el) || !inLayout(el) || chosenSearchInput(el)) continue;
+          if (el.matches && el.matches('.chosen-choices .search-field input') && !chosenOf(el)) continue;
+          seen.add(el);
+          els.push(el);
+          added++;
+        }
+      }
+    }
   }
   window.__vbEls = els;
   const text = clean(document.body ? document.body.innerText : '', 2500);
   const se = document.scrollingElement || document.documentElement;
-  // An open select2 lists "Searching…" / "No results found" as non-selectable rows; surface them.
-  const notes = [...document.querySelectorAll('.select2-container--open .select2-results__message')].map((m) => clean(m.innerText, 60));
+  // Open select2 / chosen dropdowns list "Searching…" / "No results…" as non-selectable rows; surface them.
+  const notes = [
+    ...document.querySelectorAll('.select2-container--open .select2-results__message, .chosen-container.chosen-with-drop .chosen-results .no-results'),
+  ].filter((m) => getComputedStyle(m).display !== 'none').map((m) => clean(m.innerText, 60)).filter(Boolean);
   return {
     url: location.href,
     title: document.title,
@@ -118,12 +251,21 @@ function snapshot() {
   };
 }
 
+function chosenSearching() {
+  for (const input of document.querySelectorAll('.chosen-container.chosen-with-drop .chosen-search input, .chosen-container.chosen-with-drop .chosen-choices .search-field input')) {
+    const bg = (input.style && (input.style.backgroundImage || input.style.background)) || '';
+    if (/url\(/i.test(bg) || /(loading|loader|spinner)/i.test(bg)) return true;
+  }
+  return false;
+}
+
 // Whether the page is still busy: loading, an open dropdown still searching, or the DOM changed recently.
 function pageState() {
+  const jqueryBusy = !!(window.jQuery && window.jQuery.active > 0 && performance.now() < (window.__vbWaitJqueryUntil || 0));
   return {
     ready: document.readyState,
     quietMs: Math.round(performance.now() - window.__vbLastChange),
-    searching: !!document.querySelector('.select2-container--open .loading-results, [aria-busy="true"]'),
+    searching: !!document.querySelector('.select2-container--open .loading-results, [aria-busy="true"]') || chosenSearching() || jqueryBusy,
   };
 }
 
@@ -137,12 +279,17 @@ function click(i) {
   const el = target(i);
   const what = nameOf(el);
   el.scrollIntoView({ block: 'center', inline: 'center' });
-  el.focus({ preventScroll: true });
-  // Some sites (select2 among them) listen for pointer events rather than click.
+  const isChosenOpt = !!(el.matches && el.matches('.chosen-results li.active-result'));
+  if (!isChosenOpt) el.focus({ preventScroll: true });
+  if (isChosenOpt || el.getAttribute('role') === 'option') {
+    // Picking a dropdown option often triggers dependent AJAX loads (e.g. issues for a title).
+    window.__vbWaitJqueryUntil = performance.now() + 3000;
+  }
+  // Some sites (select2, chosen among them) listen for pointer/mouse events rather than click.
   for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
     el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
   }
-  if (el.isConnected) el.click();
+  if (!isChosenOpt && el.isConnected) el.click();
   tap();
   return 'clicked "' + what + '"';
 }
@@ -375,6 +522,22 @@ function norm(s) {
   return (s || '').toLowerCase().replace(/[^a-z0-9.]/g, '');
 }
 
+function pickSelectOption(select, text, what) {
+  const want = norm(text);
+  const opts = realSelectOptions(select);
+  const opt = opts.find((o) => norm(o.text) === want || norm(o.value) === want) ||
+    opts.find((o) => norm(o.text).startsWith(want)) || opts.find((o) => norm(o.text).includes(want));
+  if (!opt) throw new Error('no option matching "' + text + '" in ' + what);
+  setValue(select, opt.value);
+  return opt;
+}
+
+function triggerSearchKeyup(box, text) {
+  const last = text.slice(-1) || 'a';
+  const code = last.toUpperCase().charCodeAt(0);
+  box.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: last, keyCode: code, which: code }));
+}
+
 function typeText(i, text, submit) {
   const el = target(i);
   const what = nameOf(el);
@@ -390,19 +553,42 @@ function typeText(i, text, submit) {
     if (!box) throw new Error('the dropdown did not open');
     box.focus();
     setValue(box, text);
-    box.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: text.slice(-1) }));
+    triggerSearchKeyup(box, text);
+    return 'searched ' + what + ' for "' + text + '"; pick from the results';
+  }
+
+  // jQuery Chosen: static single-selects pick directly; AJAX and multi-selects open and search.
+  const ch = chosenOf(el);
+  if (ch) {
+    if (ch.disabled) throw new Error(what + ' is disabled');
+    if (!ch.multiple && !isAjaxChosen(ch)) {
+      const opt = pickSelectOption(ch, text, what);
+      if (window.jQuery) window.jQuery(ch).trigger('chosen:updated');
+      window.__vbWaitJqueryUntil = performance.now() + 3000;
+      return what + ': ' + opt.text;
+    }
+    const container = el.closest('.chosen-container');
+    if (!container.classList.contains('chosen-with-drop')) {
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+      if (!container.classList.contains('chosen-with-drop') && window.jQuery) {
+        window.jQuery(ch).trigger('chosen:open');
+      }
+    }
+    const box = container.querySelector('.chosen-search input, .chosen-choices .search-field input');
+    if (!box) throw new Error('the dropdown did not open');
+    box.focus();
+    setValue(box, text);
+    triggerSearchKeyup(box, text);
+    if (ch.classList.contains('chosen-ajax')) {
+      window.__vbWaitJqueryUntil = performance.now() + 2500;
+    }
     return 'searched ' + what + ' for "' + text + '"; pick from the results';
   }
 
   // Native dropdown: choose the option that best matches what was said.
   if (el instanceof HTMLSelectElement) {
-    const want = norm(text);
-    const opts = [...el.options].filter((o) => o.value);
-    const opt = opts.find((o) => norm(o.text) === want || norm(o.value) === want) ||
-      opts.find((o) => norm(o.text).startsWith(want)) || opts.find((o) => norm(o.text).includes(want));
-    if (!opt) throw new Error('no option matching "' + text + '" in ' + what);
     el.focus();
-    setValue(el, opt.value);
+    const opt = pickSelectOption(el, text, what);
     return what + ': ' + opt.text;
   }
 
@@ -412,6 +598,12 @@ function typeText(i, text, submit) {
     document.execCommand('insertText', false, text);
   } else {
     setValue(el, text);
+  }
+  // If the model typed directly into an already-open Chosen/Select2 search box, fire keyup so AJAX search runs.
+  if (chosenSearchInput(el) || el.classList.contains('select2-search__field')) {
+    triggerSearchKeyup(el, text);
+    window.__vbWaitJqueryUntil = performance.now() + 2500;
+    return 'searched ' + what + ' for "' + text + '"; pick from the results';
   }
   if (submit) {
     const unhandled = key(el, 'Enter');
